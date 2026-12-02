@@ -1358,6 +1358,7 @@ fn compute_sample_distance_and_elevation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::RoutePoint;
     use crate::transport::mock::MockTransport;
 
     fn sample_steps() -> Vec<FlattenedStep> {
@@ -1391,6 +1392,68 @@ mod tests {
                 is_work_interval: true,
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn saves_started_route_with_no_connected_sensors() -> anyhow::Result<()> {
+        let transport = Arc::new(MockTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport, store, notify);
+        let route = RoutePayload {
+            name: "No Sensor Route".to_string(),
+            points: vec![
+                RoutePoint {
+                    lat_deg: 45.50884,
+                    lon_deg: -73.58781,
+                    elevation_m: 30.0,
+                },
+                RoutePoint {
+                    lat_deg: 45.50984,
+                    lon_deg: -73.58881,
+                    elevation_m: 31.0,
+                },
+            ],
+            loop_route: true,
+            sim_mode: true,
+            trainer_difficulty_pct: 100,
+        };
+
+        let load_events = engine
+            .handle_command(BridgeCommand::LoadRoute {
+                name: "No Sensor Route".to_string(),
+                ftp_watts: 250,
+                lthr_bpm: None,
+                hrmax_bpm: None,
+                weight_kg: None,
+                route,
+            })
+            .await;
+        assert!(matches!(load_events[0], BridgeEvent::SessionState { .. }));
+        assert_eq!(engine.state(), WorkoutExecutionState::Armed);
+
+        engine.handle_command(BridgeCommand::Start).await;
+        for _ in 0..4 {
+            engine.tick_one_second().await;
+        }
+        assert_eq!(engine.elapsed_s(), 4);
+
+        let save_events = engine
+            .handle_command(BridgeCommand::StopAndSave {
+                name: None,
+                rpe: Some(7),
+                feel: None,
+                notes: None,
+                upload_strava: None,
+            })
+            .await;
+        assert!(
+            save_events
+                .iter()
+                .any(|event| matches!(event, BridgeEvent::RideSaved { .. }))
+        );
+        assert_eq!(engine.state(), WorkoutExecutionState::Idle);
+        Ok(())
     }
 
     #[tokio::test]

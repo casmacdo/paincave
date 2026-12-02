@@ -374,7 +374,21 @@ impl BridgeStateMachine {
                 });
             }
             BridgeEvent::Error { code, message } => {
-                self.snapshot.last_error = Some(format!("{code}: {message}"));
+                let legacy_optional_command_error = code == "INVALID_COMMAND"
+                    && message.contains("unknown variant")
+                    && [
+                        "request_ride_summary",
+                        "set_route_mode",
+                        "clear_manual_target",
+                        "retry_uploads",
+                    ]
+                    .iter()
+                    .any(|command| message.contains(command));
+                if legacy_optional_command_error {
+                    self.snapshot.last_error = None;
+                } else {
+                    self.snapshot.last_error = Some(format!("{code}: {message}"));
+                }
             }
         }
         persist_dirty
@@ -836,6 +850,32 @@ pub mod wasm {
 mod tests {
     use super::*;
     use paincave_core::protocol::SensorConnectionState;
+
+    #[test]
+    fn ignores_legacy_optional_command_errors() {
+        let mut machine = BridgeStateMachine::new(None);
+        machine.apply_event(
+            BridgeEvent::Error {
+                code: "INVALID_COMMAND".to_owned(),
+                message: "unknown variant `set_route_mode`, expected one of `stop_and_save`"
+                    .to_owned(),
+            },
+            1000.0,
+        );
+        assert!(machine.snapshot.last_error.is_none());
+
+        machine.apply_event(
+            BridgeEvent::Error {
+                code: "SAVE_FAILED".to_owned(),
+                message: "D1 write failed".to_owned(),
+            },
+            1001.0,
+        );
+        assert_eq!(
+            machine.snapshot.last_error.as_deref(),
+            Some("SAVE_FAILED: D1 write failed")
+        );
+    }
 
     #[test]
     fn clearing_saved_ride_prevents_modal_from_reopening() {
