@@ -1,0 +1,702 @@
+use serde::{Deserialize, Serialize};
+
+use crate::physiology::mmp::MMP_DURATIONS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkoutStepMode {
+    Erg,
+    Slope,
+    Resistance,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SensorConnectionState {
+    Disconnected,
+    Scanning,
+    Connecting,
+    Connected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkoutExecutionState {
+    Idle,
+    Armed,
+    Running,
+    Paused,
+    AutoPaused,
+    Completed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadStatus {
+    Queued,
+    Uploaded,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntervalStatus {
+    Completed,
+    Partial,
+    Skipped,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RoutePoint {
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub elevation_m: f64,
+}
+
+impl RoutePoint {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.lat_deg.is_finite() || !(-90.0..=90.0).contains(&self.lat_deg) {
+            return Err(format!("lat_deg {} out of range [-90, 90]", self.lat_deg));
+        }
+        if !self.lon_deg.is_finite() || !(-180.0..=180.0).contains(&self.lon_deg) {
+            return Err(format!("lon_deg {} out of range [-180, 180]", self.lon_deg));
+        }
+        if !self.elevation_m.is_finite() || !(-500.0..=9000.0).contains(&self.elevation_m) {
+            return Err(format!(
+                "elevation_m {} out of range [-500, 9000]",
+                self.elevation_m
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_trainer_difficulty_pct() -> u8 {
+    100
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RoutePayload {
+    pub name: String,
+    pub points: Vec<RoutePoint>,
+    #[serde(default = "default_true")]
+    pub loop_route: bool,
+    #[serde(default)]
+    pub sim_mode: bool,
+    #[serde(default = "default_trainer_difficulty_pct")]
+    pub trainer_difficulty_pct: u8,
+}
+
+impl RoutePayload {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty() || self.name.chars().count() > 160 {
+            return Err("route name must be 1..=160 characters".to_string());
+        }
+        if self.points.len() < 2 || self.points.len() > 2000 {
+            return Err("route points must have 2..=2000 entries".to_string());
+        }
+        if !(10..=100).contains(&self.trainer_difficulty_pct) {
+            return Err("trainer_difficulty_pct must be within 10..=100".to_string());
+        }
+        for pt in &self.points {
+            pt.validate()?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlattenedStep {
+    pub step_index: usize,
+    pub label: String,
+    pub start_offset_s: u32,
+    pub duration_s: u32,
+    pub mode: WorkoutStepMode,
+    pub watts_start: Option<u16>,
+    pub watts_end: Option<u16>,
+    pub grade_pct: Option<f64>,
+    pub resistance_pct: Option<f64>,
+    pub cadence_rpm: Option<u16>,
+    pub text_cue: Option<String>,
+    pub is_work_interval: bool,
+}
+
+impl FlattenedStep {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.label.is_empty() {
+            return Err("flattened step label cannot be empty".to_string());
+        }
+        if self.duration_s == 0 {
+            return Err("flattened step duration_s must be positive".to_string());
+        }
+        if let Some(g) = self.grade_pct
+            && !g.is_finite()
+        {
+            return Err("grade_pct must be finite".to_string());
+        }
+        if let Some(r) = self.resistance_pct
+            && !r.is_finite()
+        {
+            return Err("resistance_pct must be finite".to_string());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BridgeCommand {
+    ScanSensors,
+    LoadWorkout {
+        #[serde(default)]
+        workout_id: Option<String>,
+        #[serde(default)]
+        planned_session_id: Option<String>,
+        name: String,
+        ftp_watts: u16,
+        #[serde(default)]
+        lthr_bpm: Option<u16>,
+        #[serde(default)]
+        hrmax_bpm: Option<u16>,
+        #[serde(default)]
+        weight_kg: Option<f64>,
+        steps: Vec<FlattenedStep>,
+        #[serde(default)]
+        route: Option<RoutePayload>,
+    },
+    LoadRoute {
+        name: String,
+        ftp_watts: u16,
+        #[serde(default)]
+        lthr_bpm: Option<u16>,
+        #[serde(default)]
+        hrmax_bpm: Option<u16>,
+        #[serde(default)]
+        weight_kg: Option<f64>,
+        route: RoutePayload,
+    },
+    Start,
+    Pause,
+    Resume,
+    SkipStep,
+    PrevStep,
+    ExtendStep {
+        seconds: i32,
+    },
+    SetErgBias {
+        bias_pct: u16,
+    },
+    SetManualTarget {
+        mode: WorkoutStepMode,
+        #[serde(default)]
+        watts: Option<u16>,
+        #[serde(default)]
+        grade_pct: Option<f64>,
+        #[serde(default)]
+        resistance_pct: Option<f64>,
+    },
+    StopAndSave {
+        #[serde(default)]
+        rpe: Option<u8>,
+        #[serde(default)]
+        feel: Option<u8>,
+        #[serde(default)]
+        notes: Option<String>,
+    },
+    Discard,
+    InjectMockFault {
+        cadence_zero_seconds: u32,
+    },
+}
+
+impl BridgeCommand {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::LoadWorkout {
+                workout_id,
+                planned_session_id,
+                name,
+                ftp_watts,
+                lthr_bpm,
+                hrmax_bpm,
+                weight_kg,
+                steps,
+                route,
+            } => {
+                if workout_id.as_ref().is_some_and(String::is_empty) {
+                    return Err("workout_id cannot be empty".to_string());
+                }
+                if planned_session_id.as_ref().is_some_and(String::is_empty) {
+                    return Err("planned_session_id cannot be empty".to_string());
+                }
+                validate_athlete_load_params(name, *ftp_watts, *lthr_bpm, *hrmax_bpm, *weight_kg)?;
+                if steps.is_empty() {
+                    return Err("steps cannot be empty".to_string());
+                }
+                for step in steps {
+                    step.validate()?;
+                }
+                if let Some(r) = route {
+                    r.validate()?;
+                }
+            }
+            Self::LoadRoute {
+                name,
+                ftp_watts,
+                lthr_bpm,
+                hrmax_bpm,
+                weight_kg,
+                route,
+            } => {
+                validate_athlete_load_params(name, *ftp_watts, *lthr_bpm, *hrmax_bpm, *weight_kg)?;
+                route.validate()?;
+            }
+            Self::ExtendStep { seconds } => {
+                if !(-300..=1800).contains(seconds) {
+                    return Err("extend_step seconds must be within -300..=1800".to_string());
+                }
+            }
+            Self::SetErgBias { bias_pct } => {
+                if !(50..=150).contains(bias_pct) {
+                    return Err("bias_pct must be within 50..=150".to_string());
+                }
+            }
+            Self::SetManualTarget {
+                watts,
+                grade_pct,
+                resistance_pct,
+                ..
+            } => {
+                if let Some(w) = watts
+                    && *w > 2000
+                {
+                    return Err("watts must be <= 2000".to_string());
+                }
+                if let Some(g) = grade_pct
+                    && (!g.is_finite() || !(-10.0..=20.0).contains(g))
+                {
+                    return Err("grade_pct must be within -10..=20".to_string());
+                }
+                if let Some(r) = resistance_pct
+                    && (!r.is_finite() || !(0.0..=100.0).contains(r))
+                {
+                    return Err("resistance_pct must be within 0..=100".to_string());
+                }
+            }
+            Self::StopAndSave { rpe, feel, notes } => {
+                if let Some(r) = rpe
+                    && !(1..=10).contains(r)
+                {
+                    return Err("rpe must be within 1..=10".to_string());
+                }
+                if let Some(f) = feel
+                    && !(1..=5).contains(f)
+                {
+                    return Err("feel must be within 1..=5".to_string());
+                }
+                if let Some(n) = notes
+                    && n.chars().count() > 2000
+                {
+                    return Err("notes max length is 2000".to_string());
+                }
+            }
+            Self::InjectMockFault {
+                cadence_zero_seconds,
+            } => {
+                if !(1..=60).contains(cadence_zero_seconds) {
+                    return Err("cadence_zero_seconds must be within 1..=60".to_string());
+                }
+            }
+            Self::ScanSensors
+            | Self::Start
+            | Self::Pause
+            | Self::Resume
+            | Self::SkipStep
+            | Self::PrevStep
+            | Self::Discard => {}
+        }
+        Ok(())
+    }
+}
+
+fn validate_athlete_load_params(
+    name: &str,
+    ftp_watts: u16,
+    lthr_bpm: Option<u16>,
+    hrmax_bpm: Option<u16>,
+    weight_kg: Option<f64>,
+) -> Result<(), String> {
+    if name.is_empty() || name.chars().count() > 160 {
+        return Err("name must be 1..=160 characters".to_string());
+    }
+    if !(50..=600).contains(&ftp_watts) {
+        return Err("ftp_watts must be within 50..=600".to_string());
+    }
+    if let Some(lthr) = lthr_bpm
+        && !(100..=230).contains(&lthr)
+    {
+        return Err("lthr_bpm must be within 100..=230".to_string());
+    }
+    if let Some(hrmax) = hrmax_bpm
+        && !(120..=240).contains(&hrmax)
+    {
+        return Err("hrmax_bpm must be within 120..=240".to_string());
+    }
+    if let Some(w) = weight_kg
+        && (!w.is_finite() || !(35.0..=200.0).contains(&w))
+    {
+        return Err("weight_kg must be within 35..=200".to_string());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SensorStatus {
+    pub trainer: SensorConnectionState,
+    pub hr: SensorConnectionState,
+    pub transport: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveHistoryPoint {
+    pub t_s: u32,
+    pub watts: Option<u16>,
+    pub target_watts: Option<u16>,
+    pub hr_bpm: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum BridgeEvent {
+    Telemetry {
+        ts_ms: i64,
+        ride_uuid: Option<String>,
+        workout_name: Option<String>,
+        state: WorkoutExecutionState,
+        elapsed_s: u32,
+        step_index: usize,
+        total_steps: usize,
+        step_label: Option<String>,
+        step_elapsed_s: u32,
+        step_remaining_s: u32,
+        mode: WorkoutStepMode,
+        target_watts: Option<u16>,
+        target_grade_pct: Option<f64>,
+        erg_bias_pct: u16,
+        #[serde(default)]
+        target_cadence_rpm: Option<u16>,
+        watts: Option<u16>,
+        watts_3s: Option<u16>,
+        cadence_rpm: Option<u8>,
+        hr_bpm: Option<u8>,
+        speed_kph: Option<f64>,
+        #[serde(default)]
+        synthetic_route: bool,
+        #[serde(default)]
+        lat_deg: Option<f64>,
+        #[serde(default)]
+        lon_deg: Option<f64>,
+        #[serde(default)]
+        elevation_m: Option<f64>,
+        #[serde(default)]
+        distance_m: Option<f64>,
+        #[serde(default)]
+        grade_pct: Option<f64>,
+        text_cue: Option<String>,
+        sensors: SensorStatus,
+        pending_uploads: usize,
+    },
+    SessionState {
+        workout_name: Option<String>,
+        steps: Vec<FlattenedStep>,
+        #[serde(default)]
+        route: Option<RoutePayload>,
+        #[serde(default)]
+        history: Vec<LiveHistoryPoint>,
+    },
+    RideSaved {
+        ride_uuid: String,
+        upload_status: UploadStatus,
+        fit_bytes: usize,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub t_s: u32,
+    pub watts: Option<u16>,
+    pub hr_bpm: Option<u8>,
+    pub cadence_rpm: Option<u8>,
+    #[serde(default)]
+    pub speed_kph: Option<f64>,
+    #[serde(default)]
+    pub target_watts: Option<u16>,
+    #[serde(default)]
+    pub step_index: Option<usize>,
+    #[serde(default)]
+    pub erg_bias_pct: Option<u16>,
+    #[serde(default)]
+    pub synthetic_route: bool,
+    #[serde(default)]
+    pub lat_deg: Option<f64>,
+    #[serde(default)]
+    pub lon_deg: Option<f64>,
+    #[serde(default)]
+    pub elevation_m: Option<f64>,
+    #[serde(default)]
+    pub distance_m: Option<f64>,
+    #[serde(default)]
+    pub grade_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AthleteThresholds {
+    pub ftp_watts: u16,
+    #[serde(default)]
+    pub lthr_bpm: Option<u16>,
+    #[serde(default)]
+    pub hrmax_bpm: Option<u16>,
+    #[serde(default)]
+    pub weight_kg: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PowerZoneSeconds {
+    pub z1: u32,
+    pub z2: u32,
+    pub z3: u32,
+    pub z4: u32,
+    pub z5: u32,
+    pub z6: u32,
+    pub z7: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HrZoneSeconds {
+    pub z1: u32,
+    pub z2: u32,
+    pub z3: u32,
+    pub z4: u32,
+    pub z5: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct QualityFlags {
+    pub power_dropouts_s: u32,
+    pub hr_dropouts_s: u32,
+    pub erg_smoothing_detected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IntervalExecution {
+    pub step_index: usize,
+    pub label: String,
+    pub mode: WorkoutStepMode,
+    pub is_work_interval: bool,
+    pub planned_duration_s: u32,
+    pub actual_duration_s: u32,
+    pub target_watts: Option<u16>,
+    pub actual_avg_watts: Option<u16>,
+    pub pct_of_target: Option<f64>,
+    pub avg_hr: Option<u16>,
+    pub max_hr: Option<u16>,
+    pub hr_drift_bpm: Option<i32>,
+    pub avg_cadence: Option<u16>,
+    pub erg_bias_pct: u16,
+    pub status: IntervalStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MmpPoint {
+    pub duration_s: u32,
+    pub watts: u16,
+    pub w_per_kg: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RideUploadSummary {
+    pub ride_uuid: String,
+    pub name: String,
+    pub source: String,
+    #[serde(default)]
+    pub workout_id: Option<String>,
+    #[serde(default)]
+    pub planned_session_id: Option<String>,
+    pub started_at: String,
+    pub ride_day: String,
+
+    pub duration_s: u32,
+    pub elapsed_s: u32,
+    pub work_kj: f64,
+    pub avg_power: Option<u16>,
+    pub np_watts: Option<u16>,
+    pub intensity_factor: Option<f64>,
+    pub tss: f64,
+    pub variability_index: Option<f64>,
+    pub avg_hr: Option<u16>,
+    pub max_hr: Option<u16>,
+    pub efficiency_factor: Option<f64>,
+    pub pw_hr_decoupling: Option<f64>,
+    pub hrr_60s: Option<i32>,
+    pub time_gt_90_hrmax_s: u32,
+    pub avg_cadence: Option<u16>,
+    pub compliance_pct: Option<f64>,
+
+    pub power_zones: PowerZoneSeconds,
+    pub hr_zones: HrZoneSeconds,
+    pub quality_flags: QualityFlags,
+
+    pub ftp_snapshot: u16,
+    #[serde(default)]
+    pub lthr_snapshot: Option<u16>,
+    #[serde(default)]
+    pub hrmax_snapshot: Option<u16>,
+    #[serde(default)]
+    pub weight_kg_snapshot: Option<f64>,
+
+    #[serde(default)]
+    pub rpe: Option<u8>,
+    #[serde(default)]
+    pub feel: Option<u8>,
+    #[serde(default)]
+    pub notes: String,
+
+    #[serde(default)]
+    pub intervals: Vec<IntervalExecution>,
+    #[serde(default)]
+    pub peaks: Vec<MmpPoint>,
+}
+
+impl RideUploadSummary {
+    pub fn validate(&self) -> Result<(), String> {
+        if uuid::Uuid::parse_str(&self.ride_uuid).is_err() {
+            return Err("ride_uuid must be a valid UUID".to_string());
+        }
+        let trimmed_name = self.name.trim();
+        if trimmed_name.is_empty() || trimmed_name.chars().count() > 200 {
+            return Err("name must be 1..=200 characters".to_string());
+        }
+        if !matches!(
+            self.source.as_str(),
+            "indoor_bridge" | "manual_fit" | "external_sync"
+        ) {
+            return Err("invalid ride source".to_string());
+        }
+        if self.workout_id.as_ref().is_some_and(String::is_empty) {
+            return Err("workout_id cannot be empty".to_string());
+        }
+        if self
+            .planned_session_id
+            .as_ref()
+            .is_some_and(String::is_empty)
+        {
+            return Err("planned_session_id cannot be empty".to_string());
+        }
+        if self.started_at.len() < 10 {
+            return Err("started_at must be at least 10 characters".to_string());
+        }
+        if !is_valid_iso_day(&self.ride_day) {
+            return Err("ride_day must match YYYY-MM-DD".to_string());
+        }
+        if !self.work_kj.is_finite() || self.work_kj < 0.0 {
+            return Err("work_kj must be non-negative".to_string());
+        }
+        if !self.tss.is_finite() || self.tss < 0.0 {
+            return Err("tss must be non-negative".to_string());
+        }
+        if let Some(c) = self.compliance_pct
+            && (!c.is_finite() || !(0.0..=100.0).contains(&c))
+        {
+            return Err("compliance_pct must be within 0..=100".to_string());
+        }
+        if !(50..=600).contains(&self.ftp_snapshot) {
+            return Err("ftp_snapshot must be within 50..=600".to_string());
+        }
+        if let Some(lthr) = self.lthr_snapshot
+            && !(100..=230).contains(&lthr)
+        {
+            return Err("lthr_snapshot must be within 100..=230".to_string());
+        }
+        if let Some(hrmax) = self.hrmax_snapshot
+            && !(120..=240).contains(&hrmax)
+        {
+            return Err("hrmax_snapshot must be within 120..=240".to_string());
+        }
+        if let Some(w) = self.weight_kg_snapshot
+            && (!w.is_finite() || !(35.0..=200.0).contains(&w))
+        {
+            return Err("weight_kg_snapshot must be within 35..=200".to_string());
+        }
+        if let Some(rpe) = self.rpe
+            && !(1..=10).contains(&rpe)
+        {
+            return Err("rpe must be within 1..=10".to_string());
+        }
+        if let Some(feel) = self.feel
+            && !(1..=5).contains(&feel)
+        {
+            return Err("feel must be within 1..=5".to_string());
+        }
+        if self.notes.chars().count() > 2000 {
+            return Err("notes max length is 2000".to_string());
+        }
+        for iv in &self.intervals {
+            if iv.label.is_empty() || iv.planned_duration_s == 0 {
+                return Err("invalid interval execution".to_string());
+            }
+            if !(50..=150).contains(&iv.erg_bias_pct) {
+                return Err("interval erg_bias_pct must be within 50..=150".to_string());
+            }
+        }
+        for pk in &self.peaks {
+            if !MMP_DURATIONS.contains(&pk.duration_s) {
+                return Err(format!("invalid MMP duration {}", pk.duration_s));
+            }
+            if let Some(wpk) = pk.w_per_kg
+                && (!wpk.is_finite() || wpk < 0.0)
+            {
+                return Err("w_per_kg must be non-negative".to_string());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn is_valid_iso_day(day: &str) -> bool {
+    let bytes = day.as_bytes();
+    bytes.len() == 10
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_telemetry_json_deserializes_with_default_route_fields() -> Result<(), serde_json::Error>
+    {
+        let sample: TelemetrySample = serde_json::from_str(
+            r#"{"t_s":12,"watts":200,"hr_bpm":145,"cadence_rpm":90,"speed_kph":32.4}"#,
+        )?;
+        assert!(!sample.synthetic_route);
+        assert_eq!(sample.lat_deg, None);
+        assert_eq!(sample.lon_deg, None);
+        assert_eq!(sample.elevation_m, None);
+        assert_eq!(sample.distance_m, None);
+        assert_eq!(sample.grade_pct, None);
+        Ok(())
+    }
+}

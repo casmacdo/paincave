@@ -1,0 +1,507 @@
+use std::f64::consts::PI;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::physiology::to_fixed_dp;
+use crate::protocol::{RoutePoint, TelemetrySample};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzedRoute {
+    pub name: String,
+    pub points: Vec<RoutePoint>,
+    pub distance_m: f64,
+    pub total_ascent_m: f64,
+    pub total_descent_m: f64,
+    pub max_grade_pct: f64,
+    pub min_elevation_m: f64,
+    pub max_elevation_m: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuiltInRoutePreset {
+    pub id: String,
+    pub description: String,
+    pub loop_route: bool,
+    pub name: String,
+    pub points: Vec<RoutePoint>,
+    pub distance_m: f64,
+    pub total_ascent_m: f64,
+    pub total_descent_m: f64,
+    pub max_grade_pct: f64,
+    pub min_elevation_m: f64,
+    pub max_elevation_m: f64,
+}
+
+pub fn haversine_meters(a: &RoutePoint, b: &RoutePoint) -> f64 {
+    const EARTH_RADIUS_M: f64 = 6_371_000.0;
+    let lat1 = a.lat_deg.to_radians();
+    let lat2 = b.lat_deg.to_radians();
+    let d_lat = (b.lat_deg - a.lat_deg).to_radians();
+    let d_lon = (b.lon_deg - a.lon_deg).to_radians();
+    let h = (d_lat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (d_lon / 2.0).sin().powi(2);
+    2.0 * EARTH_RADIUS_M * h.sqrt().min(1.0).asin()
+}
+
+fn unescape_xml(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+fn smooth_elevations(points: &[RoutePoint]) -> Vec<RoutePoint> {
+    if points.len() < 3 {
+        return points.to_vec();
+    }
+    let mut out = points.to_vec();
+    for i in 1..(points.len() - 1) {
+        let smoothed = 0.25 * points[i - 1].elevation_m
+            + 0.5 * points[i].elevation_m
+            + 0.25 * points[i + 1].elevation_m;
+        out[i].elevation_m = to_fixed_dp(smoothed, 2);
+    }
+    out
+}
+
+fn downsample_points(points: &[RoutePoint], max_points: usize) -> Vec<RoutePoint> {
+    if points.len() <= max_points {
+        return points.to_vec();
+    }
+    if max_points <= 1 {
+        return points.first().cloned().into_iter().collect();
+    }
+    let mut out = Vec::with_capacity(max_points);
+    let step = ((points.len() - 1) as f64) / ((max_points - 1) as f64);
+    for i in 0..max_points {
+        let idx = (((i as f64) * step).round() as usize).min(points.len() - 1);
+        out.push(points[idx]);
+    }
+    out
+}
+
+pub fn analyze_route_points(
+    raw_points: &[RoutePoint],
+    name: &str,
+    max_points: usize,
+) -> Result<AnalyzedRoute, String> {
+    let mut filtered: Vec<RoutePoint> = Vec::new();
+    for pt in raw_points {
+        if !pt.lat_deg.is_finite()
+            || !pt.lon_deg.is_finite()
+            || !pt.elevation_m.is_finite()
+            || !(-90.0..=90.0).contains(&pt.lat_deg)
+            || !(-180.0..=180.0).contains(&pt.lon_deg)
+            || !(-500.0..=9000.0).contains(&pt.elevation_m)
+        {
+            continue;
+        }
+        if let Some(prev) = filtered.last()
+            && haversine_meters(prev, pt) < 1.0
+        {
+            continue;
+        }
+        filtered.push(RoutePoint {
+            lat_deg: to_fixed_dp(pt.lat_deg, 6),
+            lon_deg: to_fixed_dp(pt.lon_deg, 6),
+            elevation_m: to_fixed_dp(pt.elevation_m, 2),
+        });
+    }
+
+    if filtered.len() < 2 {
+        return Err("Route must contain at least 2 distinct GPS points".to_string());
+    }
+
+    let downsampled = downsample_points(&filtered, max_points);
+    let smoothed = smooth_elevations(&downsampled);
+
+    let mut distance_m = 0.0_f64;
+    let mut total_ascent_m = 0.0_f64;
+    let mut total_descent_m = 0.0_f64;
+    let mut max_grade_pct = 0.0_f64;
+    let mut min_elev = smoothed[0].elevation_m;
+    let mut max_elev = smoothed[0].elevation_m;
+
+    for i in 0..smoothed.len() {
+        let cur = &smoothed[i];
+        min_elev = min_elev.min(cur.elevation_m);
+        max_elev = max_elev.max(cur.elevation_m);
+        if i == 0 {
+            continue;
+        }
+        let prev = &smoothed[i - 1];
+        let seg_m = haversine_meters(prev, cur);
+        if seg_m < 0.5 {
+            continue;
+        }
+        distance_m += seg_m;
+        let d_elev = cur.elevation_m - prev.elevation_m;
+        if d_elev > 0.0 {
+            total_ascent_m += d_elev;
+        } else if d_elev < 0.0 {
+            total_descent_m += -d_elev;
+        }
+        let grade = ((d_elev / seg_m) * 100.0).clamp(-15.0, 22.0);
+        if grade > max_grade_pct {
+            max_grade_pct = grade;
+        }
+    }
+
+    if distance_m <= 0.0 {
+        return Err("Route has zero horizontal distance".to_string());
+    }
+
+    let cleaned_name: String = name.trim().chars().take(140).collect();
+    let final_name = if cleaned_name.is_empty() {
+        "Imported Route".to_string()
+    } else {
+        cleaned_name
+    };
+
+    Ok(AnalyzedRoute {
+        name: final_name,
+        points: smoothed,
+        distance_m: to_fixed_dp(distance_m, 1),
+        total_ascent_m: to_fixed_dp(total_ascent_m, 1),
+        total_descent_m: to_fixed_dp(total_descent_m, 1),
+        max_grade_pct: to_fixed_dp(max_grade_pct, 1),
+        min_elevation_m: to_fixed_dp(min_elev, 1),
+        max_elevation_m: to_fixed_dp(max_elev, 1),
+    })
+}
+
+fn strip_gpx_fallback_name(fallback: &str) -> String {
+    let trimmed = fallback.trim();
+    let without_ext = if trimmed.to_ascii_lowercase().ends_with(".gpx") {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        trimmed
+    };
+    let mut out = String::new();
+    let mut prev_space = false;
+    for ch in without_ext.chars() {
+        if ch == '_' || ch == '-' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRoute, String> {
+    let parsed_name = [
+        r"(?i)<trk\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>",
+        r"(?i)<metadata\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>",
+        r"(?i)<name\b[^>]*>([\s\S]*?)</name>",
+    ]
+    .iter()
+    .find_map(|pat| {
+        Regex::new(pat)
+            .ok()?
+            .captures(gpx_xml)
+            .and_then(|c| c.get(1))
+            .map(|m| unescape_xml(m.as_str().trim()))
+    })
+    .unwrap_or_default();
+
+    let resolved_name = if !parsed_name.is_empty() {
+        parsed_name
+    } else {
+        let fb = strip_gpx_fallback_name(fallback_name);
+        if fb.is_empty() {
+            "Imported GPX Route".to_string()
+        } else {
+            fb
+        }
+    };
+
+    let mut raw_points: Vec<RoutePoint> = Vec::new();
+    let open_re = Regex::new(r"(?i)<(trkpt|rtept)\b([^>]*)>").map_err(|e| e.to_string())?;
+    let lat_re =
+        Regex::new(r#"(?i)\blat\s*=\s*(?:"([^"]+)"|'([^']+)')"#).map_err(|e| e.to_string())?;
+    let lon_re =
+        Regex::new(r#"(?i)\blon\s*=\s*(?:"([^"]+)"|'([^']+)')"#).map_err(|e| e.to_string())?;
+    let ele_re = Regex::new(r"(?i)<ele\b[^>]*>([\s\S]*?)</ele>").map_err(|e| e.to_string())?;
+
+    let mut search_from = 0usize;
+    while let Some(caps) = open_re.captures_at(gpx_xml, search_from) {
+        let Some(full_match) = caps.get(0) else {
+            break;
+        };
+        let Some(tag_match) = caps.get(1) else {
+            break;
+        };
+        let raw_tag = tag_match.as_str();
+        let raw_attrs = caps.get(2).map_or("", |m| m.as_str());
+
+        let (attr_str, inner, next_pos) = if let Some(stripped) = raw_attrs.strip_suffix('/') {
+            (stripped, "", full_match.end())
+        } else {
+            let close_pat = format!(r"(?i)</{raw_tag}>");
+            if let Ok(close_re) = Regex::new(&close_pat)
+                && let Some(cm) = close_re.find_at(gpx_xml, full_match.end())
+            {
+                (raw_attrs, &gpx_xml[full_match.end()..cm.start()], cm.end())
+            } else {
+                search_from = full_match.end();
+                continue;
+            }
+        };
+        search_from = next_pos;
+
+        let lat = lat_re
+            .captures(attr_str)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .and_then(|m| m.as_str().trim().parse::<f64>().ok());
+        let lon = lon_re
+            .captures(attr_str)
+            .and_then(|c| c.get(1).or_else(|| c.get(2)))
+            .and_then(|m| m.as_str().trim().parse::<f64>().ok());
+
+        let (Some(lat), Some(lon)) = (lat, lon) else {
+            continue;
+        };
+        if !lat.is_finite() || !lon.is_finite() {
+            continue;
+        }
+
+        let ele = ele_re
+            .captures(inner)
+            .and_then(|c| c.get(1))
+            .and_then(|m| m.as_str().trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+
+        raw_points.push(RoutePoint {
+            lat_deg: lat,
+            lon_deg: lon,
+            elevation_m: ele,
+        });
+    }
+
+    if raw_points.len() < 2 {
+        return Err("GPX file contains fewer than 2 valid track points".to_string());
+    }
+
+    analyze_route_points(&raw_points, &resolved_name, 900)
+}
+
+pub fn extract_route_from_samples(
+    samples: &[TelemetrySample],
+    name: &str,
+) -> Result<AnalyzedRoute, String> {
+    let mut raw_points: Vec<RoutePoint> = Vec::new();
+    for s in samples {
+        if let (Some(lat), Some(lon)) = (s.lat_deg, s.lon_deg)
+            && lat.is_finite()
+            && lon.is_finite()
+        {
+            raw_points.push(RoutePoint {
+                lat_deg: lat,
+                lon_deg: lon,
+                elevation_m: s.elevation_m.filter(|e| e.is_finite()).unwrap_or(0.0),
+            });
+        }
+    }
+    if raw_points.len() < 2 {
+        return Err("Ride FIT file does not contain a GPS track".to_string());
+    }
+    analyze_route_points(&raw_points, name, 900)
+}
+
+fn build_oval_preset(
+    id: &str,
+    name: &str,
+    description: &str,
+    radius_lat_deg: f64,
+    radius_lon_deg: f64,
+    steps: usize,
+    elevation_fn: impl Fn(f64) -> f64,
+) -> BuiltInRoutePreset {
+    let mut points = Vec::with_capacity(steps + 1);
+    let center_lat = 0.05;
+    let center_lon = 0.05;
+    for i in 0..=steps {
+        let frac = (i as f64) / (steps as f64);
+        let angle = frac * PI * 2.0;
+        points.push(RoutePoint {
+            lat_deg: center_lat + angle.sin() * radius_lat_deg,
+            lon_deg: center_lon + angle.cos() * radius_lon_deg,
+            elevation_m: elevation_fn(frac),
+        });
+    }
+    let analyzed = analyze_route_points(&points, name, 900).unwrap_or_else(|_| AnalyzedRoute {
+        name: name.to_string(),
+        points,
+        distance_m: 1000.0,
+        total_ascent_m: 0.0,
+        total_descent_m: 0.0,
+        max_grade_pct: 0.0,
+        min_elevation_m: 0.0,
+        max_elevation_m: 0.0,
+    });
+    BuiltInRoutePreset {
+        id: id.to_string(),
+        description: description.to_string(),
+        loop_route: true,
+        name: analyzed.name,
+        points: analyzed.points,
+        distance_m: analyzed.distance_m,
+        total_ascent_m: analyzed.total_ascent_m,
+        total_descent_m: analyzed.total_descent_m,
+        max_grade_pct: analyzed.max_grade_pct,
+        min_elevation_m: analyzed.min_elevation_m,
+        max_elevation_m: analyzed.max_elevation_m,
+    }
+}
+
+fn build_switchback_climb_preset() -> BuiltInRoutePreset {
+    let mut points: Vec<RoutePoint> = Vec::with_capacity(121);
+    let steps = 120usize;
+    let mut elev = 420.0_f64;
+    for i in 0..=steps {
+        let frac = (i as f64) / (steps as f64);
+        let switchback = (frac * PI * 10.0).sin() * 0.0022;
+        let lat = 0.08 + frac * 0.085;
+        let lon = 0.08 + switchback;
+        let grade_pct = 7.2 + 2.4 * (frac * PI * 6.0).sin() + if frac > 0.78 { 1.8 } else { 0.0 };
+        if let Some(prev) = points.last() {
+            let seg_m = haversine_meters(
+                prev,
+                &RoutePoint {
+                    lat_deg: lat,
+                    lon_deg: lon,
+                    elevation_m: elev,
+                },
+            );
+            elev += (seg_m * grade_pct) / 100.0;
+        }
+        points.push(RoutePoint {
+            lat_deg: lat,
+            lon_deg: lon,
+            elevation_m: elev,
+        });
+    }
+    let analyzed =
+        analyze_route_points(&points, "HC Alpine Switchbacks", 900).unwrap_or_else(|_| {
+            AnalyzedRoute {
+                name: "HC Alpine Switchbacks".to_string(),
+                points,
+                distance_m: 10000.0,
+                total_ascent_m: 800.0,
+                total_descent_m: 0.0,
+                max_grade_pct: 11.0,
+                min_elevation_m: 420.0,
+                max_elevation_m: 1220.0,
+            }
+        });
+    BuiltInRoutePreset {
+        id: "preset-alpine-climb".to_string(),
+        description:
+            "Sustained Hors Catégorie mountain climb with 7–11% switchbacks (~800 m gain)."
+                .to_string(),
+        loop_route: false,
+        name: analyzed.name,
+        points: analyzed.points,
+        distance_m: analyzed.distance_m,
+        total_ascent_m: analyzed.total_ascent_m,
+        total_descent_m: analyzed.total_descent_m,
+        max_grade_pct: analyzed.max_grade_pct,
+        min_elevation_m: analyzed.min_elevation_m,
+        max_elevation_m: analyzed.max_elevation_m,
+    }
+}
+
+pub fn built_in_route_presets() -> Vec<BuiltInRoutePreset> {
+    let neutral_points = [
+        RoutePoint {
+            lat_deg: 0.01,
+            lon_deg: 0.01,
+            elevation_m: 100.0,
+        },
+        RoutePoint {
+            lat_deg: 0.0145,
+            lon_deg: 0.01,
+            elevation_m: 118.0,
+        },
+        RoutePoint {
+            lat_deg: 0.0145,
+            lon_deg: 0.0145,
+            elevation_m: 128.0,
+        },
+        RoutePoint {
+            lat_deg: 0.01,
+            lon_deg: 0.0145,
+            elevation_m: 112.0,
+        },
+        RoutePoint {
+            lat_deg: 0.01,
+            lon_deg: 0.01,
+            elevation_m: 100.0,
+        },
+    ];
+    let neutral =
+        analyze_route_points(&neutral_points, "Neutral Test Loop", 900).unwrap_or(AnalyzedRoute {
+            name: "Neutral Test Loop".to_string(),
+            points: neutral_points.to_vec(),
+            distance_m: 2000.0,
+            total_ascent_m: 28.0,
+            total_descent_m: 28.0,
+            max_grade_pct: 3.6,
+            min_elevation_m: 100.0,
+            max_elevation_m: 128.0,
+        });
+
+    vec![
+        build_oval_preset(
+            "preset-flat-tt",
+            "Flat Tempo Loop",
+            "Fast 10 km circuit with gentle <1.5% false flats for tempo, sweet spot, and TT pacing.",
+            0.0145,
+            0.0145,
+            96,
+            |f| 50.0 + 8.0 * (f * PI * 2.0).sin() + 3.0 * (f * PI * 6.0).sin(),
+        ),
+        build_oval_preset(
+            "preset-rolling-hills",
+            "Rolling Punchers Circuit",
+            "12 km undulating circuit with punchy 4–6% rises and fast descents.",
+            0.0175,
+            0.0175,
+            120,
+            |f| {
+                120.0
+                    + 42.0 * (f * PI * 2.0).sin()
+                    + 26.0 * (f * PI * 6.0).sin()
+                    + 14.0 * (f * PI * 10.0).cos()
+            },
+        ),
+        build_switchback_climb_preset(),
+        BuiltInRoutePreset {
+            id: "preset-neutral-loop".to_string(),
+            description: "Compact 2 km neutral synthetic loop matching the default bridge route."
+                .to_string(),
+            loop_route: true,
+            name: neutral.name,
+            points: neutral.points,
+            distance_m: neutral.distance_m,
+            total_ascent_m: neutral.total_ascent_m,
+            total_descent_m: neutral.total_descent_m,
+            max_grade_pct: neutral.max_grade_pct,
+            min_elevation_m: neutral.min_elevation_m,
+            max_elevation_m: neutral.max_elevation_m,
+        },
+    ]
+}
+
+pub fn get_built_in_route_preset(id: &str) -> Option<BuiltInRoutePreset> {
+    built_in_route_presets()
+        .into_iter()
+        .find(|preset| preset.id == id)
+}

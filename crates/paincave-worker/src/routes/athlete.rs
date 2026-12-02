@@ -1,0 +1,556 @@
+//! `/api/athlete/*` routes: profile, dated thresholds, training blocks, and coaching notes.
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::auth::require_ui_auth;
+use crate::runtime::{
+    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, is_valid_day, now_iso_utc, pct_decode,
+    row_bool, row_opt_f64, row_opt_i64, row_opt_str, row_str,
+};
+use crate::services::pmc_store::{
+    format_block_row, get_effective_thresholds, get_or_create_profile,
+};
+
+#[derive(Debug, Deserialize)]
+struct UpdateProfileBody {
+    display_name: Option<String>,
+    timezone: Option<String>,
+    units: Option<String>,
+    primary_sports: Option<Vec<String>>,
+    features: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateThresholdBody {
+    effective_from: String,
+    ftp_watts: Option<i64>,
+    threshold_pace_s_per_km: Option<f64>,
+    lthr_bpm: Option<i64>,
+    hrmax_bpm: Option<i64>,
+    hrrest_bpm: Option<i64>,
+    cp_watts: Option<i64>,
+    w_prime_j: Option<i64>,
+    weight_kg: Option<f64>,
+    notes: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertBlockBody {
+    name: String,
+    sport: Option<String>,
+    goal_event: Option<String>,
+    target_date: Option<String>,
+    phase: String,
+    start_date: String,
+    end_date: Option<String>,
+    weekly_hours_target: f64,
+    constraints: Option<Value>,
+    active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateNoteBody {
+    category: String,
+    sport: Option<String>,
+    content: String,
+}
+
+/// Dispatch all `/api/athlete/*` routes.
+pub async fn handle_athlete_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
+    let auth = match require_ui_auth(rt, req).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    let uid = &auth.user_id;
+    let path = req.path();
+
+    match (req.method, path.as_str()) {
+        (HttpMethod::Get, "/api/athlete/profile") => get_profile(rt, uid).await,
+        (HttpMethod::Put, "/api/athlete/profile") => put_profile(rt, uid, req).await,
+        (HttpMethod::Get, "/api/athlete/thresholds") => list_thresholds(rt, uid).await,
+        (HttpMethod::Post, "/api/athlete/thresholds") => create_threshold(rt, uid, req).await,
+        (HttpMethod::Get, "/api/athlete/blocks") => list_blocks(rt, uid).await,
+        (HttpMethod::Post, "/api/athlete/blocks") => create_block(rt, uid, req).await,
+        (HttpMethod::Put, p) if p.starts_with("/api/athlete/blocks/") => {
+            let id = p.strip_prefix("/api/athlete/blocks/").unwrap_or("");
+            update_block(rt, uid, &pct_decode(id), req).await
+        }
+        (HttpMethod::Get, "/api/athlete/notes") => list_notes(rt, uid, req).await,
+        (HttpMethod::Post, "/api/athlete/notes") => create_note(rt, uid, req).await,
+        (HttpMethod::Delete, p) if p.starts_with("/api/athlete/notes/") => {
+            let id = p.strip_prefix("/api/athlete/notes/").unwrap_or("");
+            archive_note(rt, uid, &pct_decode(id)).await
+        }
+        _ => AppResponse::error(404, "Not found"),
+    }
+}
+
+async fn get_profile(rt: &dyn Runtime, user_id: &str) -> AppResponse {
+    let profile = match get_or_create_profile(rt, user_id).await {
+        Ok(p) => p,
+        Err(e) => return AppResponse::error(500, e),
+    };
+    let latest_thresholds = match get_effective_thresholds(rt, user_id, None).await {
+        Ok(t) => t,
+        Err(e) => return AppResponse::error(500, e),
+    };
+    AppResponse::json(
+        200,
+        &json!({
+            "profile": profile,
+            "latest_thresholds": latest_thresholds,
+        }),
+    )
+}
+
+async fn put_profile(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppResponse {
+    let body: UpdateProfileBody = match req.json() {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(400, e),
+    };
+    if let Err(e) = get_or_create_profile(rt, user_id).await {
+        return AppResponse::error(500, e);
+    }
+
+    let current = match rt
+        .db_first(
+            "SELECT * FROM athlete_profile WHERE user_id = ?",
+            &[SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return AppResponse::error(404, "Profile not found"),
+        Err(e) => return AppResponse::error(500, e),
+    };
+
+    let display_name = body
+        .display_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| row_str(&current, "display_name"));
+    let timezone = body
+        .timezone
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| row_str(&current, "timezone"));
+    let units = body.units.unwrap_or_else(|| row_str(&current, "units"));
+    if units != "metric" && units != "imperial" {
+        return AppResponse::error(400, "units must be metric or imperial");
+    }
+
+    let sports_json = match body.primary_sports {
+        Some(list) => serde_json::to_string(&list).unwrap_or_else(|_| r#"["cycling"]"#.to_owned()),
+        None => row_str(&current, "primary_sports_json"),
+    };
+    let features_json = match body.features {
+        Some(val) => {
+            serde_json::to_string(&val).unwrap_or_else(|_| r#"{"indoor_trainer":true}"#.to_owned())
+        }
+        None => row_str(&current, "features_json"),
+    };
+    let now = now_iso_utc(rt);
+
+    if let Err(e) = rt
+        .db_run(
+            "UPDATE athlete_profile
+             SET display_name = ?, timezone = ?, units = ?, primary_sports_json = ?, features_json = ?, updated_at = ?
+             WHERE user_id = ?",
+            &[
+                SqlVal::from(display_name),
+                SqlVal::from(timezone),
+                SqlVal::from(units),
+                SqlVal::from(sports_json),
+                SqlVal::from(features_json),
+                SqlVal::from(now),
+                SqlVal::from(user_id),
+            ],
+        )
+        .await
+    {
+        return AppResponse::error(500, e);
+    }
+
+    get_profile(rt, user_id).await
+}
+
+async fn list_thresholds(rt: &dyn Runtime, user_id: &str) -> AppResponse {
+    match rt
+        .db_all(
+            "SELECT * FROM athlete_thresholds WHERE user_id = ? ORDER BY effective_from DESC, created_at DESC",
+            &[SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(rows) => {
+            let formatted: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": row_str(r, "id"),
+                        "effective_from": row_str(r, "effective_from"),
+                        "ftp_watts": row_opt_i64(r, "ftp_watts"),
+                        "threshold_pace_s_per_km": row_opt_f64(r, "threshold_pace_s_per_km"),
+                        "lthr_bpm": row_opt_i64(r, "lthr_bpm"),
+                        "hrmax_bpm": row_opt_i64(r, "hrmax_bpm"),
+                        "hrrest_bpm": row_opt_i64(r, "hrrest_bpm"),
+                        "cp_watts": row_opt_i64(r, "cp_watts"),
+                        "w_prime_j": row_opt_i64(r, "w_prime_j"),
+                        "weight_kg": row_opt_f64(r, "weight_kg"),
+                        "notes": row_opt_str(r, "notes"),
+                        "created_at": row_str(r, "created_at"),
+                    })
+                })
+                .collect();
+            AppResponse::json(200, &json!({ "thresholds": formatted }))
+        }
+        Err(e) => AppResponse::error(500, e),
+    }
+}
+
+async fn create_threshold(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppResponse {
+    let body: CreateThresholdBody = match req.json() {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(400, e),
+    };
+    if !is_valid_day(&body.effective_from) {
+        return AppResponse::error(400, "effective_from must be YYYY-MM-DD");
+    }
+    if let Some(ftp) = body.ftp_watts
+        && !(50..=600).contains(&ftp)
+    {
+        return AppResponse::error(400, "ftp_watts must be between 50 and 600");
+    }
+    if let Some(pace) = body.threshold_pace_s_per_km
+        && !(120.0..=900.0).contains(&pace)
+    {
+        return AppResponse::error(400, "threshold_pace_s_per_km must be between 120 and 900");
+    }
+    if let Some(w) = body.weight_kg
+        && !(35.0..=200.0).contains(&w)
+    {
+        return AppResponse::error(400, "weight_kg must be between 35 and 200");
+    }
+
+    let id = paincave_core::crypto::generate_uuid_v4();
+    let now = now_iso_utc(rt);
+    if let Err(e) = rt
+        .db_run(
+            "INSERT INTO athlete_thresholds (
+               id, user_id, effective_from, ftp_watts, threshold_pace_s_per_km,
+               lthr_bpm, hrmax_bpm, hrrest_bpm, cp_watts, w_prime_j, weight_kg, notes, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlVal::from(id.as_str()),
+                SqlVal::from(user_id),
+                SqlVal::from(body.effective_from.as_str()),
+                SqlVal::from(body.ftp_watts),
+                SqlVal::from(body.threshold_pace_s_per_km),
+                SqlVal::from(body.lthr_bpm),
+                SqlVal::from(body.hrmax_bpm),
+                SqlVal::from(body.hrrest_bpm),
+                SqlVal::from(body.cp_watts),
+                SqlVal::from(body.w_prime_j),
+                SqlVal::from(body.weight_kg),
+                SqlVal::from(body.notes.as_deref()),
+                SqlVal::from(now),
+            ],
+        )
+        .await
+    {
+        return AppResponse::error(400, e);
+    }
+
+    let row = match rt
+        .db_first(
+            "SELECT * FROM athlete_thresholds WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(id), SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return AppResponse::error(500, "Threshold missing after insert"),
+        Err(e) => return AppResponse::error(500, e),
+    };
+    AppResponse::json(201, &json!({ "threshold": row }))
+}
+
+async fn list_blocks(rt: &dyn Runtime, user_id: &str) -> AppResponse {
+    match rt
+        .db_all(
+            "SELECT * FROM training_blocks WHERE user_id = ? ORDER BY active DESC, start_date DESC",
+            &[SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(rows) => {
+            let blocks: Vec<Value> = rows.iter().map(format_block_row).collect();
+            AppResponse::json(200, &json!({ "blocks": blocks }))
+        }
+        Err(e) => AppResponse::error(500, e),
+    }
+}
+
+fn validate_block_body(body: &UpsertBlockBody) -> Result<(), String> {
+    if body.name.trim().is_empty() {
+        return Err("Block name is required".to_owned());
+    }
+    if !matches!(
+        body.phase.as_str(),
+        "base" | "build" | "peak" | "taper" | "recovery"
+    ) {
+        return Err("Invalid training block phase".to_owned());
+    }
+    if !is_valid_day(&body.start_date) {
+        return Err("start_date must be YYYY-MM-DD".to_owned());
+    }
+    if let Some(ref end_d) = body.end_date
+        && !end_d.is_empty()
+        && !is_valid_day(end_d)
+    {
+        return Err("end_date must be YYYY-MM-DD".to_owned());
+    }
+    if !(body.weekly_hours_target > 0.0 && body.weekly_hours_target <= 35.0) {
+        return Err("weekly_hours_target must be > 0 and <= 35".to_owned());
+    }
+    Ok(())
+}
+
+async fn create_block(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppResponse {
+    let body: UpsertBlockBody = match req.json() {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(400, e),
+    };
+    if let Err(e) = validate_block_body(&body) {
+        return AppResponse::error(400, e);
+    }
+    let id = paincave_core::crypto::generate_uuid_v4();
+    let now = now_iso_utc(rt);
+    let constraints_json = body
+        .constraints
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "{}".to_owned());
+    let active = body.active.unwrap_or(true);
+
+    if let Err(e) = rt
+        .db_run(
+            "INSERT INTO training_blocks (
+               id, user_id, name, sport, goal_event, target_date, phase,
+               start_date, end_date, weekly_hours_target, constraints_json, active, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlVal::from(id.as_str()),
+                SqlVal::from(user_id),
+                SqlVal::from(body.name.trim()),
+                SqlVal::from(body.sport.as_deref()),
+                SqlVal::from(body.goal_event.as_deref()),
+                SqlVal::from(body.target_date.as_deref()),
+                SqlVal::from(body.phase.as_str()),
+                SqlVal::from(body.start_date.as_str()),
+                SqlVal::from(body.end_date.as_deref()),
+                SqlVal::from(body.weekly_hours_target),
+                SqlVal::from(constraints_json),
+                SqlVal::from(active),
+                SqlVal::from(now.as_str()),
+                SqlVal::from(now),
+            ],
+        )
+        .await
+    {
+        return AppResponse::error(500, e);
+    }
+
+    match rt
+        .db_first(
+            "SELECT * FROM training_blocks WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(id), SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(r)) => AppResponse::json(201, &json!({ "block": format_block_row(&r) })),
+        _ => AppResponse::error(500, "Block missing after insert"),
+    }
+}
+
+async fn update_block(
+    rt: &dyn Runtime,
+    user_id: &str,
+    block_id: &str,
+    req: &AppRequest,
+) -> AppResponse {
+    let body: UpsertBlockBody = match req.json() {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(400, e),
+    };
+    if let Err(e) = validate_block_body(&body) {
+        return AppResponse::error(400, e);
+    }
+    let now = now_iso_utc(rt);
+    let constraints_json = body
+        .constraints
+        .as_ref()
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_else(|| "{}".to_owned());
+    let active = body.active.unwrap_or(true);
+
+    match rt
+        .db_run(
+            "UPDATE training_blocks
+             SET name = ?, sport = ?, goal_event = ?, target_date = ?, phase = ?,
+                 start_date = ?, end_date = ?, weekly_hours_target = ?,
+                 constraints_json = ?, active = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?",
+            &[
+                SqlVal::from(body.name.trim()),
+                SqlVal::from(body.sport.as_deref()),
+                SqlVal::from(body.goal_event.as_deref()),
+                SqlVal::from(body.target_date.as_deref()),
+                SqlVal::from(body.phase.as_str()),
+                SqlVal::from(body.start_date.as_str()),
+                SqlVal::from(body.end_date.as_deref()),
+                SqlVal::from(body.weekly_hours_target),
+                SqlVal::from(constraints_json),
+                SqlVal::from(active),
+                SqlVal::from(now),
+                SqlVal::from(block_id),
+                SqlVal::from(user_id),
+            ],
+        )
+        .await
+    {
+        Ok(m) if m.changes == 0 => return AppResponse::error(404, "Training block not found"),
+        Err(e) => return AppResponse::error(500, e),
+        Ok(_) => {}
+    }
+
+    match rt
+        .db_first(
+            "SELECT * FROM training_blocks WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(block_id), SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(r)) => AppResponse::json(200, &json!({ "block": format_block_row(&r) })),
+        _ => AppResponse::error(404, "Training block not found"),
+    }
+}
+
+async fn list_notes(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppResponse {
+    let include_archived = req.query_param("archived").as_deref() == Some("1");
+    let sql = if include_archived {
+        "SELECT * FROM coaching_notes WHERE user_id = ? ORDER BY active DESC, created_at DESC"
+    } else {
+        "SELECT * FROM coaching_notes WHERE user_id = ? AND active = 1 ORDER BY created_at DESC"
+    };
+    match rt.db_all(sql, &[SqlVal::from(user_id)]).await {
+        Ok(rows) => {
+            let notes: Vec<Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "id": row_str(r, "id"),
+                        "category": row_str(r, "category"),
+                        "sport": row_opt_str(r, "sport"),
+                        "content": row_str(r, "content"),
+                        "active": row_bool(r, "active"),
+                        "created_at": row_str(r, "created_at"),
+                        "updated_at": row_str(r, "updated_at"),
+                    })
+                })
+                .collect();
+            AppResponse::json(200, &json!({ "notes": notes }))
+        }
+        Err(e) => AppResponse::error(500, e),
+    }
+}
+
+async fn create_note(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppResponse {
+    let body: CreateNoteBody = match req.json() {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(400, e),
+    };
+    if !matches!(
+        body.category.as_str(),
+        "injury" | "preference" | "response" | "equipment" | "schedule" | "health" | "general"
+    ) {
+        return AppResponse::error(400, "Invalid coaching note category");
+    }
+    let content = body.content.trim();
+    if content.is_empty() || content.chars().count() > 1000 {
+        return AppResponse::error(400, "Note content must be 1..=1000 characters");
+    }
+    if let Some(ref s) = body.sport
+        && !matches!(
+            s.as_str(),
+            "cycling" | "running" | "strength" | "mobility" | "other"
+        )
+    {
+        return AppResponse::error(400, "Invalid sport tag");
+    }
+
+    let id = paincave_core::crypto::generate_uuid_v4();
+    let now = now_iso_utc(rt);
+    if let Err(e) = rt
+        .db_run(
+            "INSERT INTO coaching_notes (id, user_id, category, sport, content, active, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 1, ?, ?)",
+            &[
+                SqlVal::from(id.as_str()),
+                SqlVal::from(user_id),
+                SqlVal::from(body.category.as_str()),
+                SqlVal::from(body.sport.as_deref()),
+                SqlVal::from(content),
+                SqlVal::from(now.as_str()),
+                SqlVal::from(now),
+            ],
+        )
+        .await
+    {
+        return AppResponse::error(500, e);
+    }
+
+    match rt
+        .db_first(
+            "SELECT * FROM coaching_notes WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(id), SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(r)) => AppResponse::json(
+            201,
+            &json!({
+                "note": {
+                    "id": row_str(&r, "id"),
+                    "category": row_str(&r, "category"),
+                    "sport": row_opt_str(&r, "sport"),
+                    "content": row_str(&r, "content"),
+                    "active": row_bool(&r, "active"),
+                    "created_at": row_str(&r, "created_at"),
+                    "updated_at": row_str(&r, "updated_at"),
+                }
+            }),
+        ),
+        _ => AppResponse::error(500, "Note missing after insert"),
+    }
+}
+
+async fn archive_note(rt: &dyn Runtime, user_id: &str, note_id: &str) -> AppResponse {
+    let now = now_iso_utc(rt);
+    match rt
+        .db_run(
+            "UPDATE coaching_notes SET active = 0, updated_at = ? WHERE id = ? AND user_id = ?",
+            &[
+                SqlVal::from(now),
+                SqlVal::from(note_id),
+                SqlVal::from(user_id),
+            ],
+        )
+        .await
+    {
+        Ok(m) if m.changes > 0 => AppResponse::json(200, &json!({ "ok": true })),
+        Ok(_) => AppResponse::error(404, "Note not found"),
+        Err(e) => AppResponse::error(500, e),
+    }
+}

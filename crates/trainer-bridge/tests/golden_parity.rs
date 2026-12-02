@@ -60,8 +60,8 @@ struct GoldenFixture {
 
 #[test]
 fn rust_physiology_matches_typescript_golden_ride_fixture() -> anyhow::Result<()> {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../packages/shared/fixtures/golden-ride.json");
+    let fixture_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../paincave-core/fixtures/golden-ride.json");
     let raw = std::fs::read_to_string(&fixture_path)?;
     let fixture: GoldenFixture = serde_json::from_str(&raw)?;
 

@@ -93,6 +93,44 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn update_ride_metadata(&self, ride_uuid: &str, meta_json: &str) -> anyhow::Result<()> {
+        let conn = self.lock_conn()?;
+        let updated = conn.execute(
+            "UPDATE active_rides SET meta_json = ? WHERE ride_uuid = ? AND finished = 0",
+            params![meta_json, ride_uuid],
+        )?;
+        if updated == 0 {
+            anyhow::bail!("unfinished ride {ride_uuid} no longer exists");
+        }
+        Ok(())
+    }
+
+    pub fn load_ride_metadata(&self, ride_uuid: &str) -> anyhow::Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT meta_json FROM active_rides WHERE ride_uuid = ? AND finished = 0",
+            params![ride_uuid],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("loading active ride metadata")
+    }
+
+    pub fn load_ride_samples(&self, ride_uuid: &str) -> anyhow::Result<Vec<TelemetrySample>> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT sample_json FROM ride_samples WHERE ride_uuid = ? ORDER BY t_s ASC")?;
+        let rows = stmt
+            .query_map(params![ride_uuid], |row| {
+                let json: String = row.get(0)?;
+                Ok(json)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        rows.into_iter()
+            .map(|json| serde_json::from_str(&json).context("deserializing recovered ride sample"))
+            .collect()
+    }
+
     pub fn append_sample(&self, ride_uuid: &str, sample: &TelemetrySample) -> anyhow::Result<()> {
         let json = serde_json::to_string(sample)?;
         let conn = self.lock_conn()?;
@@ -256,6 +294,15 @@ mod tests {
         let unfinished = store.detect_unfinished_rides()?;
         assert_eq!(unfinished.len(), 1);
         assert_eq!(unfinished[0].sample_count, 1);
+
+        store.update_ride_metadata("uuid-1", "{\"elapsed_s\":1}")?;
+        assert_eq!(
+            store.load_ride_metadata("uuid-1")?.as_deref(),
+            Some("{\"elapsed_s\":1}")
+        );
+        let recovered_samples = store.load_ride_samples("uuid-1")?;
+        assert_eq!(recovered_samples.len(), 1);
+        assert_eq!(recovered_samples[0].t_s, 0);
 
         store.finish_and_queue_upload("uuid-1", "{\"ride_uuid\":\"uuid-1\"}", &[1, 2, 3], 1000)?;
         assert_eq!(store.detect_unfinished_rides()?.len(), 0);

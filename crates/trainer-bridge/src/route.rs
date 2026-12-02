@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+pub use paincave_core::protocol::{RoutePayload, RoutePoint};
 
 const BIKE_MASS_KG: f64 = 8.0;
 const DEFAULT_RIDER_MASS_KG: f64 = 75.0;
@@ -10,33 +10,6 @@ const DRIVETRAIN_EFFICIENCY: f64 = 0.97;
 const MAX_SPEED_KPH: f64 = 75.0;
 const MIN_GRADE_PCT: f64 = -15.0;
 const MAX_GRADE_PCT: f64 = 22.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct RoutePoint {
-    pub lat_deg: f64,
-    pub lon_deg: f64,
-    pub elevation_m: f64,
-}
-
-fn default_loop_route() -> bool {
-    true
-}
-
-fn default_trainer_difficulty_pct() -> u8 {
-    100
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RoutePayload {
-    pub name: String,
-    pub points: Vec<RoutePoint>,
-    #[serde(default = "default_loop_route")]
-    pub loop_route: bool,
-    #[serde(default)]
-    pub sim_mode: bool,
-    #[serde(default = "default_trainer_difficulty_pct")]
-    pub trainer_difficulty_pct: u8,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SyntheticRoutePosition {
@@ -181,6 +154,19 @@ impl SyntheticRoute {
 
     pub fn reset(&mut self) {
         self.cumulative_distance_m = 0.0;
+        self.current_speed_ms = 0.0;
+    }
+
+    pub fn restore_distance_m(&mut self, distance_m: f64) {
+        if !distance_m.is_finite() {
+            self.reset();
+            return;
+        }
+        self.cumulative_distance_m = if self.loop_route {
+            distance_m.max(0.0).rem_euclid(self.total_distance_m)
+        } else {
+            distance_m.clamp(0.0, self.total_distance_m)
+        };
         self.current_speed_ms = 0.0;
     }
 
@@ -365,7 +351,7 @@ fn haversine_m(start: RoutePoint, end: RoutePoint) -> f64 {
     let delta_lon = (end.lon_deg - start.lon_deg).to_radians();
     let a =
         (delta_lat / 2.0).sin().powi(2) + lat1.cos() * lat2.cos() * (delta_lon / 2.0).sin().powi(2);
-    2.0 * EARTH_RADIUS_M * a.sqrt().asin()
+    2.0 * EARTH_RADIUS_M * a.sqrt().min(1.0).asin()
 }
 
 #[cfg(test)]
@@ -377,6 +363,16 @@ mod tests {
         let route = SyntheticRoute::default();
         assert!(route.total_distance_m() > 1_900.0);
         assert!(route.total_distance_m() < 2_300.0);
+    }
+
+    #[test]
+    fn route_can_restore_cumulative_distance_for_crash_recovery() {
+        let mut route = SyntheticRoute::default();
+        route.restore_distance_m(750.0);
+        assert_eq!(route.distance_m(), 750.0);
+        let position = route.position_at(route.distance_m());
+        assert!(position.lat_deg.is_finite());
+        assert!(position.lon_deg.is_finite());
     }
 
     #[test]

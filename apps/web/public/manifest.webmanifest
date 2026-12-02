@@ -1,9 +1,0 @@
-{
-  "name": "PainCave",
-  "short_name": "PainCave",
-  "description": "Personal Health, Multi-Sport Training & Smart Trainer Platform",
-  "start_url": "/",
-  "display": "standalone",
-  "background_color": "#f4f0e8",
-  "theme_color": "#2d6a4f"
-}

@@ -20,28 +20,28 @@
                                    │ HTTPS
                                    ▼
 ┌──────────────────────────────────────────────────────────────────────┐
-│ Cloudflare Worker (apps/worker) — Single Deployable Unit             │
-│  • Hono REST API (/api/*)                                            │
+│ Cloudflare Worker (crates/paincave-worker) — Pure-Rust Deployable Unit│
+│  • workers-rs REST API (/api/*)                                      │
 │  • Stateless Streamable HTTP MCP Server (/mcp)                       │
-│  • Static Assets (apps/web/dist — React + Vite + Tailwind + uPlot)   │
+│  • Static Assets (crates/paincave-web/dist — Leptos WASM + CSS)      │
 │  • D1 (SQLite): thresholds, workouts, calendar, rides, PMC, memory   │
-│  • R2: raw .fit files & deterministic .zwo/.erg exports              │
-│  • Outbound Strava OAuth + .fit uploader (ctx.waitUntil)             │
+│  • R2: raw .fit files & deterministic .zwo/.erg/.fit exports         │
+│  • Outbound Strava OAuth + .fit uploader & Garmin Connect sync       │
 └──────────────────────────┬───────────────────────────┬───────────────┘
                            │ HTTPS                     │ HTTPS (device token,
                            │ (session cookie)          │  idempotent ride_uuid)
                            ▼                           ▼
 ┌──────────────────────────────────────┐   ┌───────────────────────────────────────┐
-│ Basement Chrome PWA (apps/web)       │   │ trainer-bridge (crates/trainer-bridge)│
-│  • Live 1Hz uPlot power/HR/target    │◄─►│  • Rust single binary (systemd)       │
+│ Basement Chrome PWA (paincave-web)   │   │ trainer-bridge (crates/trainer-bridge)│
+│  • Live 1Hz SVG power/HR/target      │◄─►│  • Rust single binary (systemd)       │
 │  • Start/Pause/Skip/ERG bias +/-     │WS │  • Owns 1Hz workout engine & clock    │
 │  • Calendar, Ride Analytics, Strava  │   │  • ERG spiral-of-death guard          │
 │  • Auto-reloads on deploy when idle  │   │  • Crash-safe local SQLite ride log   │
-│  • Offline cache via Service Worker  │   │  • rustyfit .fit encoder + summary    │
+│  • Offline cache via Service Worker  │   │  • paincave-core .fit encoder+summary │
 └──────────────────────────────────────┘   │  • Retryable Cloudflare uploader      │
                                            │  • TrainerTransport trait:            │
                                            │     - MockTransport (E2E/dev)         │
-                                           │     - BleTransport (btleplug + ftms)  │
+                                           │     - BleTransport (zbus + ftms)      │
                                            │     - AntTransport (optional phase 2) │
                                            └───────────────────┬───────────────────┘
                                                                │ BLE / ANT+
@@ -53,62 +53,65 @@
 
 ## 3. Component Responsibilities
 
-### 3.1 `packages/shared` (Pure TypeScript, Zero Runtime Dependencies Beyond Zod)
-- Canonical Zod schemas: `WorkoutSpec`, `FlattenedStep`, `RideSummaryPayload`, `IntervalExecution`, `AthleteThresholds`, `BridgeCommand`, `BridgeEvent`.
+### 3.1 `crates/paincave-core` (Shared `wasm32`-Compatible Pure-Rust Domain Core)
+- Canonical serde structs & validators: `WorkoutSpec`, `RunWorkoutSpec`, `StrengthWorkoutSpec`, `FlattenedStep`, `RideUploadSummary`, `IntervalExecution`, `AthleteThresholds`, `BridgeCommand`, `BridgeEvent`.
 - Deterministic compilers:
-  - `flattenWorkout(spec, ftpWatts) -> FlattenedStep[]` (expands repeats, converts `%FTP` to integer watts, computes step offsets).
-  - `predictWorkoutLoad(spec, ftpWatts) -> { duration_s, np, if, tss, zone_seconds }`.
-  - `toZwoXml(spec)` & `toErgText(spec, ftpWatts)` for GoldenCheetah/external interoperability.
+  - `flatten_workout(spec, ftp_watts) -> Vec<FlattenedStep>` (expands repeats, converts `%FTP` to integer watts, computes step offsets).
+  - `predict_workout_load(spec, ftp_watts) -> WorkoutLoadPrediction` (`duration_s`, `np_watts`, `intensity_factor`, `tss`, `zone_seconds`).
+  - `to_zwo_xml`, `to_erg_text`, and `encode_workout_to_fit` for Zwift/GoldenCheetah/Garmin interoperability.
+  - Pure-Rust `.FIT` parser (`parse_fit_records`), `.zip` STORE/DEFLATE unwrapper, GPX route analyzer, and Strava CSV / Garmin wellness importer.
 - Deterministic physiology engine:
   - Normalized Power (30s rolling 4th power), IF, TSS, VI, EF, Pw:HR aerobic decoupling, HRR-60s, time > 90% HRmax, Coggan Power Z1–Z7, HR Z1–Z5.
   - $O(N)$ prefix-sum Mean Maximal Power (MMP) across 11 durations (`5s`..`3600s`).
   - 2-parameter Critical Power (`CP`) & `W'` estimation + eFTP.
-  - Daily PMC (`CTL` $\tau=42$, `ATL` $\tau=7$, `TSB`, 7-day ramp rate).
+  - Daily PMC (`CTL` $\tau=42$, `ATL` $\tau=7$, `TSB`, 7-day ramp rate) & running metrics (GAP, Minetti cost, best efforts).
 
-### 3.2 `apps/worker` (Cloudflare Worker)
+### 3.2 `crates/paincave-worker` (Pure-Rust Cloudflare Worker via `workers-rs`)
 - **Routing:**
-  - `/api/auth/*` — Login, logout, session check (HttpOnly `SameSite=Lax` cookie signed with HMAC-SHA256 via Web Crypto).
+  - `/api/auth/*` — Google OAuth 2.0 PKCE + Better Auth HMAC-SHA256 cookies + device tokens (WebCrypto/HMAC).
   - `/api/athlete/*` — Profile, threshold history, training blocks, training notes.
-  - `/api/workouts/*` — CRUD for canonical workout JSON + `/api/workouts/:id/export.zwo` & `.erg`.
-  - `/api/calendar/*` — Planned sessions CRUD.
+  - `/api/workouts/*` — CRUD for canonical multi-sport workout JSON + `/api/workouts/:id/export.{zwo,erg,fit}`.
+  - `/api/calendar/*` — Planned sessions CRUD + interference warnings.
   - `/api/rides/*` — Idempotent ride ingestion (`POST /api/rides` accepting multipart `.fit` + precomputed summary JSON, authenticated via session cookie or `X-Bridge-Token`), manual `.fit` upload, ride listing, detail, interval breakdown, downsampled timeseries, and post-ride RPE/feel/notes updates.
-  - `/api/fitness/*` — Daily PMC series, rolling 42d/90d power curve, weekly summaries.
+  - `/api/fitness/*` — Daily PMC series, rolling 42d/90d power curve, weekly summaries, 7d/60d biometrics baselines.
   - `/api/strava/*` — OAuth connect/callback, manual retry upload, connection status.
-  - `/api/version` — Returns `{ build_sha, built_at }` for PWA idle auto-reload.
-  - `/mcp` — Stateless Streamable HTTP MCP endpoint protected by Bearer token (CLI/desktop) and OAuth 2.1 (`@cloudflare/workers-oauth-provider` for Claude Web/Mobile & ChatGPT).
-  - `/*` — Static Assets serving `apps/web/dist` with SPA fallback to `index.html`.
+  - `/api/garmin/*` — Personal API key connect, paginated sync + ZIP FIT extraction, disconnect.
+  - `/api/import/*` — Bulk historical batch importer (`POST /api/import/batch`) & PMC rebuild.
+  - `/api/version` — Returns `{ build_sha, app_env }` for PWA idle auto-reload.
+  - `/mcp` — Stateless Streamable HTTP MCP endpoint protected by Bearer token or OAuth 2.1 + PKCE + DCR.
+  - `/*` — Static Assets serving `crates/paincave-web/dist` with SPA fallback to `index.html`.
 - **10ms Free Tier CPU Budget:**
-  - Heavy computation (FIT encoding + 1Hz analytics + MMP) happens inside `trainer-bridge` (or browser for manual `.fit` uploads) before `POST /api/rides`.
-  - Worker validates summary bounds, streams `.fit` directly into R2, writes summary/intervals/peaks in one `env.DB.batch([...])`, updates `daily_pmc` from the ride date forward, and dispatches Strava upload via `ctx.waitUntil(...)`.
+  - Heavy computation (FIT encoding + 1Hz analytics + MMP) happens inside `trainer-bridge` (or browser WASM for manual `.fit`/`.zip` uploads) before `POST /api/rides`.
+  - Worker validates summary bounds, streams `.fit` directly into R2, writes summary/intervals/peaks in D1, updates `daily_pmc` from the ride date forward, and dispatches Strava upload via `ctx.waitUntil(...)`.
 
 ### 3.3 `crates/trainer-bridge` (Rust Single Binary on Basement Linux)
 - **HTTP & WebSocket Server (`axum` on `127.0.0.1:8765`):**
-  - `GET /health` — `{ status, version, transport, trainer_connected, hr_connected, workout_state, pending_uploads }`.
+  - `GET /health` — `{ status, version, transport, trainer_connected, hr_connected, workout_state, pending_uploads, unfinished_rides }`.
   - `GET /ws` — Bidirectional JSON WebSocket for the Chrome PWA (with CORS/Origin allowlist for configured Cloudflare origin + localhost dev).
 - **Workout State Machine (`Idle` → `Armed` → `Running` ⇄ `Paused` / `AutoPaused` → `Completed`):**
   - Runs on a monotonic 1Hz `tokio::time::interval` tick.
   - Supports modes: `erg` (steady or linear ramp), `slope` (grade % for free-ride / FTP tests), `resistance` (%).
   - **ERG Spiral-of-Death Guard:** If in `erg` mode and cadence drops to `0` for >= 3 consecutive seconds while elapsed > 0, transitions to `AutoPaused` and sets safe recovery wattage (`min(100W, 0.45 * target)`). When cadence rises >= 40 RPM for 2 consecutive seconds, smoothly ramps target back to full interval watts over 3 seconds and resumes.
-  - **Live Controls:** `pause`, `resume`, `skip_step`, `prev_step`, `extend_step(seconds)`, `set_erg_bias(pct)` (e.g., 85%–115%), `stop_and_save`, `discard`.
+  - **Live Controls:** `pause`, `resume`, `skip_step`, `prev_step`, `extend_step(seconds)`, `set_erg_bias(pct)` (e.g., 50%–150%), `stop_and_save`, `discard`.
 - **Crash-Safe Recording & Upload Queue:**
   - Opens a local SQLite WAL database (`$PAINCAVE_DATA_DIR/bridge.db`).
   - Generates a UUIDv4 `ride_uuid` on workout start; inserts each 1Hz sample immediately.
   - If power/process restarts mid-ride, detects an unfinished ride on startup and offers recovery/finalization.
-  - On `stop_and_save`: encodes standard `.fit` using `rustyfit`, computes summary + per-interval compliance + $O(N)$ prefix-sum MMP + data quality flags in Rust (matching `packages/shared` formulas via shared golden test vectors!), queues upload, and retries with exponential backoff until Cloudflare returns `200`/`201`/`409`.
+  - On `stop_and_save`: encodes standard `.fit` using `paincave-core`, computes summary + per-interval compliance + $O(N)$ prefix-sum MMP + data quality flags deterministically, queues upload, and retries with exponential backoff until Cloudflare returns `200`/`201`/`409`.
 - **CLI Modes:**
-  - `trainer-bridge serve` — Normal daemon mode (uses configured transport: `ble`, `mock`, or `ant`).
+  - `trainer-bridge serve` — Normal daemon mode (uses configured transport: `ble` or `mock`).
   - `trainer-bridge serve --mock --time-scale 60` — Accelerated simulated ride mode for autonomous E2E verification.
   - `trainer-bridge probe-ble` — 10-second BLE hardware diagnostic for KICKR v5 & Polar H10 on the basement Linux machine.
 
-### 3.4 `apps/web` (React + Vite + Tailwind + uPlot PWA)
+### 3.4 `crates/paincave-web` (Leptos 0.8 CSR WASM PWA via Trunk)
 - **Views:**
-  1. **Ride (Live Player):** Big readable Power (3s + instant), Target Power, HR, Cadence, Interval timer, Interval Cue banner, live scrolling `uPlot` chart overlaid on the workout profile, ERG +/- bias buttons, Pause/Skip/Finish, and 10-second post-ride RPE/Feel/Notes modal.
-  2. **Calendar & Workouts:** Weekly calendar showing planned vs. completed sessions, workout library, workout detail/preview chart, `.zwo`/`.erg` download, "Load on Trainer" one-click handoff.
-  3. **Analytics:** PMC (`CTL`/`ATL`/`TSB`) chart, 42d/90d/All-time MMP curve, recent rides table, per-ride interval compliance breakdown, manual `.fit` upload dropzone.
-  4. **Settings:** Athlete thresholds (FTP/LTHR/HRmax/weight), Bridge connection URL (`ws://127.0.0.1:8765/ws`) & live sensor status, Strava connect/status, MCP endpoint info.
+  1. **Overview & Ride Detail:** Multi-sport readiness metrics (HRV, RHR, sleep, Body Battery), PMC summary, upcoming planned sessions, AI memory notes, Remote MCP endpoint copy card, and client-side outdoor `.fit`/`.zip` parsing in WASM.
+  2. **Trainer Workspace (`Live Ride`, `Routes`, `Bridge`):** Big readable Power (3s + instant), Target Power, HR, Cadence + guidance pill, Interval timer, SVG profile & live telemetry chart, grade-colored GPX route elevation/GPS trace, ERG +/- bias buttons, Pause/Skip/Finish, and post-ride RPE/Feel/Notes + HTML5 Canvas 1200x630 PNG card modal.
+  3. **Calendar & Workouts:** 28-day grid + scheduler, multi-sport library with `.zwo`/`.erg`/`.mrc` client-side import, `.FIT` export links, and one-click "Load on Trainer" handoff.
+  4. **Trends & Settings:** PMC (`CTL`/`ATL`/`TSB`), 42d/90d MMP curve + CP/W', weekly bars, threshold snapshots, training blocks, Strava/Garmin backfill integrations, and personal `bridge`/`importer`/`mcp` token management.
 - **Auto-Update & Offline Behavior:**
-  - Service Worker caches static bundle for offline basement startup.
-  - Polls `/api/version` every 5 minutes *only when bridge workout state is `Idle`*; reloads automatically when `build_sha` changes.
+  - Service Worker caches static Trunk bundle (`index.html`, `.wasm`, `.js`, `.css`) for offline basement startup.
+  - Polls `/api/version` every 60 seconds *only when bridge workout state is `Idle`*; reloads automatically when `build_sha` changes.
 
 ---
 

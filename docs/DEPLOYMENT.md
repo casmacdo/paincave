@@ -9,9 +9,9 @@ This guide takes PainCave from verified source code to production across:
 
 ## 1. Prerequisites
 
-- Node.js 22+ and npm
-- Rust toolchain (`cargo` 1.85+)
-- Cloudflare account + Wrangler CLI (`npx wrangler login`)
+- Rust toolchain (`cargo` 1.85+) with `wasm32-unknown-unknown` target, `rustfmt`, `clippy`
+- `trunk` (`cargo install --locked trunk`) and `worker-build` (`cargo install --locked worker-build`)
+- Cloudflare account + Wrangler CLI (`wrangler login`)
 - Linux trainer PC with BlueZ 5 (`bluetoothd` active)
 - Optional: Personal Strava API application for automatic `.fit` uploads
 
@@ -24,23 +24,23 @@ All commands below assume you run them from the repository root unless noted oth
 ### 2.1 Authenticate Wrangler
 
 ```bash
-cd apps/worker
-npx wrangler login
+cd crates/paincave-worker
+wrangler login
 ```
 
 ### 2.2 Create D1 Database and R2 Bucket
 
 ```bash
-npx wrangler d1 create paincave-db
-npx wrangler r2 bucket create paincave-rides
+wrangler d1 create paincave-db
+wrangler r2 bucket create paincave-rides
 ```
 
-Copy the UUID returned by `wrangler d1 create paincave-db` into `apps/worker/wrangler.jsonc` under `d1_databases[0].database_id`.
+Copy the UUID returned by `wrangler d1 create paincave-db` into `crates/paincave-worker/wrangler.jsonc` under `d1_databases[0].database_id` (or use `PAINCAVE_D1_DATABASE_ID` with `cargo run -q -p paincave-cli -- prepare-wrangler-config`).
 
 ### 2.3 Apply Production D1 Schema Migrations
 
 ```bash
-npx wrangler d1 migrations apply paincave-db --remote
+wrangler d1 migrations apply paincave-db --remote
 ```
 
 ---
@@ -59,10 +59,11 @@ openssl rand -hex 32   # use as MCP_BEARER_TOKEN
 Upload the required secrets to Cloudflare Workers:
 
 ```bash
-cd apps/worker
-npx wrangler secret put SESSION_SIGNING_SECRET
-npx wrangler secret put BRIDGE_DEVICE_TOKEN
-npx wrangler secret put MCP_BEARER_TOKEN
+cd crates/paincave-worker
+wrangler secret put SESSION_SIGNING_SECRET
+wrangler secret put BETTER_AUTH_SECRET
+wrangler secret put BRIDGE_DEVICE_TOKEN
+wrangler secret put MCP_BEARER_TOKEN
 ```
 
 ### Google Sign-In Secrets
@@ -76,9 +77,9 @@ https://<your-worker-subdomain>.workers.dev/api/auth/callback/google
 Then add the OAuth credentials as Worker secrets:
 
 ```bash
-npx wrangler secret put GOOGLE_CLIENT_ID
-npx wrangler secret put GOOGLE_CLIENT_SECRET
-npx wrangler secret put PUBLIC_APP_URL
+wrangler secret put GOOGLE_CLIENT_ID
+wrangler secret put GOOGLE_CLIENT_SECRET
+wrangler secret put PUBLIC_APP_URL
 ```
 
 Set `PUBLIC_APP_URL` to `https://<your-worker-subdomain>.workers.dev` when prompted.
@@ -91,8 +92,8 @@ If you want indoor `.fit` rides automatically uploaded to Strava after finishing
 2. Add the credentials as Worker secrets:
 
 ```bash
-npx wrangler secret put STRAVA_CLIENT_ID
-npx wrangler secret put STRAVA_CLIENT_SECRET
+wrangler secret put STRAVA_CLIENT_ID
+wrangler secret put STRAVA_CLIENT_SECRET
 ```
 
 ---
@@ -102,9 +103,9 @@ npx wrangler secret put STRAVA_CLIENT_SECRET
 From the repository root:
 
 ```bash
-npm run build
-cd apps/worker
-npx wrangler deploy
+(cd crates/paincave-web && trunk build --release)
+cd crates/paincave-worker
+wrangler deploy
 ```
 
 Once deployed:
@@ -263,14 +264,14 @@ curl -fsS http://127.0.0.1:8765/health
 Before pushing changes or deploying an update:
 
 ```bash
-# Static checks + Rust tests + TypeScript/Worker/Web suites + secret/PII scan
+# Static checks + Rust tests + WASM clippy & release builds + secret/PII scan
 ./scripts/verify.sh --strict
 
 # Full vertical E2E simulation (Wrangler D1/R2 + Rust 60x mock bridge + MCP + FIT round-trip)
 ./scripts/sim-e2e.sh
 
 # Release binary + production web bundle + Wrangler dry-run bundle check
-cargo build --release --manifest-path crates/trainer-bridge/Cargo.toml
-npm run build
-CI=1 npm --workspace @paincave/worker run deploy:dry-run </dev/null
+cargo build --release -p paincave-bridge
+(cd crates/paincave-web && trunk build --release)
+(cd crates/paincave-worker && wrangler deploy --dry-run --outdir /tmp/paincave-worker-dryrun)
 ```

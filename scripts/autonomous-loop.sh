@@ -42,9 +42,9 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   echo " PainCave Autonomous Loop — Iteration $iter / $MAX_ITERATIONS"
   echo "========================================================================"
 
-  NEXT_JSON="$(node scripts/next-task.mjs --json)"
-  ALL_DONE="$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.done ? "true" : "false");' "$NEXT_JSON")"
-  TASK_ID="$(node -e 'const d = JSON.parse(process.argv[1]); console.log(d.task ? d.task.id : "");' "$NEXT_JSON")"
+  NEXT_JSON="$(cargo run -q -p paincave-cli -- next-task --json)"
+  ALL_DONE="$(cargo run -q -p paincave-cli -- next-task --field done)"
+  TASK_ID="$(cargo run -q -p paincave-cli -- next-task --field id)"
 
   if [[ "$ALL_DONE" == "true" ]]; then
     echo "==> All tasks in automation/tasks.json are DONE. Exiting cleanly."
@@ -116,11 +116,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   set -e
 
   # Check current status in tasks.json
-  CUR_STATUS="$(node -e '
-    const fs = require("node:fs");
-    const d = JSON.parse(fs.readFileSync("automation/tasks.json", "utf8"));
-    console.log(d.tasks.find((t) => t.id === process.argv[1])?.status ?? "");
-  ' "$TASK_ID")"
+  CUR_STATUS="$(cargo run -q -p paincave-cli -- task-status "$TASK_ID")"
 
   if [[ "$CUR_STATUS" == "blocked" ]]; then
     echo "==> Agent marked $TASK_ID as BLOCKED. Halting for human input."
@@ -129,7 +125,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
 
   if [[ "$AGENT_RC" -eq 0 && "$VERIFY_RC" -eq 0 ]]; then
     if [[ "$CUR_STATUS" != "done" ]]; then
-      node scripts/update-task.mjs "$TASK_ID" done --note "Completed and verified by autonomous loop (attempt $ATTEMPT)"
+      cargo run -q -p paincave-cli -- update-task "$TASK_ID" done --note "Completed and verified by autonomous loop (attempt $ATTEMPT)"
     fi
     if [[ "$AUTO_COMMIT" -eq 1 ]]; then
       git add -A
@@ -146,7 +142,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
     echo "==> Attempt $ATTEMPT for $TASK_ID FAILED (agent_rc=$AGENT_RC, verify_rc=$VERIFY_RC)."
     if [[ "$CONSECUTIVE_FAILURES" -ge "$MAX_CONSECUTIVE_FAILURES" ]]; then
       echo "==> CIRCUIT BREAKER TRIPPED after $MAX_CONSECUTIVE_FAILURES consecutive failures on $TASK_ID."
-      node scripts/update-task.mjs "$TASK_ID" blocked --note "Circuit breaker tripped after $MAX_CONSECUTIVE_FAILURES failed attempts. See $VERIFY_LOG"
+      cargo run -q -p paincave-cli -- update-task "$TASK_ID" blocked --note "Circuit breaker tripped after $MAX_CONSECUTIVE_FAILURES failed attempts. See $VERIFY_LOG"
       exit 4
     fi
   fi

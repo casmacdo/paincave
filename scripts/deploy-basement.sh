@@ -8,7 +8,7 @@ if [[ -z ${BASEMENT_HOST:-} || $BASEMENT_HOST == -* ]]; then
 fi
 
 if [[ ${1:-} == --watch ]]; then
-  exec python3 scripts/watch-basement.py
+  exec cargo run -q -p paincave-cli -- watch-basement
 elif (( $# )); then
   echo "Usage: BASEMENT_HOST=user@trainer-pc scripts/deploy-basement.sh [--watch]" >&2
   exit 1

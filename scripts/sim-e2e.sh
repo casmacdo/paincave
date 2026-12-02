@@ -1,17 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Vertical E2E Simulation Loop (Loop 2)
+# Vertical E2E Simulation Loop (Pure Rust Worker + Leptos Web + Trainer Bridge + CLI)
 # Exercises Cloudflare Worker (local D1 + R2) <-> Rust trainer-bridge (60x mock) <-> MCP & WebSocket
 # across two isolated users (User A: indoor cycling bridge, User B: Garmin runner + strength + .FIT export).
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
-
-if [[ ! -f scripts/sim-e2e-driver.mjs ]]; then
-  echo "Missing scripts/sim-e2e-driver.mjs" >&2
-  exit 1
-fi
 
 # Use isolated high ports by default so E2E never collides with a live local trainer-bridge (8765) or dev worker (8787).
 E2E_WORKER_PORT="${E2E_WORKER_PORT:-18787}"
@@ -63,9 +58,22 @@ wait_for_http() {
   return 1
 }
 
-echo "==> [sim-e2e] Building @paincave/web assets and Rust trainer-bridge"
-npm --workspace @paincave/web run build >/dev/null
-cargo build --manifest-path crates/trainer-bridge/Cargo.toml
+# Prepend cached trunk / worker-build binaries if present
+for cache_dir in "$HOME"/.cache/trunk/* "$HOME"/.cache/worker-build/*; do
+  if [[ -d "${cache_dir}/bin" ]]; then
+    export PATH="${cache_dir}/bin:${PATH}"
+  elif [[ -d "$cache_dir" ]]; then
+    export PATH="${cache_dir}:${PATH}"
+  fi
+done
+
+echo "==> [sim-e2e] Building paincave-web assets, trainer-bridge, and paincave-cli"
+TRUNK_FLAGS=(build --release)
+if [[ -d "$HOME/.cache/trunk" ]]; then
+  TRUNK_FLAGS+=(--offline)
+fi
+(cd crates/paincave-web && trunk "${TRUNK_FLAGS[@]}" >/dev/null)
+cargo build -p paincave-bridge -p paincave-cli
 
 E2E_SESSION_SECRET="$(openssl rand -hex 24)"
 E2E_BETTER_AUTH_SECRET="$(openssl rand -hex 24)"
@@ -74,13 +82,13 @@ E2E_MCP_TOKEN="$(openssl rand -hex 24)"
 
 echo "==> [sim-e2e] Applying local D1 migrations & starting Cloudflare Worker on :${E2E_WORKER_PORT}"
 (
-  cd apps/worker
-  CI=1 npx wrangler d1 migrations apply paincave-db --local --persist-to "$TMP_DIR/wrangler-state" </dev/null >/dev/null
+  cd crates/paincave-worker
+  CI=1 wrangler d1 migrations apply paincave-db --local --persist-to "$TMP_DIR/wrangler-state" </dev/null >/dev/null
 )
 
 (
-  cd apps/worker
-  exec env CI=1 npx wrangler dev --local --ip 127.0.0.1 --port "$E2E_WORKER_PORT" \
+  cd crates/paincave-worker
+  exec env CI=1 wrangler dev --local --ip 127.0.0.1 --port "$E2E_WORKER_PORT" \
     --persist-to "$TMP_DIR/wrangler-state" \
     --var "SESSION_SIGNING_SECRET:$E2E_SESSION_SECRET" \
     --var "BETTER_AUTH_SECRET:$E2E_BETTER_AUTH_SECRET" \
@@ -123,6 +131,6 @@ E2E_BETTER_AUTH_SECRET="$E2E_BETTER_AUTH_SECRET" \
 E2E_WRANGLER_STATE="$TMP_DIR/wrangler-state" \
 E2E_BRIDGE_TOKEN="$E2E_BRIDGE_TOKEN" \
 E2E_MCP_TOKEN="$E2E_MCP_TOKEN" \
-  node scripts/sim-e2e-driver.mjs --worker-url "$E2E_WORKER_URL" --bridge-url "$E2E_BRIDGE_URL"
+  ./target/debug/paincave-cli sim-e2e --worker-url "$E2E_WORKER_URL" --bridge-url "$E2E_BRIDGE_URL"
 
 echo "==> [sim-e2e] Vertical E2E simulation PASSED"

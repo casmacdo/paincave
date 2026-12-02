@@ -1,0 +1,414 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
+use paincave_worker::multipart::{MultipartBuilder, parse_multipart};
+use paincave_worker::runtime::{
+    HttpMethod, HttpResponseOut, now_unix_s, pct_encode, today_utc_day,
+};
+use paincave_worker::services::strava_client::{
+    StravaRideDescriptionInput, StravaWorkIntervalInfo, format_strava_ride_description,
+};
+use serde_json::{Value, json};
+use url::Url;
+
+use crate::common::{TEST_BRIDGE_TOKEN, create_test_session, resp_val, run_local};
+
+#[test]
+fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
+    run_local(|rt| async move {
+        let cookie =
+            create_test_session(&rt, "Strava Owner", "strava-owner@example.com", true, true).await;
+
+        let status0 = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/status",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(status0["configured"], json!(true));
+        assert_eq!(status0["connected"], json!(false));
+
+        let connect = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/connect",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(connect.status, 302);
+        let location = connect.header("Location").unwrap_or("").to_owned();
+        let auth_url = Url::parse(&location).ok();
+        assert!(auth_url.is_some());
+        let state_nonce = auth_url
+            .as_ref()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_default();
+        assert!(state_nonce.len() >= 24);
+        let redir_uri = auth_url.as_ref().and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "redirect_uri")
+                .map(|(_, v)| v.into_owned())
+        });
+        assert_eq!(
+            redir_uri.as_deref(),
+            Some("https://paincave.test/api/strava/callback")
+        );
+
+        let forged = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/callback?code=fake-code&state=forged-state",
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(forged.status, 400);
+
+        let token_calls = Rc::new(Cell::new(0usize));
+        let refresh_calls = Rc::new(Cell::new(0usize));
+        let upload_calls = Rc::new(Cell::new(0usize));
+        let last_auth = Rc::new(std::cell::RefCell::new(String::new()));
+        let last_dtype = Rc::new(std::cell::RefCell::new(String::new()));
+
+        let tc = Rc::clone(&token_calls);
+        let rc = Rc::clone(&refresh_calls);
+        let uc = Rc::clone(&upload_calls);
+        let la = Rc::clone(&last_auth);
+        let ld = Rc::clone(&last_dtype);
+        let now_s = now_unix_s(rt.as_ref());
+
+        rt.set_http_mock(move |req| {
+            if req.url == "https://www.strava.com/oauth/token" {
+                tc.set(tc.get() + 1);
+                let form_str = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+                let mut grant = String::new();
+                for (k, v) in url::form_urlencoded::parse(form_str.as_bytes()) {
+                    if k == "grant_type" {
+                        grant = v.into_owned();
+                    }
+                }
+                if grant == "authorization_code" {
+                    let body = json!({
+                        "access_token": "strava-expired-access",
+                        "refresh_token": "strava-refresh-1",
+                        "expires_at": now_s - 10,
+                        "scope": "activity:write,read",
+                        "athlete": { "id": 987654 },
+                    })
+                    .to_string()
+                    .into_bytes();
+                    return HttpResponseOut {
+                        status: 200,
+                        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        body,
+                    };
+                }
+                if grant == "refresh_token" {
+                    rc.set(rc.get() + 1);
+                    let body = json!({
+                        "access_token": "strava-fresh-access-2",
+                        "refresh_token": "strava-refresh-2",
+                        "expires_at": now_s + 21600,
+                        "scope": "activity:write,read",
+                    })
+                    .to_string()
+                    .into_bytes();
+                    return HttpResponseOut {
+                        status: 200,
+                        headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                        body,
+                    };
+                }
+            }
+
+            if req.url == "https://www.strava.com/api/v3/uploads" {
+                uc.set(uc.get() + 1);
+                *la.borrow_mut() = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let ct = req
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                    .map(|(_, v)| v.as_str())
+                    .unwrap_or("");
+                if let Some(body) = req.body.as_deref()
+                    && let Ok(parts) = parse_multipart(ct, body)
+                    && let Some(dt) = parts.iter().find(|p| p.name == "data_type")
+                {
+                    *ld.borrow_mut() = String::from_utf8_lossy(&dt.data).into_owned();
+                }
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: br#"{"id":424242,"id_str":"424242","activity_id":999888,"status":"Your activity is ready.","error":null}"#.to_vec(),
+                };
+            }
+
+            HttpResponseOut {
+                status: 404,
+                headers: vec![],
+                body: vec![],
+            }
+        });
+
+        let cb = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/api/strava/callback?code=auth-code-123&state={}",
+                    pct_encode(&state_nonce)
+                ),
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(cb.status, 302);
+        assert_eq!(cb.header("Location"), Some("/?strava=connected"));
+        assert_eq!(token_calls.get(), 1);
+
+        let replay = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/api/strava/callback?code=auth-code-123&state={}",
+                    pct_encode(&state_nonce)
+                ),
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(replay.status, 400);
+
+        let status1 = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/status",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(status1["connected"], json!(true));
+        assert_eq!(status1["athlete_external_id"], json!("987654"));
+
+        // Ride ingest triggers background refresh + upload
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../../paincave-core/fixtures/golden-ride.json"
+        ))
+        .unwrap_or_default();
+        let exp = &golden["expected"];
+        let th = &golden["thresholds"];
+        let ride_uuid = "550e8400-e29b-41d4-a716-446655440099";
+        let today = today_utc_day(rt.as_ref());
+        let summary = json!({
+            "ride_uuid": ride_uuid,
+            "name": "Strava Auto Upload Verification Ride",
+            "source": "indoor_bridge",
+            "started_at": format!("{today}T14:00:00Z"),
+            "ride_day": today,
+            "duration_s": exp["duration_s"],
+            "elapsed_s": exp["elapsed_s"],
+            "work_kj": exp["work_kj"],
+            "avg_power": exp["avg_power"],
+            "np_watts": exp["np_watts"],
+            "intensity_factor": exp["intensity_factor"],
+            "tss": exp["tss"],
+            "variability_index": exp["variability_index"],
+            "avg_hr": exp["avg_hr"],
+            "max_hr": exp["max_hr"],
+            "efficiency_factor": exp["efficiency_factor"],
+            "pw_hr_decoupling": exp["pw_hr_decoupling"],
+            "hrr_60s": exp["hrr_60s"],
+            "time_gt_90_hrmax_s": exp["time_gt_90_hrmax_s"],
+            "avg_cadence": exp["avg_cadence"],
+            "compliance_pct": 98.2,
+            "power_zones": exp["power_zones"],
+            "hr_zones": exp["hr_zones"],
+            "quality_flags": exp["quality_flags"],
+            "ftp_snapshot": th["ftp_watts"],
+            "lthr_snapshot": th["lthr_bpm"],
+            "hrmax_snapshot": th["hrmax_bpm"],
+            "weight_kg_snapshot": th["weight_kg"],
+            "notes": "Uploaded by automated Strava test",
+            "intervals": exp["intervals"],
+            "peaks": exp["peaks"],
+        });
+        let dummy_fit = vec![14u8, 0x10, 0, 0, 1, 2, 3, 4, 0x2e, 0x46, 0x49, 0x54];
+        let sum_str = serde_json::to_string(&summary).unwrap_or_default();
+
+        let (ct1, b1) = MultipartBuilder::new()
+            .text("summary", &sum_str)
+            .file("fit", "ride.fit", "application/vnd.ant.fit", &dummy_fit)
+            .finish();
+        let up = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/rides",
+                vec![
+                    ("X-Bridge-Token", TEST_BRIDGE_TOKEN),
+                    ("Content-Type", &ct1),
+                ],
+                b1,
+            )
+            .await;
+        assert_eq!(up.status, 201);
+        rt.flush_background().await;
+
+        let detail = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                &format!("https://paincave.test/api/rides/{ride_uuid}"),
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(refresh_calls.get(), 1);
+        assert_eq!(upload_calls.get(), 1);
+        assert_eq!(last_auth.borrow().as_str(), "Bearer strava-fresh-access-2");
+        assert_eq!(last_dtype.borrow().as_str(), "fit");
+        assert_eq!(detail["ride"]["strava_upload_status"], json!("uploaded"));
+        assert_eq!(detail["ride"]["strava_upload_id"], json!("424242"));
+        assert_eq!(detail["ride"]["strava_activity_id"], json!("999888"));
+
+        // Duplicate idempotent retry must not re-upload
+        let (ct2, b2) = MultipartBuilder::new()
+            .text("summary", &sum_str)
+            .file("fit", "ride.fit", "application/vnd.ant.fit", &dummy_fit)
+            .finish();
+        let dup = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/rides",
+                vec![
+                    ("X-Bridge-Token", TEST_BRIDGE_TOKEN),
+                    ("Content-Type", &ct2),
+                ],
+                b2,
+            )
+            .await;
+        assert_eq!(dup.status, 200);
+        rt.flush_background().await;
+        assert_eq!(upload_calls.get(), 1);
+
+        // Explicit retry runs synchronously
+        let retry = rt
+            .req(
+                HttpMethod::Post,
+                &format!("https://paincave.test/api/strava/retry/{ride_uuid}"),
+                vec![("X-Bridge-Token", TEST_BRIDGE_TOKEN)],
+                vec![],
+            )
+            .await;
+        assert_eq!(retry.status, 200);
+        let r_val = resp_val(&retry);
+        assert_eq!(r_val["status"], json!("uploaded"));
+        assert_eq!(r_val["upload_id"], json!("424242"));
+        assert_eq!(refresh_calls.get(), 1);
+        assert_eq!(upload_calls.get(), 2);
+    });
+}
+
+#[test]
+fn handles_public_app_url_and_bridge_mode_json_and_description_format() {
+    run_local(|rt| async move {
+        let cookie =
+            create_test_session(&rt, "Strava URL", "strava-url@example.com", true, true).await;
+
+        rt.set_env(
+            "PUBLIC_APP_URL",
+            Some("https://paincave.example.workers.dev"),
+        );
+        let conn = rt
+            .req(
+                HttpMethod::Get,
+                "http://127.0.0.1:8787/api/strava/connect",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(conn.status, 302);
+        let loc = Url::parse(conn.header("Location").unwrap_or("")).ok();
+        let redir = loc.as_ref().and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "redirect_uri")
+                .map(|(_, v)| v.into_owned())
+        });
+        assert_eq!(
+            redir.as_deref(),
+            Some("https://paincave.example.workers.dev/api/strava/callback")
+        );
+
+        rt.set_env("PUBLIC_APP_URL", Some("not-a-valid-url"));
+        let bad = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/connect",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(bad.status, 500);
+        rt.set_env("PUBLIC_APP_URL", None);
+
+        let bridge_json = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/connect?mode=json",
+                vec![("X-Bridge-Token", TEST_BRIDGE_TOKEN)],
+                vec![],
+            )
+            .await;
+        assert_eq!(bridge_json.status, 200);
+        assert!(
+            resp_val(&bridge_json)["authorize_url"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("https://www.strava.com/oauth/authorize")
+        );
+    });
+
+    let desc = format_strava_ride_description(
+        &StravaRideDescriptionInput {
+            notes: "Legs felt snappy after warmup".to_owned(),
+            duration_s: 3600,
+            work_kj: 642.4,
+            avg_power: Some(218),
+            np_watts: Some(234),
+            intensity_factor: Some(0.9),
+            tss: 81.2,
+            avg_hr: Some(158),
+            compliance_pct: Some(97.4),
+            rpe: Some(7),
+            feel: Some(4),
+        },
+        &[
+            StravaWorkIntervalInfo {
+                label: "Rep 1".to_owned(),
+                actual_duration_s: 480,
+                actual_avg_watts: Some(260),
+            },
+            StravaWorkIntervalInfo {
+                label: "Rep 2".to_owned(),
+                actual_duration_s: 480,
+                actual_avg_watts: Some(264),
+            },
+        ],
+    );
+    assert!(desc.contains("Legs felt snappy after warmup"));
+    assert!(desc.contains("NP 234W · IF 0.90 · TSS 81 · 642 kJ · Avg HR 158 bpm · Compliance 97%"));
+    assert!(desc.contains("Work intervals: 2 (16m @ 262W avg)"));
+    assert!(desc.contains("RPE 7/10 · Feel 4/5"));
+}

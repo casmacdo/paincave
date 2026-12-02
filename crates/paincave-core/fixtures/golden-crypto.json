@@ -1,0 +1,11 @@
+{
+  "aes_master": "test-master-secret-at-least-16-chars",
+  "aes_plaintext": "garmin_personal_api_key_9876543210",
+  "aes_encrypted": "enc:v1:0102030405060708090a0b0c:91340319686cc1a9c273f8f45e675f67f874bb13fac6faecff5903fe54969de20bab5137a3a7c9f0d2c24c57bb7a54433939",
+  "session_secret": "e2e-better-auth-secret-1234567890",
+  "session_token": "tok_test_session_abc123",
+  "session_sig_base64": "iXdn0voavLg7h9P+rATlzn5EWw0oZaqHAR4fyWJND2U=",
+  "session_cookie_value": "tok_test_session_abc123.iXdn0voavLg7h9P%2BrATlzn5EWw0oZaqHAR4fyWJND2U%3D",
+  "pkce_verifier": "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk",
+  "pkce_challenge_s256": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+}

@@ -72,7 +72,6 @@ pub async fn start_bridge_service_with_options(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<BridgeCommand>(64);
     let (event_tx, _) = broadcast::channel::<BridgeEvent>(128);
     let upload_notify = Arc::new(Notify::new());
-    let current_state = Arc::new(RwLock::new(WorkoutExecutionState::Idle));
 
     let uploader_store = store.clone();
     let uploader_notify = Arc::clone(&upload_notify);
@@ -82,6 +81,39 @@ pub async fn start_bridge_service_with_options(
 
     let mut engine = WorkoutEngine::new(Arc::clone(&transport), store.clone(), upload_notify)
         .with_synthetic_route(options.synthetic_route);
+    if let Some(recovered) = unfinished
+        .iter()
+        .max_by(|left, right| left.started_at.cmp(&right.started_at))
+    {
+        match (
+            store.load_ride_metadata(&recovered.ride_uuid),
+            store.load_ride_samples(&recovered.ride_uuid),
+        ) {
+            (Ok(meta_json), Ok(samples)) => {
+                tracing::info!(
+                    ride_uuid = %recovered.ride_uuid,
+                    name = %recovered.name,
+                    samples = samples.len(),
+                    "Restoring unfinished ride in a paused recovery state"
+                );
+                engine.recover_active_ride(
+                    &recovered.ride_uuid,
+                    &recovered.name,
+                    &recovered.started_at,
+                    meta_json.as_deref(),
+                    samples,
+                );
+            }
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::error!(
+                    error = %err,
+                    ride_uuid = %recovered.ride_uuid,
+                    "Failed to load unfinished ride recovery state"
+                );
+            }
+        }
+    }
+    let current_state = Arc::new(RwLock::new(engine.state()));
     let latest_session = Arc::new(RwLock::new(engine.session_state_event()));
     let latest_telemetry = Arc::new(RwLock::new(None));
     let engine_event_tx = event_tx.clone();

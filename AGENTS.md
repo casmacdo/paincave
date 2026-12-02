@@ -10,7 +10,7 @@ PainCave is a single-user indoor/outdoor cycling training system built for a **L
 
 2. **Daemon Owns Real-Time Control & Local Recording**
    - `crates/trainer-bridge` MUST own the 1Hz workout clock, ERG/SIM control loop, ERG spiral-of-death protection, local crash-safe SQLite/JSONL recording, `.fit` encoding, and retryable upload queue.
-   - `apps/web` is strictly a stateless live display, workout/calendar manager, and remote control over `ws://127.0.0.1:8765/ws`. Never move the 1Hz control loop or authoritative ride recorder into browser tab timers (Chrome throttles background tabs).
+   - `crates/paincave-web` is strictly a stateless live display, workout/calendar manager, and remote control over `ws://127.0.0.1:8765/ws`. Never move the 1Hz control loop or authoritative ride recorder into browser tab timers (Chrome throttles background tabs).
 
 3. **Hardware Abstraction (`TrainerTransport` Trait)**
    - Every hardware backend in `crates/trainer-bridge` implements `TrainerTransport`:
@@ -39,18 +39,22 @@ PainCave is a single-user indoor/outdoor cycling training system built for a **L
    - Worker auth MUST fail closed (503) if auth secrets are unset—never fall back to default secrets.
    - `scripts/verify.sh` enforces a strict tracked-file secret & PII scan on every verification pass.
 
+7. **French-First Localization (`fr-CA` Default, `en` Secondary)**
+   - All user-facing UI labels, chart legends, tooltips, status messages, and calendar controls default to Quebec French (`Locale::FrCa`) and provide complete `Locale::En` translations via `crates/paincave-web/src/i18n.rs`. Never ship untranslated English literals in UI views.
+
 ## Autonomous Workflow Protocol
 
 When working autonomously on this repository:
 
-1. Check the next unblocked task:
-   ```bash
-   node scripts/next-task.mjs
-   ```
+   - Look in `crates/paincave-worker/` (`workers-rs` + `wrangler.jsonc` + `wasm32-unknown-unknown`) and `crates/paincave-web/` (Leptos CSR + Trunk + pure CSS WASM PWA) and `crates/paincave-core/` (shared domain core).
+   - Check the next unblocked task:
+     ```bash
+     cargo run -q -p paincave-cli -- next-task
+     ```
 2. Read the task's `acceptance_criteria`, `files_expected`, and `verify_cmd` in `automation/tasks.json`, plus the relevant sections of `docs/ARCHITECTURE.md`, `docs/DATA_MODEL.md`, and `docs/MCP_SPEC.md`.
 3. Mark the task `in_progress`:
    ```bash
-   node scripts/update-task.mjs <TASK_ID> in_progress --note "Starting implementation"
+   cargo run -q -p paincave-cli -- update-task <TASK_ID> in_progress --note "Starting implementation"
    ```
 4. Implement cleanly with tight, focused changes and unit/integration tests.
 5. Run both the task verification command and the repo verification gate:
@@ -60,6 +64,6 @@ When working autonomously on this repository:
    ```
 6. Mark the task `done` (the script automatically re-runs `verify_cmd` before allowing `done`):
    ```bash
-   node scripts/update-task.mjs <TASK_ID> done --note "Concise summary of what was implemented and verified"
+   cargo run -q -p paincave-cli -- update-task <TASK_ID> done --note "Concise summary of what was implemented and verified"
    ```
 7. Never weaken tests, disable lint rules, or bypass verification gates to make a task pass. If genuinely blocked (e.g., missing credentials or physical hardware), mark `blocked` with a clear explanation in `automation/progress.md`.

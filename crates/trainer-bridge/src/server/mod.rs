@@ -36,6 +36,15 @@ struct HealthResponse {
     hr: crate::protocol::SensorConnectionState,
     workout_state: WorkoutExecutionState,
     pending_uploads: usize,
+    unfinished_rides: Vec<RecoveredRideSummary>,
+}
+
+#[derive(Serialize)]
+struct RecoveredRideSummary {
+    ride_uuid: String,
+    name: String,
+    started_at: String,
+    sample_count: i64,
 }
 
 fn is_origin_allowed(origin: Option<&str>, extra_allowed: Option<&str>) -> bool {
@@ -76,6 +85,18 @@ async fn health_handler(State(state): State<BridgeServerState>) -> Json<HealthRe
     let (_, sensors): (_, SensorStatus) = state.transport.read_sample().await;
     let workout_state = *state.current_state.read().await;
     let pending_uploads = state.store.pending_upload_count().unwrap_or(0);
+    let unfinished_rides = state
+        .store
+        .detect_unfinished_rides()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|ride| RecoveredRideSummary {
+            ride_uuid: ride.ride_uuid,
+            name: ride.name,
+            started_at: ride.started_at,
+            sample_count: ride.sample_count,
+        })
+        .collect();
 
     Json(HealthResponse {
         status: "ok",
@@ -85,6 +106,7 @@ async fn health_handler(State(state): State<BridgeServerState>) -> Json<HealthRe
         hr: sensors.hr,
         workout_state,
         pending_uploads,
+        unfinished_rides,
     })
 }
 
@@ -134,6 +156,13 @@ async fn handle_ws_connection(socket: WebSocket, state: BridgeServerState) {
         match msg {
             Message::Text(text) => match serde_json::from_str::<BridgeCommand>(&text) {
                 Ok(cmd) => {
+                    if let Err(err) = cmd.validate() {
+                        let _ = state.event_tx.send(BridgeEvent::Error {
+                            code: "INVALID_COMMAND".to_string(),
+                            message: err,
+                        });
+                        continue;
+                    }
                     if state.command_tx.send(cmd).await.is_err() {
                         break;
                     }

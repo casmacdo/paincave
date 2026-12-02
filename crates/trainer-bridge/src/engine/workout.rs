@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -37,6 +38,96 @@ impl Default for ActiveWorkoutMeta {
             lthr_bpm: Some(170),
             hrmax_bpm: Some(190),
             weight_kg: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedActiveWorkoutState {
+    #[serde(default)]
+    workout_id: Option<String>,
+    #[serde(default)]
+    planned_session_id: Option<String>,
+    #[serde(default = "default_recovered_workout_name")]
+    name: String,
+    #[serde(default = "default_recovered_ftp")]
+    ftp_watts: u16,
+    #[serde(default)]
+    lthr_bpm: Option<u16>,
+    #[serde(default)]
+    hrmax_bpm: Option<u16>,
+    #[serde(default)]
+    weight_kg: Option<f64>,
+    #[serde(default)]
+    steps: Vec<FlattenedStep>,
+    #[serde(default)]
+    route: Option<RoutePayload>,
+    #[serde(default = "default_recovered_erg_bias")]
+    erg_bias_pct: u16,
+    #[serde(default)]
+    step_index: usize,
+    #[serde(default)]
+    step_elapsed_s: u32,
+    #[serde(default)]
+    elapsed_s: u32,
+    #[serde(default)]
+    manual_mode_override: Option<WorkoutStepMode>,
+    #[serde(default)]
+    manual_watts_override: Option<u16>,
+    #[serde(default)]
+    manual_grade_override: Option<f64>,
+    #[serde(default)]
+    manual_resistance_override: Option<f64>,
+    #[serde(default)]
+    session_route_active: bool,
+    #[serde(default)]
+    route_sim_mode: bool,
+    #[serde(default = "default_recovered_route_difficulty")]
+    route_trainer_difficulty_pct: u8,
+    #[serde(default)]
+    synthetic_route_distance_m: f64,
+}
+
+fn default_recovered_workout_name() -> String {
+    "Free Ride".to_string()
+}
+
+fn default_recovered_ftp() -> u16 {
+    250
+}
+
+fn default_recovered_erg_bias() -> u16 {
+    100
+}
+
+fn default_recovered_route_difficulty() -> u8 {
+    100
+}
+
+impl Default for PersistedActiveWorkoutState {
+    fn default() -> Self {
+        Self {
+            workout_id: None,
+            planned_session_id: None,
+            name: default_recovered_workout_name(),
+            ftp_watts: default_recovered_ftp(),
+            lthr_bpm: None,
+            hrmax_bpm: None,
+            weight_kg: None,
+            steps: Vec::new(),
+            route: None,
+            erg_bias_pct: default_recovered_erg_bias(),
+            step_index: 0,
+            step_elapsed_s: 0,
+            elapsed_s: 0,
+            manual_mode_override: None,
+            manual_watts_override: None,
+            manual_grade_override: None,
+            manual_resistance_override: None,
+            session_route_active: false,
+            route_sim_mode: false,
+            route_trainer_difficulty_pct: default_recovered_route_difficulty(),
+            synthetic_route_distance_m: 0.0,
         }
     }
 }
@@ -153,6 +244,186 @@ impl WorkoutEngine {
     pub fn with_synthetic_route(mut self, enabled: bool) -> Self {
         self.synthetic_route_enabled = enabled;
         self
+    }
+
+    pub fn recover_active_ride(
+        &mut self,
+        ride_uuid: &str,
+        name: &str,
+        started_at: &str,
+        meta_json: Option<&str>,
+        mut samples: Vec<TelemetrySample>,
+    ) {
+        let parsed = meta_json
+            .and_then(|json| serde_json::from_str::<PersistedActiveWorkoutState>(json).ok());
+        let fallback_steps = meta_json
+            .and_then(|json| serde_json::from_str::<Vec<FlattenedStep>>(json).ok())
+            .unwrap_or_default();
+        let mut recovered = parsed.unwrap_or_default();
+
+        if recovered.name.is_empty() {
+            recovered.name = name.to_string();
+        }
+        if recovered.ftp_watts == 0 {
+            recovered.ftp_watts = 250;
+        }
+        if recovered.steps.is_empty() {
+            recovered.steps = fallback_steps;
+        }
+        if recovered.steps.is_empty() {
+            recovered.steps = vec![FlattenedStep {
+                step_index: 0,
+                label: "Free Ride".to_string(),
+                start_offset_s: 0,
+                duration_s: 3600,
+                mode: WorkoutStepMode::Erg,
+                watts_start: Some(150),
+                watts_end: Some(150),
+                grade_pct: None,
+                resistance_pct: None,
+                cadence_rpm: None,
+                text_cue: None,
+                is_work_interval: false,
+            }];
+        }
+
+        self.reset_session();
+        self.ride_uuid = Some(ride_uuid.to_string());
+        self.started_at = DateTime::parse_from_rfc3339(started_at)
+            .ok()
+            .map(|value| value.with_timezone(&Utc));
+        self.meta = ActiveWorkoutMeta {
+            workout_id: recovered.workout_id,
+            planned_session_id: recovered.planned_session_id,
+            name: recovered.name,
+            ftp_watts: recovered.ftp_watts,
+            lthr_bpm: recovered.lthr_bpm,
+            hrmax_bpm: recovered.hrmax_bpm,
+            weight_kg: recovered.weight_kg,
+        };
+        self.steps = recovered.steps;
+        self.erg_bias_pct = recovered.erg_bias_pct.clamp(50, 150);
+        self.manual_mode_override = recovered.manual_mode_override;
+        self.manual_watts_override = recovered.manual_watts_override;
+        self.manual_grade_override = recovered.manual_grade_override;
+        self.manual_resistance_override = recovered.manual_resistance_override;
+        self.session_route_active = recovered.session_route_active || recovered.route.is_some();
+        self.route_sim_mode = recovered.route_sim_mode;
+        self.route_trainer_difficulty_pct = recovered.route_trainer_difficulty_pct.clamp(10, 100);
+
+        if let Some(route_payload) = recovered.route {
+            match SyntheticRoute::from_points(
+                route_payload.points.clone(),
+                route_payload.loop_route,
+            ) {
+                Ok(built) => {
+                    self.synthetic_route = built;
+                    self.session_route_active = true;
+                    self.loaded_route_payload = Some(route_payload);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Discarding invalid recovered synthetic route");
+                    self.clear_session_route();
+                }
+            }
+        }
+
+        samples.sort_by_key(|sample| sample.t_s);
+        let recovered_elapsed = samples.last().map_or(recovered.elapsed_s, |sample| {
+            recovered.elapsed_s.max(sample.t_s.saturating_add(1))
+        });
+        self.elapsed_s = recovered_elapsed;
+        self.samples = samples;
+
+        if self.steps.is_empty() {
+            self.step_index = 0;
+            self.step_elapsed_s = 0;
+        } else if self
+            .steps
+            .get(recovered.step_index)
+            .is_some_and(|step| recovered.step_elapsed_s <= step.duration_s)
+        {
+            self.step_index = recovered.step_index;
+            self.step_elapsed_s = recovered.step_elapsed_s;
+        } else {
+            let elapsed_in_workout = self.elapsed_s;
+            let mut restored_index = 0usize;
+            let mut restored_step_elapsed = 0u32;
+            for (index, step) in self.steps.iter().enumerate() {
+                if elapsed_in_workout < step.start_offset_s {
+                    break;
+                }
+                if elapsed_in_workout < step.start_offset_s.saturating_add(step.duration_s) {
+                    restored_index = index;
+                    restored_step_elapsed = elapsed_in_workout.saturating_sub(step.start_offset_s);
+                    break;
+                }
+                restored_index = index;
+                restored_step_elapsed = step.duration_s;
+            }
+            self.step_index = restored_index;
+            self.step_elapsed_s = restored_step_elapsed;
+        }
+
+        let route_distance = self
+            .samples
+            .iter()
+            .rev()
+            .find_map(|sample| sample.distance_m)
+            .unwrap_or(recovered.synthetic_route_distance_m);
+        if self.session_route_active {
+            self.synthetic_route.restore_distance_m(route_distance);
+        }
+
+        self.watts_window_3s.clear();
+        for sample in self.samples.iter().rev().take(3).rev() {
+            if let Some(watts) = sample.watts {
+                self.watts_window_3s.push_back(watts);
+            }
+        }
+        self.state = WorkoutExecutionState::Paused;
+    }
+
+    fn persisted_active_workout_state(&self) -> PersistedActiveWorkoutState {
+        PersistedActiveWorkoutState {
+            workout_id: self.meta.workout_id.clone(),
+            planned_session_id: self.meta.planned_session_id.clone(),
+            name: self.meta.name.clone(),
+            ftp_watts: self.meta.ftp_watts,
+            lthr_bpm: self.meta.lthr_bpm,
+            hrmax_bpm: self.meta.hrmax_bpm,
+            weight_kg: self.meta.weight_kg,
+            steps: self.steps.clone(),
+            route: self.loaded_route_payload.clone(),
+            erg_bias_pct: self.erg_bias_pct,
+            step_index: self.step_index,
+            step_elapsed_s: self.step_elapsed_s,
+            elapsed_s: self.elapsed_s,
+            manual_mode_override: self.manual_mode_override,
+            manual_watts_override: self.manual_watts_override,
+            manual_grade_override: self.manual_grade_override,
+            manual_resistance_override: self.manual_resistance_override,
+            session_route_active: self.session_route_active,
+            route_sim_mode: self.route_sim_mode,
+            route_trainer_difficulty_pct: self.route_trainer_difficulty_pct,
+            synthetic_route_distance_m: self.synthetic_route.distance_m(),
+        }
+    }
+
+    fn persist_recovery_state(&self) {
+        let Some(ride_uuid) = &self.ride_uuid else {
+            return;
+        };
+        match serde_json::to_string(&self.persisted_active_workout_state()) {
+            Ok(meta_json) => {
+                if let Err(err) = self.store.update_ride_metadata(ride_uuid, &meta_json) {
+                    tracing::warn!(error = %err, ride_uuid = %ride_uuid, "Failed to persist active ride recovery metadata");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, ride_uuid = %ride_uuid, "Failed to serialize active ride recovery metadata");
+            }
+        }
     }
 
     pub fn state(&self) -> WorkoutExecutionState {
@@ -490,7 +761,30 @@ impl WorkoutEngine {
                     let uuid = Uuid::new_v4().to_string();
                     let now = Utc::now();
                     let started_str = now.to_rfc3339();
-                    let meta_json = serde_json::to_string(&self.steps).unwrap_or_default();
+                    let meta_json = serde_json::to_string(&PersistedActiveWorkoutState {
+                        workout_id: self.meta.workout_id.clone(),
+                        planned_session_id: self.meta.planned_session_id.clone(),
+                        name: self.meta.name.clone(),
+                        ftp_watts: self.meta.ftp_watts,
+                        lthr_bpm: self.meta.lthr_bpm,
+                        hrmax_bpm: self.meta.hrmax_bpm,
+                        weight_kg: self.meta.weight_kg,
+                        steps: self.steps.clone(),
+                        route: self.loaded_route_payload.clone(),
+                        erg_bias_pct: self.erg_bias_pct,
+                        step_index: self.step_index,
+                        step_elapsed_s: self.step_elapsed_s,
+                        elapsed_s: self.elapsed_s,
+                        manual_mode_override: self.manual_mode_override,
+                        manual_watts_override: self.manual_watts_override,
+                        manual_grade_override: self.manual_grade_override,
+                        manual_resistance_override: self.manual_resistance_override,
+                        session_route_active: self.session_route_active,
+                        route_sim_mode: self.route_sim_mode,
+                        route_trainer_difficulty_pct: self.route_trainer_difficulty_pct,
+                        synthetic_route_distance_m: self.synthetic_route.distance_m(),
+                    })
+                    .unwrap_or_else(|_| "{}".to_string());
                     if let Err(err) =
                         self.store
                             .begin_ride(&uuid, &self.meta.name, &started_str, &meta_json)
@@ -678,6 +972,7 @@ impl WorkoutEngine {
                 }
             }
         }
+        self.persist_recovery_state();
         events
     }
 
@@ -830,6 +1125,8 @@ impl WorkoutEngine {
         } else {
             None
         };
+
+        self.persist_recovery_state();
 
         BridgeEvent::Telemetry {
             ts_ms: Utc::now().timestamp_millis(),
@@ -1003,6 +1300,90 @@ mod tests {
                 ..
             }
         ));
+        assert_eq!(store.pending_upload_count()?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn recovers_crashed_ride_as_paused_with_saved_samples() -> anyhow::Result<()> {
+        let transport = Arc::new(MockTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport, store.clone(), notify);
+        let steps = sample_steps();
+        let meta_json = serde_json::to_string(&PersistedActiveWorkoutState {
+            workout_id: Some("w-recovery".to_string()),
+            planned_session_id: None,
+            name: "Recovered Ride".to_string(),
+            ftp_watts: 260,
+            lthr_bpm: Some(172),
+            hrmax_bpm: Some(190),
+            weight_kg: Some(72.0),
+            steps: steps.clone(),
+            route: None,
+            erg_bias_pct: 95,
+            step_index: 1,
+            step_elapsed_s: 7,
+            elapsed_s: 27,
+            manual_mode_override: None,
+            manual_watts_override: None,
+            manual_grade_override: None,
+            manual_resistance_override: None,
+            session_route_active: false,
+            route_sim_mode: false,
+            route_trainer_difficulty_pct: 100,
+            synthetic_route_distance_m: 0.0,
+        })?;
+        let samples = vec![TelemetrySample {
+            t_s: 26,
+            watts: Some(260),
+            hr_bpm: Some(160),
+            cadence_rpm: Some(88),
+            speed_kph: Some(36.0),
+            target_watts: Some(260),
+            step_index: Some(1),
+            erg_bias_pct: Some(95),
+            synthetic_route: false,
+            lat_deg: None,
+            lon_deg: None,
+            elevation_m: None,
+            distance_m: None,
+            grade_pct: None,
+        }];
+        store.begin_ride(
+            "uuid-recovery",
+            "Recovered Ride",
+            "2026-11-27T12:00:00Z",
+            &meta_json,
+        )?;
+        store.update_ride_metadata("uuid-recovery", &meta_json)?;
+        store.append_sample("uuid-recovery", &samples[0])?;
+
+        engine.recover_active_ride(
+            "uuid-recovery",
+            "Recovered Ride",
+            "2026-11-27T12:00:00Z",
+            Some(&meta_json),
+            samples,
+        );
+
+        assert_eq!(engine.state(), WorkoutExecutionState::Paused);
+        assert_eq!(engine.elapsed_s(), 27);
+        assert_eq!(engine.ride_uuid.as_deref(), Some("uuid-recovery"));
+        assert_eq!(engine.step_index, 1);
+        assert_eq!(engine.step_elapsed_s, 7);
+        assert_eq!(engine.samples.len(), 1);
+
+        engine.handle_command(BridgeCommand::Resume).await;
+        assert_eq!(engine.state(), WorkoutExecutionState::Running);
+        engine
+            .handle_command(BridgeCommand::StopAndSave {
+                rpe: Some(7),
+                feel: Some(4),
+                notes: None,
+            })
+            .await;
+
         assert_eq!(store.pending_upload_count()?, 1);
         Ok(())
     }
