@@ -462,6 +462,10 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Aucune série temporelle disponible pour cette activité.",
             "No sampled timeseries available for this activity.",
         ),
+        "map.no_location" => (
+            "Aucune donnée de position disponible.",
+            "No location data available.",
+        ),
         "chart.power_w" => ("Puissance (W)", "Power (W)"),
         "chart.hr_bpm" => ("FC (bpm)", "HR (bpm)"),
         "chart.route_unavailable" => (

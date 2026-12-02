@@ -16,6 +16,7 @@ use crate::chart_math::{
     ZoneBarItem, build_hr_zone_bars, build_power_zone_bars, format_mmp_duration,
 };
 use crate::components::analytics_charts::RideTimeseriesChart;
+use crate::components::maplibre_map::MapLibreMap;
 use crate::i18n::{Locale, tr, tr_source, tr_sport, tr_status};
 use crate::state_helpers::{AppRoute, format_duration_clock, format_pace_per_km};
 
@@ -138,6 +139,16 @@ pub fn ActivityDetailPanel(
     });
 
     let ts_sig = Signal::derive(move || ts_points.get());
+    let map_points_sig = Signal::derive(move || {
+        ts_points
+            .get()
+            .into_iter()
+            .filter_map(|point| match (point.lon_deg, point.lat_deg) {
+                (Some(lon), Some(lat)) => Some((lon, lat)),
+                _ => None,
+            })
+            .collect()
+    });
     let loc_sig = Signal::derive(move || locale.get());
 
     view! {
@@ -391,6 +402,7 @@ pub fn ActivityDetailPanel(
                                         </div>
                                     </div>
                                     <RideTimeseriesChart points=ts_sig locale=loc_sig />
+                                    <MapLibreMap points=map_points_sig locale=loc_sig height=300.0 />
                                 </div>
                             }
                         })}

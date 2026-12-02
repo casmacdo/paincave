@@ -71,6 +71,9 @@ pub struct DownsampledPoint {
     pub hr_bpm: Option<u16>,
     pub cadence_rpm: Option<u16>,
     pub speed_kph: Option<f64>,
+    pub lat_deg: Option<f64>,
+    pub lon_deg: Option<f64>,
+    pub elevation_m: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -543,6 +546,9 @@ pub fn downsample_records(
                 hr_bpm: s.hr_bpm.map(u16::from),
                 cadence_rpm: s.cadence_rpm.map(u16::from),
                 speed_kph: s.speed_kph,
+                lat_deg: s.lat_deg,
+                lon_deg: s.lon_deg,
+                elevation_m: s.elevation_m,
             })
             .collect();
     }
@@ -564,6 +570,9 @@ pub fn downsample_records(
             let mut c_cnt = 0usize;
             let mut spd_sum = 0.0_f64;
             let mut spd_cnt = 0usize;
+            let mut lat_deg: Option<f64> = None;
+            let mut lon_deg: Option<f64> = None;
+            let mut elevation_m: Option<f64> = None;
 
             for s in group {
                 if let Some(w) = s.watts {
@@ -581,6 +590,15 @@ pub fn downsample_records(
                 if let Some(spd) = s.speed_kph {
                     spd_sum += spd;
                     spd_cnt += 1;
+                }
+                if let Some(lat) = s.lat_deg {
+                    lat_deg = Some(lat);
+                }
+                if let Some(lon) = s.lon_deg {
+                    lon_deg = Some(lon);
+                }
+                if let Some(elevation) = s.elevation_m {
+                    elevation_m = Some(elevation);
                 }
             }
 
@@ -606,6 +624,9 @@ pub fn downsample_records(
                 } else {
                     None
                 },
+                lat_deg,
+                lon_deg,
+                elevation_m,
             }
         })
         .collect()
