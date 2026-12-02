@@ -186,17 +186,17 @@ async fn fetch_mmp_curves(
     let mut mmp_42 = Vec::new();
     let mut mmp_90 = Vec::new();
     for r in &rows {
-        if let Some(watts) = row_opt_i64(r, "watts_42") {
+        if let Some(watts) = row_opt_i64(r, "watts_42").filter(|&w| w > 0) {
             mmp_42.push(MmpPoint {
                 duration_s: row_i64(r, "duration_s").max(0) as u32,
-                watts: watts.max(0) as u16,
+                watts: watts as u16,
                 w_per_kg: row_opt_f64(r, "w_per_kg_42"),
             });
         }
-        if let Some(watts) = row_opt_i64(r, "watts_90") {
+        if let Some(watts) = row_opt_i64(r, "watts_90").filter(|&w| w > 0) {
             mmp_90.push(MmpPoint {
                 duration_s: row_i64(r, "duration_s").max(0) as u32,
-                watts: watts.max(0) as u16,
+                watts: watts as u16,
                 w_per_kg: row_opt_f64(r, "w_per_kg_90"),
             });
         }

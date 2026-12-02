@@ -340,6 +340,60 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
         assert_eq!(r_val["upload_id"], json!("424242"));
         assert_eq!(refresh_calls.get(), 1);
         assert_eq!(upload_calls.get(), 2);
+
+        // Immediate Strava upload via upload_strava=true on POST /api/rides
+        let uuid_imm = "550e8400-e29b-41d4-a716-446655440097";
+        let mut summary_imm = summary.clone();
+        summary_imm["ride_uuid"] = json!(uuid_imm);
+        summary_imm["upload_strava"] = json!(true);
+        let (ct_imm, b_imm) = MultipartBuilder::new()
+            .text(
+                "summary",
+                &serde_json::to_string(&summary_imm).unwrap_or_default(),
+            )
+            .file("fit", "ride.fit", "application/vnd.ant.fit", &dummy_fit)
+            .finish();
+        let up_imm = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/rides",
+                vec![
+                    ("X-Bridge-Token", TEST_BRIDGE_TOKEN),
+                    ("Content-Type", &ct_imm),
+                ],
+                b_imm,
+            )
+            .await;
+        assert_eq!(up_imm.status, 201);
+        assert_eq!(resp_val(&up_imm)["strava_upload_status"], json!("uploaded"));
+        assert_eq!(upload_calls.get(), 3);
+
+        // Explicitly skipping Strava via upload_strava=false on POST /api/rides
+        let uuid_skip = "550e8400-e29b-41d4-a716-446655440098";
+        let mut summary_skip = summary;
+        summary_skip["ride_uuid"] = json!(uuid_skip);
+        summary_skip["upload_strava"] = json!(false);
+        let (ct_skip, b_skip) = MultipartBuilder::new()
+            .text(
+                "summary",
+                &serde_json::to_string(&summary_skip).unwrap_or_default(),
+            )
+            .file("fit", "ride.fit", "application/vnd.ant.fit", &dummy_fit)
+            .finish();
+        let up_skip = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/rides",
+                vec![
+                    ("X-Bridge-Token", TEST_BRIDGE_TOKEN),
+                    ("Content-Type", &ct_skip),
+                ],
+                b_skip,
+            )
+            .await;
+        assert_eq!(up_skip.status, 201);
+        assert_eq!(resp_val(&up_skip)["strava_upload_status"], json!("skipped"));
+        assert_eq!(upload_calls.get(), 3);
     });
 }
 

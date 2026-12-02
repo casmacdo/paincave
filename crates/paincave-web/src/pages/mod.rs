@@ -30,8 +30,9 @@ pub mod shared {
     use web_sys::File;
 
     use crate::api::AthleteThreshold;
-    use crate::api::client::{get_flattened_workout, upload_ride_multipart};
+    use crate::api::client::{get_default_route, get_flattened_workout, upload_ride_multipart};
     use crate::bridge_client::wasm::BridgeHandle;
+    use crate::i18n::{Locale, tr};
     use crate::state_helpers::AppRoute;
 
     /// Read a browser `File` into bytes cleanly without `FileReader` callbacks.
@@ -102,6 +103,9 @@ pub mod shared {
                 .elapsed_s
                 .max(parsed.total_elapsed_time_s.unwrap_or(1)),
             work_kj: metrics.work_kj,
+            distance_m: parsed.total_distance_m,
+            elevation_gain_m: parsed.total_ascent_m,
+            elevation_loss_m: parsed.total_descent_m,
             avg_power: metrics.avg_power,
             np_watts: metrics.np_watts,
             intensity_factor: metrics.intensity_factor,
@@ -125,6 +129,7 @@ pub mod shared {
             rpe: None,
             feel: None,
             notes: String::new(),
+            upload_strava: None,
             intervals: metrics.intervals,
             peaks: metrics.peaks,
         };
@@ -137,10 +142,19 @@ pub mod shared {
     pub async fn launch_workout_on_trainer(
         workout_id: String,
         planned_session_id: Option<String>,
+        locale: Locale,
         bridge: BridgeHandle,
         on_navigate: Callback<AppRoute>,
     ) -> Result<(), String> {
+        if bridge.snapshot.get_untracked().has_active_ride() {
+            return Err(tr(locale, "ride.active_ride_guard").to_owned());
+        }
         let flat = get_flattened_workout(&workout_id).await?;
+        let default_route = get_default_route().await.ok().map(|det| {
+            let mut payload = det.route.to_route_payload(det.points, false, 100);
+            payload.loop_route = true;
+            payload
+        });
         bridge.send(BridgeCommand::LoadWorkout {
             workout_id: Some(flat.workout_id),
             planned_session_id,
@@ -150,7 +164,7 @@ pub mod shared {
             hrmax_bpm: flat.hrmax_bpm,
             weight_kg: flat.weight_kg,
             steps: flat.steps,
-            route: None,
+            route: default_route,
         });
         on_navigate.run(AppRoute::TrainerRide);
         Ok(())

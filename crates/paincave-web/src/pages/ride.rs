@@ -1,23 +1,32 @@
-//! Live Indoor Ride HUD: 1Hz telemetry, cadence feedback, ERG/Slope/Resistance, shortcuts, cues.
+//! Live Indoor Ride HUD: zone-accented telemetry, unified ERG/SIM/RES map physics, default loop route & Finish & Save modal.
 
+use chrono::Utc;
 use leptos::prelude::*;
 use paincave_core::protocol::{
     BridgeCommand, SensorConnectionState, WorkoutExecutionState, WorkoutStepMode,
 };
+use paincave_core::routes::haversine_meters;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::AthleteThreshold;
-use crate::api::client::get_strava_status;
+use crate::api::client::{
+    get_calendar, get_default_route, get_route, get_routes, get_strava_status, get_workouts,
+};
+use crate::api::{AthleteThreshold, PlannedSessionRecord, RouteRecord, WorkoutRecord};
 use crate::audio_cues::{play_countdown_beep, play_transition_chime};
 use crate::bridge_client::wasm::BridgeHandle;
+use crate::chart_math::classify_power_zone;
+use crate::components::activity_detail_modal::ActivityDetailModal;
+use crate::components::finish_ride_modal::FinishRideModal;
 use crate::components::live_workout_chart::LiveWorkoutChart;
 use crate::components::maplibre_map::MapLibreMap;
-use crate::components::post_ride_modal::PostRideModal;
 use crate::components::route_elevation_map::RouteElevationMap;
 use crate::i18n::{Locale, tr};
+use crate::pages::routes::RoutesPage;
+use crate::pages::shared::launch_workout_on_trainer;
 use crate::state_helpers::{
-    CadenceFeedback, evaluate_cadence_feedback, format_duration_clock, is_synthetic_sim_cue,
+    AppRoute, CadenceFeedback, evaluate_cadence_feedback, format_duration_clock,
+    is_synthetic_sim_cue,
 };
 
 fn toggle_fullscreen_and_wakelock(want_fs: bool) {
@@ -50,19 +59,137 @@ pub fn RidePage(
     bridge: BridgeHandle,
     audio_enabled: RwSignal<bool>,
     latest_thresholds: Signal<Option<AthleteThreshold>>,
+    on_navigate: Callback<AppRoute>,
+    #[prop(default = RwSignal::new(false))] show_routes_drawer: RwSignal<bool>,
+    #[prop(default = RwSignal::new(false))] show_bridge_drawer: RwSignal<bool>,
+    #[prop(default = RwSignal::new(0_u32))] routes_refresh_tick: RwSignal<u32>,
 ) -> impl IntoView {
     let fullscreen_hud = RwSignal::new(false);
     let manual_watts = RwSignal::new(200_u16);
     let manual_grade = RwSignal::new(2.0_f64);
     let manual_res = RwSignal::new(25.0_f64);
-    let saved_modal_uuid = RwSignal::new(Option::<String>::None);
-    let last_shown_saved_uuid = RwSignal::new(Option::<String>::None);
+    let sim_difficulty = RwSignal::new(100_u8);
+    let ws_input = RwSignal::new(bridge.url());
+
+    let show_finish_modal = RwSignal::new(false);
+    let auto_prompted_uuid = RwSignal::new(Option::<String>::None);
+    let review_ride_uuid = RwSignal::new(Option::<String>::None);
+    let confirm_hud_discard = RwSignal::new(false);
+    let default_autoloaded = RwSignal::new(false);
+
     let strava_connected = RwSignal::new(false);
+    let today_session = RwSignal::new(Option::<PlannedSessionRecord>::None);
+    let cycling_workouts = RwSignal::new(Vec::<WorkoutRecord>::new());
+    let avail_routes = RwSignal::new(Vec::<RouteRecord>::new());
+    let quick_workout_id = RwSignal::new(String::new());
+    let quick_route_id = RwSignal::new(String::new());
+    let quick_error = RwSignal::new(Option::<String>::None);
+    let routes_req_seq = RwSignal::new(0_u64);
+
+    let load_default_loop_on_bridge = move || {
+        let th = latest_thresholds.get_untracked();
+        let ftp = th.as_ref().and_then(|t| t.ftp_watts).unwrap_or(250).max(50);
+        let lthr = th.as_ref().and_then(|t| t.lthr_bpm);
+        let hrmax = th.as_ref().and_then(|t| t.hrmax_bpm);
+        let weight = th.as_ref().and_then(|t| t.weight_kg);
+        quick_error.set(None);
+        spawn_local(async move {
+            match get_default_route().await {
+                Ok(det) => {
+                    if quick_error.try_get_untracked().is_none() {
+                        return;
+                    }
+                    let mut payload = det.route.to_route_payload(det.points, true, 100);
+                    payload.loop_route = true;
+                    bridge.send(BridgeCommand::LoadRoute {
+                        name: det.route.name,
+                        ftp_watts: ftp,
+                        lthr_bpm: lthr,
+                        hrmax_bpm: hrmax,
+                        weight_kg: weight,
+                        route: payload,
+                    });
+                }
+                Err(e) => {
+                    let _ = quick_error.try_set(Some(e));
+                }
+            }
+        });
+    };
 
     Effect::new(move |_| {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
         spawn_local(async move {
-            strava_connected.set(get_strava_status().await.connected);
+            let connected = get_strava_status().await.connected;
+            let _ = strava_connected.try_set(connected);
         });
+        spawn_local(async move {
+            if let Ok(cal) = get_calendar(&today, &today).await {
+                let first_cycling = cal.planned_sessions.into_iter().find(|s| {
+                    s.status == "planned"
+                        && s.workout_sport.as_deref().unwrap_or("cycling") == "cycling"
+                });
+                let _ = today_session.try_set(first_cycling);
+            }
+        });
+        spawn_local(async move {
+            if let Ok(wkts) = get_workouts().await {
+                let cycling: Vec<WorkoutRecord> = wkts
+                    .into_iter()
+                    .filter(|w| w.effective_sport() == "cycling")
+                    .collect();
+                if quick_workout_id
+                    .try_get_untracked()
+                    .is_some_and(|s| s.is_empty())
+                    && let Some(first) = cycling.first()
+                {
+                    let _ = quick_workout_id.try_set(first.id.clone());
+                }
+                let _ = cycling_workouts.try_set(cycling);
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        let _tick = routes_refresh_tick.get();
+        let seq = routes_req_seq.get_untracked().wrapping_add(1);
+        routes_req_seq.set(seq);
+        spawn_local(async move {
+            if let Ok(rts) = get_routes().await
+                && routes_req_seq.try_get_untracked() == Some(seq)
+            {
+                let cur_id = quick_route_id.try_get_untracked().unwrap_or_default();
+                if (cur_id.is_empty() || !rts.iter().any(|r| r.id == cur_id))
+                    && let Some(def) = rts.iter().find(|r| r.is_default).or_else(|| rts.first())
+                {
+                    let _ = quick_route_id.try_set(def.id.clone());
+                }
+                let _ = avail_routes.try_set(rts);
+            }
+        });
+    });
+
+    // Auto-attach the user's default looping route whenever bridge connects in clean Idle state
+    Effect::new(move |_| {
+        let snap = bridge.snapshot.get();
+        if snap.connected
+            && snap.is_workout_idle()
+            && snap.loaded_route.is_none()
+            && snap.loaded_workout_name.is_none()
+            && !default_autoloaded.get_untracked()
+        {
+            default_autoloaded.set(true);
+            load_default_loop_on_bridge();
+        } else if !snap.connected {
+            default_autoloaded.set(false);
+        }
+    });
+
+    // Keep local difficulty slider synced with loaded route
+    Effect::new(move |_| {
+        if let Some(ref r) = bridge.snapshot.get().loaded_route {
+            sim_difficulty.set(r.trainer_difficulty_pct.clamp(10, 100));
+        }
     });
 
     // Audio cues on countdown (3..1s) & step advances, suppressing synthetic SIM cues
@@ -100,14 +227,32 @@ pub fn RidePage(
         last_cue_step.set(Some(t.step_index));
     });
 
-    // Open PostRideModal when a new RideSaved arrives
+    // Auto-open FinishRideModal once when a ride completes cleanly
     Effect::new(move |_| {
         let snap = bridge.snapshot.get();
-        if let Some(ref saved) = snap.last_saved
-            && last_shown_saved_uuid.get_untracked().as_deref() != Some(&saved.ride_uuid)
-        {
-            last_shown_saved_uuid.set(Some(saved.ride_uuid.clone()));
-            saved_modal_uuid.set(Some(saved.ride_uuid.clone()));
+        let Some(ref t) = snap.telemetry else {
+            return;
+        };
+        match t.state {
+            WorkoutExecutionState::Idle => {
+                auto_prompted_uuid.set(None);
+                confirm_hud_discard.set(false);
+            }
+            WorkoutExecutionState::Running => {
+                if auto_prompted_uuid.get_untracked().is_some() {
+                    auto_prompted_uuid.set(None);
+                }
+            }
+            WorkoutExecutionState::Completed => {
+                if let Some(ref uuid) = t.ride_uuid
+                    && auto_prompted_uuid.get_untracked().as_deref() != Some(uuid.as_str())
+                {
+                    auto_prompted_uuid.set(Some(uuid.clone()));
+                    bridge.send(BridgeCommand::RequestRideSummary);
+                    show_finish_modal.set(true);
+                }
+            }
+            _ => {}
         }
     });
 
@@ -117,31 +262,78 @@ pub fn RidePage(
             .and_then(|t| t.ftp_watts)
             .unwrap_or(250)
     });
-    let steps_sig = Signal::derive(move || bridge.snapshot.get().loaded_steps);
+    let steps_sig = Memo::new(move |_| bridge.snapshot.get().loaded_steps);
     let elapsed_sig =
         Signal::derive(move || bridge.snapshot.get().telemetry.map_or(0, |t| t.elapsed_s));
     let history_sig = Signal::derive(move || bridge.snapshot.get().live_history);
-    let route_points_sig = Signal::derive(move || {
-        bridge
-            .snapshot
-            .get()
-            .loaded_route
-            .map(|r| r.points)
-            .unwrap_or_default()
-    });
-    let map_points_sig = Signal::derive(move || {
+    let loaded_route_sig = Memo::new(move |_| bridge.snapshot.get().loaded_route);
+    let route_points_sig =
+        Memo::new(move |_| loaded_route_sig.get().map(|r| r.points).unwrap_or_default());
+    let map_points_sig = Memo::new(move |_| {
         route_points_sig
             .get()
             .into_iter()
             .map(|point| (point.lon_deg, point.lat_deg))
-            .collect()
+            .filter(|&(lon, lat)| lon.is_finite() && lat.is_finite() && !(lon == 0.0 && lat == 0.0))
+            .collect::<Vec<(f64, f64)>>()
+    });
+    let has_route_sig = Memo::new(move |_| route_points_sig.get().len() >= 2);
+    let has_map_points = Memo::new(move |_| map_points_sig.get().len() >= 2);
+    let hover_map_pos = RwSignal::new(Option::<(f64, f64)>::None);
+    Effect::new(move |_| {
+        if !has_map_points.get() {
+            hover_map_pos.set(None);
+        }
+    });
+    let route_total_m_sig = Memo::new(move |_| {
+        let pts = route_points_sig.get();
+        pts.windows(2)
+            .map(|w| haversine_meters(&w[0], &w[1]))
+            .sum::<f64>()
+    });
+    let rider_pos_sig = Memo::new(move |_| {
+        let tel_pos = bridge
+            .snapshot
+            .get()
+            .telemetry
+            .and_then(|t| match (t.lon_deg, t.lat_deg) {
+                (Some(lon), Some(lat))
+                    if lon.is_finite() && lat.is_finite() && !(lat == 0.0 && lon == 0.0) =>
+                {
+                    Some((lon, lat))
+                }
+                _ => None,
+            });
+        tel_pos.or_else(|| map_points_sig.get().first().copied())
     });
     let rider_dist_sig =
         Signal::derive(move || bridge.snapshot.get().telemetry.and_then(|t| t.distance_m));
     let loc_sig = Signal::derive(move || locale.get());
+    let strava_sig = Signal::derive(move || strava_connected.get());
+
+    let open_finish_modal = move || {
+        let snap = bridge.snapshot.get_untracked();
+        let Some(ref tel) = snap.telemetry else {
+            return;
+        };
+        if tel.ride_uuid.is_none()
+            || matches!(
+                tel.state,
+                WorkoutExecutionState::Idle | WorkoutExecutionState::Armed
+            )
+        {
+            return;
+        }
+        if tel.state == WorkoutExecutionState::Running {
+            bridge.send(BridgeCommand::Pause);
+        }
+        bridge.send(BridgeCommand::RequestRideSummary);
+        confirm_hud_discard.set(false);
+        show_finish_modal.set(true);
+    };
 
     let on_keydown = move |ev: web_sys::KeyboardEvent| {
-        if saved_modal_uuid.get_untracked().is_some() {
+        if show_finish_modal.get_untracked() || review_ride_uuid.get_untracked().is_some() {
             return;
         }
         if let Some(target) = ev.target()
@@ -163,10 +355,10 @@ pub fn RidePage(
                     Some(WorkoutExecutionState::Running) => {
                         bridge.send(BridgeCommand::Pause);
                     }
-                    Some(WorkoutExecutionState::Paused)
-                    | Some(WorkoutExecutionState::AutoPaused) => {
+                    Some(WorkoutExecutionState::Paused | WorkoutExecutionState::AutoPaused) => {
                         bridge.send(BridgeCommand::Resume);
                     }
+                    Some(WorkoutExecutionState::Completed) => {}
                     _ => {
                         bridge.send(BridgeCommand::Start);
                     }
@@ -204,16 +396,17 @@ pub fn RidePage(
         }
     };
 
-    let _keys = window_event_listener(leptos::ev::keydown, on_keydown);
+    let keys = window_event_listener(leptos::ev::keydown, on_keydown);
+    on_cleanup(move || keys.remove());
 
     view! {
         <div
             class=move || if fullscreen_hud.get() { "pc-fullscreen-hud pc-stack" } else { "pc-stack" }
         >
-            // Header + Status Strip
-            <div class="pc-card pc-between">
+            // Header + Sensor Status Strip
+            <div class="pc-card pc-between" style="flex-wrap: wrap; gap: 0.6rem;">
                 <div>
-                    <div class="pc-row">
+                    <div class="pc-row" style="flex-wrap: wrap;">
                         <strong style="font-size: 1.15rem;">
                             {move || {
                                 let loc = locale.get();
@@ -230,8 +423,16 @@ pub fn RidePage(
                             let t = snap.telemetry;
                             let tr_ok = t.as_ref().is_some_and(|v| v.sensors.trainer == SensorConnectionState::Connected);
                             let hr_ok = t.as_ref().is_some_and(|v| v.sensors.hr == SensorConnectionState::Connected);
+                            let mode_pill = t.as_ref().map(|v| match v.mode {
+                                WorkoutStepMode::Erg => tr(loc, "ride.mode_erg"),
+                                WorkoutStepMode::Slope => tr(loc, "ride.mode_sim"),
+                                WorkoutStepMode::Resistance => tr(loc, "ride.mode_res"),
+                            });
                             view! {
                                 <>
+                                    {mode_pill.map(|mp| view! {
+                                        <span class="pc-pill pc-pill-blue">{mp}</span>
+                                    })}
                                     <span class=if tr_ok { "pc-pill pc-pill-green" } else { "pc-pill" }>
                                         {if tr_ok { tr(loc, "ride.trainer_ready") } else { tr(loc, "ride.trainer_waiting") }}
                                     </span>
@@ -243,10 +444,78 @@ pub fn RidePage(
                         }}
                     </div>
                     {move || bridge.snapshot.get().last_error.map(|e| view! {
-                        <div class="pc-alert pc-alert-error" style="margin-top: 0.45rem; margin-bottom: 0;">{e}</div>
+                        <div class="pc-alert pc-alert-error pc-between" style="margin-top: 0.45rem; margin-bottom: 0;">
+                            <span>{e}</span>
+                            <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| bridge.clear_error()>"×"</button>
+                        </div>
+                    })}
+                    {move || quick_error.get().map(|e| view! {
+                        <div class="pc-alert pc-alert-error pc-between" style="margin-top: 0.45rem; margin-bottom: 0;">
+                            <span>{e}</span>
+                            <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| quick_error.set(None)>"×"</button>
+                        </div>
                     })}
                 </div>
-                <div class="pc-row">
+                <div class="pc-row" style="flex-wrap: wrap;">
+                    <button
+                        type="button"
+                        class=move || {
+                            if show_bridge_drawer.get() {
+                                "pc-btn pc-btn-sm pc-btn-primary pc-row"
+                            } else {
+                                "pc-btn pc-btn-sm pc-row"
+                            }
+                        }
+                        on:click=move |_| {
+                            let next = !show_bridge_drawer.get_untracked();
+                            show_bridge_drawer.set(next);
+                            if next {
+                                show_routes_drawer.set(false);
+                            } else {
+                                on_navigate.run(AppRoute::TrainerRide);
+                            }
+                        }
+                    >
+                        <span class=move || {
+                            if bridge.snapshot.get().connected {
+                                "pc-dot pc-dot-online"
+                            } else {
+                                "pc-dot pc-dot-offline"
+                            }
+                        }></span>
+                        <span>
+                            {move || {
+                                let loc = locale.get();
+                                if bridge.snapshot.get().connected {
+                                    tr(loc, "nav.bridge_connected")
+                                } else {
+                                    tr(loc, "nav.bridge_offline")
+                                }
+                            }}
+                        </span>
+                    </button>
+                    <button
+                        type="button"
+                        class=move || if show_routes_drawer.get() { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                        on:click=move |_| {
+                            let next = !show_routes_drawer.get_untracked();
+                            show_routes_drawer.set(next);
+                            if next {
+                                show_bridge_drawer.set(false);
+                            } else {
+                                on_navigate.run(AppRoute::TrainerRide);
+                            }
+                        }
+                    >
+                        {move || {
+                            let loc = locale.get();
+                            if show_routes_drawer.get() {
+                                tr(loc, "routes.close_editor")
+                            } else {
+                                tr(loc, "trainer.routes_editor")
+                            }
+                        }}
+                    </button>
                     <button class="pc-btn pc-btn-sm" on:click=move |_| { bridge.send(BridgeCommand::ScanSensors); }>
                         {move || tr(locale.get(), "ride.scan_sensors")}
                     </button>
@@ -275,75 +544,355 @@ pub fn RidePage(
                 </div>
             </div>
 
-            // Live Cue / Auto-Pause + Step Progress & Up Next Strip
-            {move || {
-                let snap = bridge.snapshot.get();
-                let loc = locale.get();
-                let t = snap.telemetry;
-                let auto_paused = t.as_ref().is_some_and(|v| v.state == WorkoutExecutionState::AutoPaused);
-                let live_cue = t.as_ref().and_then(|v| v.text_cue.clone()).filter(|c| !is_synthetic_sim_cue(c));
-                let step_progress = t.as_ref().and_then(|v| {
-                    let cur = snap.loaded_steps.get(v.step_index);
-                    let total = snap.loaded_steps.len().max(v.total_steps);
-                    if total == 0 {
-                        return None;
-                    }
-                    let dur_s = cur.map_or(v.step_elapsed_s + v.step_remaining_s, |s| s.duration_s);
-                    let pct = if dur_s > 0 {
-                        ((f64::from(v.step_elapsed_s) / f64::from(dur_s)) * 100.0).clamp(0.0, 100.0)
-                    } else {
-                        0.0
-                    };
-                    let step_name = cur
-                        .map(|s| s.label.clone())
-                        .or_else(|| v.step_label.clone())
-                        .unwrap_or_else(|| tr(loc, "common.step").to_owned());
-                    let next_info = snap.loaded_steps.get(v.step_index + 1).map(|nxt| {
-                        let w_hint = nxt.watts_start.map(|w| format!(" · {w} W")).unwrap_or_default();
-                        format!("{} ({}{w_hint})", nxt.label, format_duration_clock(nxt.duration_s))
-                    });
-                    Some((v.step_index + 1, total, pct, step_name, next_info))
-                });
+            // Inline Bridge Connection Prompt (when offline & drawer closed)
+            <Show when=move || !fullscreen_hud.get() && !bridge.snapshot.get().connected && !show_bridge_drawer.get()>
+                <div class="pc-alert pc-alert-warn pc-between" style="margin: 0;">
+                    <span>{move || tr(locale.get(), "trainer.bridge_offline_hint")}</span>
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-primary"
+                        on:click=move |_| {
+                            show_routes_drawer.set(false);
+                            show_bridge_drawer.set(true);
+                        }
+                    >{move || tr(locale.get(), "trainer.configure_bridge")}</button>
+                </div>
+            </Show>
 
-                (auto_paused || live_cue.is_some() || step_progress.is_some()).then(|| view! {
-                    <div class="pc-card pc-stack" style="padding: 0.7rem 0.9rem;">
-                        {auto_paused.then(|| view! {
-                            <div class="pc-alert" style="margin: 0; background: #fef3c7; border-color: #f59e0b; color: #92400e;">
-                                <strong>{tr(loc, "ride.auto_paused")}</strong>
-                                {format!(" — {}", tr(loc, "ride.auto_paused_hint"))}
-                            </div>
-                        })}
-                        {live_cue.map(|cue| view! {
-                            <div class="pc-alert pc-alert-ok" style="margin: 0;">
-                                {cue}
-                            </div>
-                        })}
-                        {step_progress.map(|(idx, total, pct, step_name, next_info)| view! {
-                            <div class="pc-stack" style="gap: 0.4rem;">
-                                <div class="pc-between" style="font-size: 0.84rem;">
-                                    <span>
-                                        <strong>{step_name}</strong>
-                                        <span class="pc-muted" style="margin-left: 0.45rem;">{format!("{} {idx}/{total}", tr(loc, "ride.step_counter"))}</span>
+            // Collapsible Bridge Connection & Diagnostics Drawer (replaces standalone Bridge tab)
+            <Show when=move || !fullscreen_hud.get() && show_bridge_drawer.get()>
+                <div class="pc-trainer-drawer pc-stack">
+                    <div class="pc-between">
+                        <h2 class="pc-h2" style="margin: 0;">{move || tr(locale.get(), "nav.bridge")}</h2>
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            aria-label="Close bridge panel"
+                            on:click=move |_| {
+                                show_bridge_drawer.set(false);
+                                on_navigate.run(AppRoute::TrainerRide);
+                            }
+                        >"×"</button>
+                    </div>
+                    <p class="pc-muted" style="margin: 0; font-size: 0.85rem;">
+                        {move || tr(locale.get(), "bridge.desc")}
+                    </p>
+                    <div class="pc-row" style="flex-wrap: wrap;">
+                        <span class="pc-muted" style="font-size: 0.82rem;">{move || tr(locale.get(), "bridge.presets")}</span>
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            on:click=move |_| {
+                                let url = "ws://127.0.0.1:8765/ws".to_owned();
+                                ws_input.set(url.clone());
+                                bridge.set_url(&url);
+                            }
+                        >{move || tr(locale.get(), "bridge.preset_ble")}</button>
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            on:click=move |_| {
+                                let url = "ws://127.0.0.1:18765/ws".to_owned();
+                                ws_input.set(url.clone());
+                                bridge.set_url(&url);
+                            }
+                        >{move || tr(locale.get(), "bridge.preset_mock")}</button>
+                    </div>
+                    <div class="pc-row" style="flex-wrap: wrap;">
+                        <input
+                            class="pc-input"
+                            style="max-width: 360px;"
+                            prop:value=move || ws_input.get()
+                            on:input=move |ev| ws_input.set(event_target_value(&ev))
+                        />
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-primary"
+                            on:click=move |_| bridge.set_url(&ws_input.get())
+                        >{move || tr(locale.get(), "bridge.connect")}</button>
+                        <button
+                            type="button"
+                            class="pc-btn"
+                            on:click=move |_| bridge.reconnect()
+                        >{move || tr(locale.get(), "bridge.reconnect")}</button>
+                        <button
+                            type="button"
+                            class="pc-btn"
+                            on:click=move |_| { bridge.send(BridgeCommand::ScanSensors); }
+                        >{move || tr(locale.get(), "ride.scan_sensors")}</button>
+                    </div>
+                    <div class="pc-inset pc-stack" style="gap: 0.45rem;">
+                        <div style="font-weight: 600;">{move || tr(locale.get(), "bridge.diagnostics")}</div>
+                        <div class="pc-muted" style="font-size: 0.85rem;">
+                            {move || {
+                                let loc = locale.get();
+                                let snap = bridge.snapshot.get();
+                                let url = bridge.url();
+                                let pending = snap.telemetry.as_ref().map_or(0, |t| t.pending_uploads);
+                                let transport = snap.telemetry.map(|t| t.sensors.transport).unwrap_or_else(|| "--".to_owned());
+                                let st_lbl = if snap.connected { tr(loc, "bridge.connected") } else { tr(loc, "bridge.disconnected") };
+                                format!(
+                                    "{} {st_lbl} · URL: {url} · {} {transport} · {} {pending}",
+                                    tr(loc, "bridge.status_label"),
+                                    tr(loc, "bridge.transport_label"),
+                                    tr(loc, "bridge.pending_uploads"),
+                                )
+                            }}
+                        </div>
+                        {move || {
+                            let loc = locale.get();
+                            let snap = bridge.snapshot.get();
+                            let pending = snap.telemetry.as_ref().map_or(0, |t| t.pending_uploads);
+                            let last_err = snap.last_upload_update.and_then(|u| u.error);
+                            (pending > 0 || last_err.is_some()).then(|| view! {
+                                <div class="pc-between" style="flex-wrap: wrap; gap: 0.4rem;">
+                                    <span class="pc-muted" style="font-size: 0.78rem;">
+                                        {last_err.unwrap_or_else(|| format!("{} {pending}", tr(loc, "ride.pending_uploads_banner")))}
                                     </span>
-                                    {next_info.map(|nxt| view! {
-                                        <span class="pc-pill">
-                                            {format!("{}: {nxt}", tr(loc, "ride.up_next"))}
-                                        </span>
-                                    })}
+                                    <button
+                                        type="button"
+                                        class="pc-btn pc-btn-sm pc-btn-primary"
+                                        on:click=move |_| { bridge.send(BridgeCommand::RetryUploads); }
+                                    >{tr(loc, "ride.retry_upload")}</button>
                                 </div>
-                                <div class="pc-step-progress-track">
-                                    <div class="pc-step-progress-fill" style=format!("width: {pct:.1}%;")></div>
-                                </div>
-                            </div>
-                        })}
+                            })
+                        }}
+                    </div>
+                </div>
+            </Show>
+
+            // Collapsible Integrated Routes & Trim Editor Drawer
+            <Show when=move || !fullscreen_hud.get() && show_routes_drawer.get()>
+                <div class="pc-trainer-drawer pc-stack">
+                    <div class="pc-between">
+                        <span class="pc-kpi-label">{move || tr(locale.get(), "trainer.routes_editor")}</span>
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            aria-label="Close routes drawer"
+                            on:click=move |_| {
+                                show_routes_drawer.set(false);
+                                on_navigate.run(AppRoute::TrainerRide);
+                            }
+                        >"×"</button>
+                    </div>
+                    <RoutesPage
+                        locale=locale
+                        latest_thresholds=latest_thresholds
+                        bridge=bridge
+                        on_navigate=on_navigate
+                        embedded=true
+                        on_route_loaded=Some(Callback::new(move |_| {
+                            show_routes_drawer.set(false);
+                            routes_refresh_tick.update(|v| *v += 1);
+                            on_navigate.run(AppRoute::TrainerRide);
+                        }))
+                        on_routes_changed=Some(Callback::new(move |_| {
+                            routes_refresh_tick.update(|v| *v += 1);
+                        }))
+                    />
+                </div>
+            </Show>
+
+            // Pending Uploads Recovery Banner
+            {move || {
+                let loc = locale.get();
+                let snap = bridge.snapshot.get();
+                let pending = snap.telemetry.as_ref().map_or(0, |t| t.pending_uploads);
+                let last_err = snap.last_upload_update.and_then(|u| u.error);
+                (pending > 0 && !show_finish_modal.get()).then(|| view! {
+                    <div class="pc-alert pc-alert-warn pc-between" style="margin: 0;">
+                        <div>
+                            <strong>{format!("{} {pending}", tr(loc, "ride.pending_uploads_banner"))}</strong>
+                            {last_err.map(|err| view! {
+                                <span style="margin-left: 0.45rem; font-size: 0.8rem;">{err}</span>
+                            })}
+                        </div>
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm pc-btn-primary"
+                            on:click=move |_| { bridge.send(BridgeCommand::RetryUploads); }
+                        >{tr(loc, "ride.retry_upload")}</button>
                     </div>
                 })
             }}
 
-            // Live 1Hz Telemetry Grid
+            // Quick-Load Strip when Idle or Armed
+            <Show when=move || {
+                let snap = bridge.snapshot.get();
+                !fullscreen_hud.get() && !snap.has_active_ride()
+            }>
+                <div class="pc-card pc-row" style="justify-content: space-between; gap: 0.65rem; flex-wrap: wrap;">
+                    <div class="pc-row" style="flex-wrap: wrap;">
+                        <strong style="font-size: 0.86rem;">{move || tr(locale.get(), "ride.quick_load_title")}</strong>
+                        {move || today_session.get().map(|sess| {
+                            let loc = locale.get();
+                            let wid = sess.workout_id.clone();
+                            let sid = sess.id.clone();
+                            let label = format!("{} {}", tr(loc, "ride.load_today"), sess.workout_name);
+                            view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-sm pc-btn-primary"
+                                    on:click=move |_| {
+                                        let w = wid.clone();
+                                        let s = sid.clone();
+                                        let loc_now = locale.get_untracked();
+                                        quick_error.set(None);
+                                        spawn_local(async move {
+                                            if let Err(e) = launch_workout_on_trainer(w, Some(s), loc_now, bridge, on_navigate).await {
+                                                let _ = quick_error.try_set(Some(e));
+                                            }
+                                        });
+                                    }
+                                >{label}</button>
+                            }
+                        })}
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            on:click=move |_| load_default_loop_on_bridge()
+                        >{move || tr(locale.get(), "ride.load_default_route")}</button>
+                        <Show when=move || {
+                            bridge.snapshot.get().telemetry.as_ref().is_some_and(|t| t.state == WorkoutExecutionState::Armed)
+                        }>
+                            <button
+                                type="button"
+                                class="pc-btn pc-btn-sm"
+                                on:click=move |_| { bridge.send(BridgeCommand::Discard); }
+                            >{move || tr(locale.get(), "common.clear")}</button>
+                        </Show>
+                    </div>
+
+                    <div class="pc-row" style="flex-wrap: wrap;">
+                        <Show when=move || !cycling_workouts.get().is_empty()>
+                            <select
+                                class="pc-select"
+                                style="width: auto; max-width: 220px;"
+                                aria-label="Quick workout select"
+                                prop:value=move || quick_workout_id.get()
+                                on:change=move |ev| quick_workout_id.set(event_target_value(&ev))
+                            >
+                                {move || cycling_workouts.get().into_iter().map(|w| view! {
+                                    <option value=w.id.clone()>{w.name}</option>
+                                }).collect_view()}
+                            </select>
+                            <button
+                                type="button"
+                                class="pc-btn pc-btn-sm"
+                                on:click=move |_| {
+                                    let wid = quick_workout_id.get_untracked();
+                                    let loc_now = locale.get_untracked();
+                                    if wid.is_empty() {
+                                        return;
+                                    }
+                                    quick_error.set(None);
+                                    spawn_local(async move {
+                                        if let Err(e) = launch_workout_on_trainer(wid, None, loc_now, bridge, on_navigate).await {
+                                            let _ = quick_error.try_set(Some(e));
+                                        }
+                                    });
+                                }
+                            >{move || tr(locale.get(), "common.load")}</button>
+                        </Show>
+
+                        <Show when=move || !avail_routes.get().is_empty()>
+                            <select
+                                class="pc-select"
+                                style="width: auto; max-width: 220px;"
+                                aria-label="Quick route select"
+                                prop:value=move || quick_route_id.get()
+                                on:change=move |ev| quick_route_id.set(event_target_value(&ev))
+                            >
+                                {move || avail_routes.get().into_iter().map(|r| view! {
+                                    <option value=r.id.clone()>{r.name}</option>
+                                }).collect_view()}
+                            </select>
+                            <button
+                                type="button"
+                                class="pc-btn pc-btn-sm"
+                                on:click=move |_| {
+                                    let rid = quick_route_id.get_untracked();
+                                    let loc_now = locale.get_untracked();
+                                    if rid.is_empty() {
+                                        return;
+                                    }
+                                    if bridge.snapshot.get_untracked().has_active_ride() {
+                                        quick_error.set(Some(tr(loc_now, "ride.active_ride_guard").to_owned()));
+                                        return;
+                                    }
+                                    let th = latest_thresholds.get_untracked();
+                                    let ftp = th.as_ref().and_then(|t| t.ftp_watts).unwrap_or(250).max(50);
+                                    let lthr = th.as_ref().and_then(|t| t.lthr_bpm);
+                                    let hrmax = th.as_ref().and_then(|t| t.hrmax_bpm);
+                                    let weight = th.as_ref().and_then(|t| t.weight_kg);
+                                    let diff = sim_difficulty.get_untracked().clamp(10, 100);
+                                    quick_error.set(None);
+                                    spawn_local(async move {
+                                        match get_route(&rid).await {
+                                            Ok(det) => {
+                                                if quick_error.try_get_untracked().is_none() {
+                                                    return;
+                                                }
+                                                let mut payload = det.route.to_route_payload(det.points, true, diff);
+                                                payload.loop_route = true;
+                                                bridge.send(BridgeCommand::LoadRoute {
+                                                    name: det.route.name,
+                                                    ftp_watts: ftp,
+                                                    lthr_bpm: lthr,
+                                                    hrmax_bpm: hrmax,
+                                                    weight_kg: weight,
+                                                    route: payload,
+                                                });
+                                            }
+                                            Err(e) => {
+                                                let _ = quick_error.try_set(Some(e));
+                                            }
+                                        }
+                                    });
+                                }
+                            >{move || tr(locale.get(), "common.load")}</button>
+                        </Show>
+
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            on:click=move |_| {
+                                show_bridge_drawer.set(false);
+                                show_routes_drawer.update(|v| *v = !*v);
+                            }
+                        >{move || tr(locale.get(), "trainer.routes_editor")}</button>
+                    </div>
+                </div>
+            </Show>
+
+            // Completion Banner when Completed & Modal dismissed
+            <Show when=move || {
+                bridge.snapshot.get().telemetry.as_ref().is_some_and(|t| t.state == WorkoutExecutionState::Completed)
+                    && !show_finish_modal.get()
+            }>
+                <div class="pc-alert pc-alert-ok pc-between" style="margin: 0;">
+                    <strong>{move || tr(locale.get(), "ride.completed_banner")}</strong>
+                    <div class="pc-row">
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            on:click=move |_| { bridge.send(BridgeCommand::ExtendStep { seconds: 300 }); }
+                        >{move || tr(locale.get(), "ride.cooldown_5m")}</button>
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm pc-btn-primary"
+                            on:click=move |_| open_finish_modal()
+                        >{move || tr(locale.get(), "ride.stop_save_btn")}</button>
+                    </div>
+                </div>
+            </Show>
+
+            // Live 1Hz Zone-Accented Telemetry Grid
             {move || {
                 let loc = locale.get();
                 let snap = bridge.snapshot.get();
+                let ftp = f64::from(ftp_sig.get().max(50));
                 let t = snap.telemetry;
                 let watts = t.as_ref().and_then(|v| v.watts_3s.or(v.watts));
                 let target_w = t.as_ref().and_then(|v| v.target_watts);
@@ -360,6 +909,10 @@ pub fn RidePage(
                     .and_then(|v| v.step_label.clone())
                     .unwrap_or_else(|| tr(loc, "ride.ready").to_owned());
 
+                let power_ratio = watts.map(|w| f64::from(w) / ftp).unwrap_or(0.0);
+                let p_zone = classify_power_zone(power_ratio, WorkoutStepMode::Erg);
+                let zone_border = if watts.is_some() { p_zone.fill_hex } else { "var(--pc-border)" };
+
                 let cad_badge = match (cad, target_cad) {
                     (Some(c), Some(tc)) => Some(match evaluate_cadence_feedback(u16::from(c), tc) {
                         CadenceFeedback::SpinUp(_) => ("pc-pill pc-pill-amber", format!("{} {tc} · {}", tr(loc, "common.target"), tr(loc, "ride.cadence_spin_up"))),
@@ -371,70 +924,209 @@ pub fn RidePage(
 
                 view! {
                     <div class="pc-grid pc-grid-5">
-                        <div class="pc-card">
-                            <div class="pc-kpi-label">{tr(loc, "ride.power_3s")}</div>
+                        <div class="pc-card pc-hud-kpi" style=format!("border-top: 3px solid {zone_border};")>
+                            <div class="pc-between">
+                                <span class="pc-kpi-label">{tr(loc, "ride.power_3s")}</span>
+                                {watts.map(|_| view! {
+                                    <span class="pc-pill" style=format!("border-color: {}; color: {}; padding: 0.08rem 0.45rem; font-size: 0.72rem;", p_zone.fill_hex, p_zone.fill_hex)>
+                                        {p_zone.zone_label}
+                                    </span>
+                                })}
+                            </div>
                             <div class="pc-hud-value">{watts.map_or_else(|| "--".to_owned(), |w| format!("{w} W"))}</div>
                             <div class="pc-muted" style="font-size: 0.8rem;">
                                 {target_w.map(|tw| format!("{} {tw} W ({bias}%)", tr(loc, "ride.target_label")))
-                                    .or_else(|| grade.map(|g| format!("{} {g:.1}%", tr(loc, "ride.grade_label"))))
+                                    .or_else(|| grade.map(|g| format!("{} {g:+.1}%", tr(loc, "ride.grade_label"))))
                                     .unwrap_or_default()}
                             </div>
                         </div>
-                        <div class="pc-card">
+                        <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{tr(loc, "common.heart_rate")}</div>
                             <div class="pc-hud-value">{hr.map_or_else(|| "--".to_owned(), |h| format!("{h}"))}</div>
                             <div class="pc-muted" style="font-size: 0.8rem;">"bpm"</div>
                         </div>
-                        <div class="pc-card">
+                        <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{tr(loc, "common.cadence")}</div>
                             <div class="pc-hud-value">{cad.map_or_else(|| "--".to_owned(), |c| format!("{c}"))}</div>
-                            <div>{cad_badge.map(|(cls, msg)| view! { <span class=cls>{msg}</span> })}</div>
+                            <div>
+                                {cad_badge.map_or_else(
+                                    || view! { <span class="pc-muted" style="font-size: 0.8rem;">"rpm"</span> }.into_any(),
+                                    |(cls, msg)| view! { <span class=cls>{msg}</span> }.into_any(),
+                                )}
+                            </div>
                         </div>
-                        <div class="pc-card">
+                        <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{step_lbl}</div>
                             <div class="pc-hud-value">{format_duration_clock(rem)}</div>
                             <div class="pc-muted" style="font-size: 0.8rem;">{format!("{} {}", tr(loc, "ride.elapsed"), format_duration_clock(elapsed))}</div>
                         </div>
-                        <div class="pc-card">
+                        <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{tr(loc, "common.speed")}</div>
                             <div class="pc-hud-value">{speed.map_or_else(|| "--".to_owned(), |s| format!("{s:.1}"))}</div>
-                            <div class="pc-muted" style="font-size: 0.8rem;">"km/h"</div>
+                            <div class="pc-muted" style="font-size: 0.8rem;">
+                                {match grade {
+                                    Some(g) => format!("km/h · {g:+.1}%"),
+                                    None => "km/h".to_owned(),
+                                }}
+                            </div>
                         </div>
                     </div>
                 }
             }}
 
-            <LiveWorkoutChart
-                steps=steps_sig
-                ftp_watts=ftp_sig
-                elapsed_s=elapsed_sig
-                history=history_sig
-                height=210.0
-                interactive=true
-                locale=loc_sig
-            />
+            // 2-Column Interactive Workout + Route Stage (expands full width when no GPS route)
+            <div class=move || if has_map_points.get() { "pc-ride-stage" } else { "pc-ride-stage pc-ride-stage-solo" }>
+                <div class="pc-ride-stage-main pc-stack">
+                    <LiveWorkoutChart
+                        steps=steps_sig
+                        ftp_watts=ftp_sig
+                        elapsed_s=elapsed_sig
+                        history=history_sig
+                        height=210.0
+                        interactive=true
+                        locale=loc_sig
+                    />
 
-            <Show when=move || !route_points_sig.get().is_empty()>
-                <RouteElevationMap points=route_points_sig rider_distance_m=rider_dist_sig locale=loc_sig />
-                <MapLibreMap points=map_points_sig locale=loc_sig height=300.0 />
-            </Show>
+                    // Live Cue / Auto-Pause + Step Progress & Up Next Strip
+                    {move || {
+                        let snap = bridge.snapshot.get();
+                        let loc = locale.get();
+                        let t = snap.telemetry;
+                        let auto_paused = t.as_ref().is_some_and(|v| v.state == WorkoutExecutionState::AutoPaused);
+                        let live_cue = t.as_ref().and_then(|v| v.text_cue.clone()).filter(|c| !is_synthetic_sim_cue(c));
+                        let step_progress = t.as_ref().and_then(|v| {
+                            let cur = snap.loaded_steps.get(v.step_index);
+                            let total = snap.loaded_steps.len().max(v.total_steps);
+                            if total <= 1 && cur.is_none() {
+                                return None;
+                            }
+                            let dur_s = cur.map_or(v.step_elapsed_s + v.step_remaining_s, |s| s.duration_s);
+                            let pct = if dur_s > 0 {
+                                ((f64::from(v.step_elapsed_s) / f64::from(dur_s)) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            let step_name = cur
+                                .map(|s| s.label.clone())
+                                .or_else(|| v.step_label.clone())
+                                .unwrap_or_else(|| tr(loc, "common.step").to_owned());
+                            let next_info = snap.loaded_steps.get(v.step_index + 1).map(|nxt| {
+                                let w_hint = nxt.watts_start.map(|w| format!(" · {w} W")).unwrap_or_default();
+                                format!("{} ({}{w_hint})", nxt.label, format_duration_clock(nxt.duration_s))
+                            });
+                            Some((v.step_index + 1, total, pct, step_name, next_info))
+                        });
 
-            // Workout Transport & ERG Bias + Manual Target Controls
+                        (auto_paused || live_cue.is_some() || step_progress.is_some()).then(|| view! {
+                            <div class="pc-card pc-stack" style="padding: 0.7rem 0.9rem;">
+                                {auto_paused.then(|| view! {
+                                    <div class="pc-alert" style="margin: 0; background: #fef3c7; border-color: #f59e0b; color: #92400e;">
+                                        <strong>{tr(loc, "ride.auto_paused")}</strong>
+                                        {format!(" — {}", tr(loc, "ride.auto_paused_hint"))}
+                                    </div>
+                                })}
+                                {live_cue.map(|cue| view! {
+                                    <div class="pc-alert pc-alert-ok" style="margin: 0;">
+                                        {cue}
+                                    </div>
+                                })}
+                                {step_progress.map(|(idx, total, pct, step_name, next_info)| view! {
+                                    <div class="pc-stack" style="gap: 0.4rem;">
+                                        <div class="pc-between" style="font-size: 0.84rem; flex-wrap: wrap; gap: 0.35rem;">
+                                            <span>
+                                                <strong>{step_name}</strong>
+                                                <span class="pc-muted" style="margin-left: 0.45rem;">{format!("{} {idx}/{total}", tr(loc, "ride.step_counter"))}</span>
+                                            </span>
+                                            {next_info.map(|nxt| view! {
+                                                <span class="pc-pill">
+                                                    {format!("{}: {nxt}", tr(loc, "ride.up_next"))}
+                                                </span>
+                                            })}
+                                        </div>
+                                        <div class="pc-step-progress-track">
+                                            <div class="pc-step-progress-fill" style=format!("width: {pct:.1}%;")></div>
+                                        </div>
+                                    </div>
+                                })}
+                            </div>
+                        })
+                    }}
+
+                    <Show when=move || has_route_sig.get()>
+                        <RouteElevationMap
+                            points=route_points_sig
+                            rider_distance_m=rider_dist_sig
+                            on_hover_point=Some(Callback::new(move |pos| hover_map_pos.set(pos)))
+                            locale=loc_sig
+                        />
+                    </Show>
+                </div>
+
+                <Show when=move || has_map_points.get()>
+                    <div class="pc-ride-stage-map pc-stack">
+                        {move || {
+                            let loc = locale.get();
+                            let route = loaded_route_sig.get()?;
+                            let total_m = route_total_m_sig.get().max(1.0);
+                            let tel = bridge.snapshot.get().telemetry;
+                            let dist_m = tel.as_ref().and_then(|t| t.distance_m).unwrap_or(0.0);
+                            let elev_m = tel.as_ref().and_then(|t| t.elevation_m);
+                            let grade_pct = tel.as_ref().and_then(|t| t.grade_pct.or(t.target_grade_pct));
+                            let sim_lbl = if route.sim_mode { "SIM" } else { "ERG" };
+                            Some(view! {
+                                <div class="pc-card pc-between" style="padding: 0.6rem 0.85rem; font-size: 0.84rem; flex-wrap: wrap; gap: 0.4rem;">
+                                    <div class="pc-row" style="flex-wrap: wrap;">
+                                        <strong>{route.name}</strong>
+                                        <span class="pc-pill pc-pill-green">{sim_lbl}</span>
+                                        {route.loop_route.then(|| view! {
+                                            <span class="pc-pill">{tr(loc, "ride.lap_loop_badge")}</span>
+                                        })}
+                                    </div>
+                                    <div class="pc-row" style="flex-wrap: wrap;">
+                                        <span style="font-variant-numeric: tabular-nums;">{format!("{:.2} / {:.2} km", dist_m / 1000.0, total_m / 1000.0)}</span>
+                                        {elev_m.map(|e| view! { <span>{format!("{} {e:.0} m", tr(loc, "chart.elev"))}</span> })}
+                                        {grade_pct.map(|g| view! { <span class="pc-pill">{format!("{g:+.1}% {}", tr(loc, "chart.grade"))}</span> })}
+                                    </div>
+                                </div>
+                            })
+                        }}
+                        <MapLibreMap
+                            points=map_points_sig
+                            rider_pos=rider_pos_sig
+                            hover_pos=hover_map_pos
+                            locale=loc_sig
+                            height=340.0
+                        />
+                    </div>
+                </Show>
+            </div>
+
+            // Workout Transport, Segmented Mode Switcher (ERG/SIM/RES) & Manual Controls
             <div class="pc-card pc-stack">
                 {move || {
                     let loc = locale.get();
                     let snap = bridge.snapshot.get();
                     let st = snap.telemetry.as_ref().map(|t| t.state);
+                    let active_mode = snap.telemetry.as_ref().map(|t| t.mode);
+                    let route_loaded = snap.loaded_route.is_some();
+                    let has_ride = snap
+                        .telemetry
+                        .as_ref()
+                        .is_some_and(|t| t.ride_uuid.is_some() && !matches!(t.state, WorkoutExecutionState::Idle | WorkoutExecutionState::Armed));
+                    let has_session = snap.telemetry.as_ref().is_some_and(|t| t.state != WorkoutExecutionState::Idle);
                     let bias = snap.telemetry.as_ref().map_or(100, |t| t.erg_bias_pct);
                     view! {
-                        <div class="pc-between">
-                            <div class="pc-row">
+                        <div class="pc-between" style="flex-wrap: wrap; gap: 0.6rem;">
+                            <div class="pc-row" style="flex-wrap: wrap;">
                                 {match st {
                                     Some(WorkoutExecutionState::Running) => view! {
                                         <button class="pc-btn pc-btn-primary" on:click=move |_| { bridge.send(BridgeCommand::Pause); }>{tr(loc, "ride.pause_btn")}</button>
                                     }.into_any(),
-                                    Some(WorkoutExecutionState::Paused) | Some(WorkoutExecutionState::AutoPaused) => view! {
+                                    Some(WorkoutExecutionState::Paused | WorkoutExecutionState::AutoPaused) => view! {
                                         <button class="pc-btn pc-btn-primary" on:click=move |_| { bridge.send(BridgeCommand::Resume); }>{tr(loc, "ride.resume_btn")}</button>
+                                    }.into_any(),
+                                    Some(WorkoutExecutionState::Completed) => view! {
+                                        <button class="pc-btn pc-btn-primary" on:click=move |_| { bridge.send(BridgeCommand::ExtendStep { seconds: 300 }); }>{tr(loc, "ride.cooldown_5m")}</button>
                                     }.into_any(),
                                     _ => view! {
                                         <button class="pc-btn pc-btn-primary" on:click=move |_| { bridge.send(BridgeCommand::Start); }>{tr(loc, "ride.start_btn")}</button>
@@ -447,24 +1139,110 @@ pub fn RidePage(
                                 <span class="pc-pill">{format!("ERG {bias}%")}</span>
                                 <button class="pc-btn" on:click=move |_| { bridge.send(BridgeCommand::SetErgBias { bias_pct: bias.saturating_add(5).min(150) }); }>"+5%"</button>
                             </div>
-                            <div class="pc-row">
+
+                            <div class="pc-row" style="flex-wrap: wrap;">
+                                // Segmented Trainer Mode Switcher
+                                <div class="pc-mode-group">
+                                    <button
+                                        type="button"
+                                        class=if active_mode == Some(WorkoutStepMode::Erg) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                                        on:click=move |_| {
+                                            bridge.send(BridgeCommand::SetRouteMode {
+                                                sim_mode: false,
+                                                trainer_difficulty_pct: None,
+                                            });
+                                        }
+                                    >{tr(loc, "ride.mode_erg")}</button>
+                                    <button
+                                        type="button"
+                                        class=if active_mode == Some(WorkoutStepMode::Slope) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                                        disabled=!route_loaded
+                                        on:click=move |_| {
+                                            bridge.send(BridgeCommand::SetRouteMode {
+                                                sim_mode: true,
+                                                trainer_difficulty_pct: Some(sim_difficulty.get_untracked().clamp(10, 100)),
+                                            });
+                                        }
+                                    >{tr(loc, "ride.mode_sim")}</button>
+                                    <button
+                                        type="button"
+                                        class=if active_mode == Some(WorkoutStepMode::Resistance) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                                        on:click=move |_| {
+                                            bridge.send(BridgeCommand::SetManualTarget {
+                                                mode: WorkoutStepMode::Resistance,
+                                                watts: None,
+                                                grade_pct: None,
+                                                resistance_pct: Some(manual_res.get_untracked()),
+                                            });
+                                        }
+                                    >{tr(loc, "ride.mode_res")}</button>
+                                </div>
+
+                                {(active_mode == Some(WorkoutStepMode::Slope) && route_loaded).then(|| view! {
+                                    <div class="pc-row" style="font-size: 0.78rem;">
+                                        <span class="pc-muted">{format!("{} {}%", tr(loc, "ride.difficulty_short"), sim_difficulty.get())}</span>
+                                        <input
+                                            type="range"
+                                            min="10"
+                                            max="100"
+                                            style="width: 84px;"
+                                            prop:value=move || sim_difficulty.get().to_string()
+                                            on:input=move |ev| {
+                                                if let Ok(v) = event_target_value(&ev).parse::<u8>() {
+                                                    let clamped = v.clamp(10, 100);
+                                                    sim_difficulty.set(clamped);
+                                                    bridge.send(BridgeCommand::SetRouteMode {
+                                                        sim_mode: true,
+                                                        trainer_difficulty_pct: Some(clamped),
+                                                    });
+                                                }
+                                            }
+                                        />
+                                    </div>
+                                })}
+
                                 <button
+                                    type="button"
                                     class="pc-btn pc-btn-primary"
-                                    on:click=move |_| {
-                                        bridge.send(BridgeCommand::StopAndSave { rpe: None, feel: None, notes: None });
-                                    }
+                                    disabled=!has_ride
+                                    on:click=move |_| open_finish_modal()
                                 >{tr(loc, "ride.stop_save_btn")}</button>
-                                <button
-                                    class="pc-btn pc-btn-danger"
-                                    on:click=move |_| { bridge.send(BridgeCommand::Discard); }
-                                >{tr(loc, "ride.discard_btn")}</button>
+                                {if confirm_hud_discard.get() {
+                                    view! {
+                                        <div class="pc-row">
+                                            <button
+                                                type="button"
+                                                class="pc-btn pc-btn-sm pc-btn-danger"
+                                                on:click=move |_| {
+                                                    confirm_hud_discard.set(false);
+                                                    show_finish_modal.set(false);
+                                                    bridge.send(BridgeCommand::Discard);
+                                                }
+                                            >{tr(loc, "activity.confirm_delete")}</button>
+                                            <button
+                                                type="button"
+                                                class="pc-btn pc-btn-sm"
+                                                on:click=move |_| confirm_hud_discard.set(false)
+                                            >{tr(loc, "activity.cancel")}</button>
+                                        </div>
+                                    }.into_any()
+                                } else {
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class="pc-btn pc-btn-danger"
+                                            disabled=!has_session
+                                            on:click=move |_| confirm_hud_discard.set(true)
+                                        >{tr(loc, "ride.discard_btn")}</button>
+                                    }.into_any()
+                                }}
                             </div>
                         </div>
                     }
                 }}
 
                 <hr class="pc-divider" />
-                <div class="pc-grid pc-grid-3">
+                <div class="pc-grid pc-grid-4">
                     <div class="pc-row">
                         <input type="number" class="pc-input" style="max-width: 95px;" prop:value=move || manual_watts.get().to_string() on:input=move |ev| {
                             if let Ok(v) = event_target_value(&ev).parse::<u16>() { manual_watts.set(v); }
@@ -504,26 +1282,45 @@ pub fn RidePage(
                             });
                         }>{move || tr(locale.get(), "ride.set_resistance")}</button>
                     </div>
+                    <div class="pc-row" style="justify-content: flex-end;">
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm"
+                            on:click=move |_| { bridge.send(BridgeCommand::ClearManualTarget); }
+                        >{move || tr(locale.get(), "ride.return_auto")}</button>
+                    </div>
                 </div>
                 <div class="pc-muted" style="font-size: 0.78rem;">
                     {move || tr(locale.get(), "ride.shortcuts_hint")}
                 </div>
             </div>
 
-            {move || saved_modal_uuid.get().map(|uuid| view! {
-                <PostRideModal
-                    ride_uuid=uuid
+            <Show when=move || show_finish_modal.get()>
+                <FinishRideModal
+                    bridge=bridge
                     locale=locale
-                    strava_connected=strava_connected.get()
+                    ftp_watts=ftp_sig
+                    strava_connected=strava_sig
                     on_close=Callback::new(move |_| {
-                        saved_modal_uuid.set(None);
-                        bridge.clear_saved_ride();
+                        show_finish_modal.set(false);
                     })
-                    on_saved=Callback::new(move |_| {
-                        saved_modal_uuid.set(None);
-                        bridge.clear_saved_ride();
+                    on_view_activity=Callback::new(move |uuid: String| {
+                        show_finish_modal.set(false);
+                        review_ride_uuid.set(Some(uuid));
                     })
                 />
+            </Show>
+
+            {move || review_ride_uuid.get().map(|uuid| {
+                let uuid_sig = Signal::derive(move || uuid.clone());
+                view! {
+                    <ActivityDetailModal
+                        ride_uuid=uuid_sig
+                        locale=locale
+                        on_close=Callback::new(move |_| review_ride_uuid.set(None))
+                        on_navigate=on_navigate
+                    />
+                }
             })}
         </div>
     }

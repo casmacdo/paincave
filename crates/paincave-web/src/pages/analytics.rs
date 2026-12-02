@@ -35,29 +35,53 @@ pub fn AnalyticsPage(
     let fitness_loading = RwSignal::new(true);
     let biometrics_loading = RwSignal::new(true);
     let rides_loading = RwSignal::new(true);
+    let fitness_req_id = RwSignal::new(0_u64);
+    let rides_req_id = RwSignal::new(0_u64);
 
     Effect::new(move |_| {
         let d = days.get();
         let _tick = refresh_tick.get();
-        let page = rides_page.get();
-        let sport = sport_filter.get();
-        let query = search_q.get();
+        let req_id = fitness_req_id.get_untracked().wrapping_add(1);
+        fitness_req_id.set(req_id);
+        fitness_loading.set(true);
+        biometrics_loading.set(true);
+
         spawn_local(async move {
             match get_fitness_overview(d).await {
                 Ok(ov) => {
-                    fitness.set(Some(ov));
-                    fitness_loading.set(false);
+                    if fitness_req_id.try_get_untracked() == Some(req_id) {
+                        let _ = fitness.try_set(Some(ov));
+                        let _ = fitness_loading.try_set(false);
+                    }
                 }
-                Err(e) => {
-                    fitness_loading.set(false);
-                    error_msg.set(Some(format!("Trends data: {e}")));
+                Err(_) => {
+                    if fitness_req_id.try_get_untracked() == Some(req_id) {
+                        let _ = fitness_loading.try_set(false);
+                        let loc_now = locale.try_get_untracked().unwrap_or_default();
+                        let _ =
+                            error_msg.try_set(Some(tr(loc_now, "trends.load_error").to_owned()));
+                    }
                 }
             }
         });
         spawn_local(async move {
-            biometrics.set(get_biometrics(d).await);
-            biometrics_loading.set(false);
+            let bio = get_biometrics(d).await;
+            if fitness_req_id.try_get_untracked() == Some(req_id) {
+                let _ = biometrics.try_set(bio);
+                let _ = biometrics_loading.try_set(false);
+            }
         });
+    });
+
+    Effect::new(move |_| {
+        let _tick = refresh_tick.get();
+        let page = rides_page.get();
+        let sport = sport_filter.get();
+        let query = search_q.get();
+        let req_id = rides_req_id.get_untracked().wrapping_add(1);
+        rides_req_id.set(req_id);
+        rides_loading.set(true);
+
         spawn_local(async move {
             let offset = page as usize * 10;
             if let Ok(res) = get_rides_page(
@@ -67,17 +91,25 @@ pub fn AnalyticsPage(
                 (!query.trim().is_empty()).then_some(query.as_str()),
             )
             .await
+                && rides_req_id.try_get_untracked() == Some(req_id)
             {
-                rides_total.set(res.total);
-                let selected_is_visible = selected_uuid.get_untracked().is_some_and(|selected| {
-                    res.rides.iter().any(|ride| ride.ride_uuid == selected)
-                });
+                let _ = rides_total.try_set(res.total);
+                let selected_is_visible =
+                    selected_uuid
+                        .try_get_untracked()
+                        .flatten()
+                        .is_some_and(|selected| {
+                            res.rides.iter().any(|ride| ride.ride_uuid == selected)
+                        });
                 if !selected_is_visible {
-                    selected_uuid.set(res.rides.first().map(|ride| ride.ride_uuid.clone()));
+                    let _ =
+                        selected_uuid.try_set(res.rides.first().map(|ride| ride.ride_uuid.clone()));
                 }
-                rides.set(res.rides);
+                let _ = rides.try_set(res.rides);
             }
-            rides_loading.set(false);
+            if rides_req_id.try_get_untracked() == Some(req_id) {
+                let _ = rides_loading.try_set(false);
+            }
         });
     });
 
@@ -96,16 +128,16 @@ pub fn AnalyticsPage(
         spawn_local(async move {
             match parse_and_upload_fit_file(&file, th.as_ref()).await {
                 Ok(uuid) => {
-                    status_msg.set(Some(format!(
+                    let _ = status_msg.try_set(Some(format!(
                         "{} ({uuid})",
                         tr(loc_now, "overview.uploaded")
                     )));
-                    selected_uuid.set(Some(uuid));
-                    refresh_tick.update(|v| *v += 1);
+                    let _ = selected_uuid.try_set(Some(uuid));
+                    let _ = refresh_tick.try_update(|v| *v += 1);
                 }
                 Err(e) => {
-                    status_msg.set(None);
-                    error_msg.set(Some(e));
+                    let _ = status_msg.try_set(None);
+                    let _ = error_msg.try_set(Some(e));
                 }
             }
         });
@@ -124,7 +156,7 @@ pub fn AnalyticsPage(
                 <h1 class="pc-h1">{move || tr(locale.get(), "trends.title")}</h1>
             </div>
             <div class="pc-row">
-                {[30_u32, 90, 180, 365].into_iter().map(|d| {
+                {[30_u32, 42, 90, 180, 365].into_iter().map(|d| {
                     view! {
                         <button
                             class=move || if days.get() == d { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
@@ -242,13 +274,9 @@ pub fn AnalyticsPage(
                 <div class="pc-stack">
                     {move || {
                         let sel = selected_uuid.get();
-                        let sf = sport_filter.get();
-                        let q = search_q.get().trim().to_ascii_lowercase();
                         rides
                             .get()
                             .into_iter()
-                            .filter(|r| sf == "all" || r.sport.as_deref().unwrap_or("cycling") == sf)
-                            .filter(|r| q.is_empty() || r.name.to_ascii_lowercase().contains(&q) || r.ride_day.contains(&q))
                             .map(|r| {
                                 let uuid = r.ride_uuid.clone();
                                 let is_sel = sel.as_deref() == Some(uuid.as_str());
@@ -311,6 +339,7 @@ pub fn AnalyticsPage(
                     let Some(uuid) = selected_uuid.get() else {
                         return view! { <p class="pc-muted">{tr(loc, "trends.select_prompt")}</p> }.into_any();
                     };
+                    let uuid_del = uuid.clone();
                     let uuid_sig = Signal::derive(move || uuid.clone());
                     view! {
                         <ActivityDetailPanel
@@ -318,7 +347,12 @@ pub fn AnalyticsPage(
                             locale=locale
                             on_changed=Callback::new(move |_| refresh_tick.update(|v| *v += 1))
                             on_deleted=Callback::new(move |_| {
-                                selected_uuid.set(None);
+                                let mut next_sel = None;
+                                rides.update(|list| {
+                                    list.retain(|r| r.ride_uuid != uuid_del);
+                                    next_sel = list.first().map(|r| r.ride_uuid.clone());
+                                });
+                                selected_uuid.set(next_sel);
                                 refresh_tick.update(|v| *v += 1);
                             })
                             on_navigate=on_navigate

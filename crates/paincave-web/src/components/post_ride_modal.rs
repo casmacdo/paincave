@@ -26,21 +26,26 @@ pub fn PostRideModal(
     let ts_points = RwSignal::new(Vec::<RideTimeseriesPoint>::new());
     let error_msg = RwSignal::new(Option::<String>::None);
 
-    let _esc = window_event_listener(leptos::ev::keydown, move |ev| {
+    let esc = window_event_listener(leptos::ev::keydown, move |ev| {
         if ev.key() == "Escape" {
             on_close.run(());
         }
     });
+    on_cleanup(move || esc.remove());
 
     let uuid_load = ride_uuid.clone();
     Effect::new(move |_| {
         let u = uuid_load.clone();
         spawn_local(async move {
             if let Ok(det) = get_ride_detail(&u).await {
-                rpe.set(det.ride.rpe.or(Some(7)));
+                if rpe.try_set(det.ride.rpe.or(Some(7))).is_some() {
+                    return;
+                }
                 let has_fit = det.ride.has_fit_file();
                 let dur = det.ride.duration_s;
-                detail.set(Some(det));
+                if detail.try_set(Some(det)).is_some() {
+                    return;
+                }
                 if has_fit {
                     let bucket = if dur < 30 {
                         1
@@ -50,7 +55,7 @@ pub fn PostRideModal(
                         10
                     };
                     if let Ok(ts) = get_ride_timeseries(&u, bucket).await {
-                        ts_points.set(ts.points);
+                        let _ = ts_points.try_set(ts.points);
                     }
                 }
             }
@@ -64,37 +69,45 @@ pub fn PostRideModal(
         saving.set(true);
         error_msg.set(None);
         let uuid = ride_uuid_save.clone();
+        let cur_rpe = rpe.get_untracked();
         spawn_local(async move {
             let payload = PatchRidePayload {
-                rpe: rpe.get(),
+                rpe: cur_rpe,
                 feel: None,
                 notes: None,
                 upload_strava: strava_connected,
             };
             match patch_ride(&uuid, &payload).await {
                 Ok(updated) => {
-                    saving.set(false);
-                    on_saved.run(updated);
+                    if saving.try_set(false).is_none() {
+                        on_saved.run(updated);
+                    }
                 }
                 Err(err) => {
-                    saving.set(false);
-                    error_msg.set(Some(err));
+                    let _ = saving.try_set(false);
+                    let _ = error_msg.try_set(Some(err));
                 }
             }
         });
     };
 
     let ts_sig = Signal::derive(move || ts_points.get());
-    let map_points_sig = Signal::derive(move || {
+    let map_points_sig = Memo::new(move |_| {
         ts_points
             .get()
             .into_iter()
             .filter_map(|point| match (point.lon_deg, point.lat_deg) {
-                (Some(lon), Some(lat)) => Some((lon, lat)),
+                (Some(lon), Some(lat))
+                    if lon.is_finite() && lat.is_finite() && !(lon == 0.0 && lat == 0.0) =>
+                {
+                    Some((lon, lat))
+                }
                 _ => None,
             })
-            .collect()
+            .collect::<Vec<(f64, f64)>>()
     });
+    let has_map_points = Memo::new(move |_| map_points_sig.get().len() >= 2);
+    let hover_map_pos = RwSignal::new(Option::<(f64, f64)>::None);
     let loc_sig = Signal::derive(move || locale.get());
 
     view! {
@@ -153,8 +166,19 @@ pub fn PostRideModal(
 
                 <Show when=move || !ts_points.get().is_empty()>
                     <div class="pc-sec">
-                        <RideTimeseriesChart points=ts_sig locale=loc_sig />
-                        <MapLibreMap points=map_points_sig locale=loc_sig height=300.0 />
+                        <RideTimeseriesChart
+                            points=ts_sig
+                            on_hover_point=Some(Callback::new(move |pos| hover_map_pos.set(pos)))
+                            locale=loc_sig
+                        />
+                        <Show when=move || has_map_points.get()>
+                            <MapLibreMap
+                                points=map_points_sig
+                                hover_pos=hover_map_pos
+                                locale=loc_sig
+                                height=300.0
+                            />
+                        </Show>
                     </div>
                 </Show>
 

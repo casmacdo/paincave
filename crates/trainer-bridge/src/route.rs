@@ -272,13 +272,17 @@ impl SyntheticRoute {
         }
     }
 
-    /// Advances exactly one workout second of route distance with physics and rider weight.
-    pub fn advance_one_second_with_weight(
+    /// Advances one workout second of route distance with physics, rider weight, and optional grade override.
+    pub fn advance_one_second_with_grade_override(
         &mut self,
         measured_watts: Option<u16>,
         rider_weight_kg: f64,
+        grade_override_pct: Option<f64>,
     ) -> SyntheticRoutePosition {
-        let grade_pct = self.position_at(self.cumulative_distance_m).grade_pct;
+        let route_grade = self.position_at(self.cumulative_distance_m).grade_pct;
+        let grade_pct = grade_override_pct
+            .unwrap_or(route_grade)
+            .clamp(MIN_GRADE_PCT, MAX_GRADE_PCT);
         let total_mass_kg = rider_weight_kg.clamp(35.0, 200.0) + BIKE_MASS_KG;
         let max_speed_ms = MAX_SPEED_KPH / 3.6;
 
@@ -315,8 +319,18 @@ impl SyntheticRoute {
         }
 
         let mut position = self.position_at(self.cumulative_distance_m);
+        position.grade_pct = grade_pct;
         position.speed_kph = next_speed_ms * 3.6;
         position
+    }
+
+    /// Advances exactly one workout second of route distance with physics and rider weight.
+    pub fn advance_one_second_with_weight(
+        &mut self,
+        measured_watts: Option<u16>,
+        rider_weight_kg: f64,
+    ) -> SyntheticRoutePosition {
+        self.advance_one_second_with_grade_override(measured_watts, rider_weight_kg, None)
     }
 
     /// Advances exactly one workout second using default 75 kg rider mass.

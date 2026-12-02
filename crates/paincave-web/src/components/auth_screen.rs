@@ -41,8 +41,8 @@ pub fn AuthScreen(
             match start_google_sign_in(&cb).await {
                 Ok(url) => navigate_to(&url),
                 Err(err) => {
-                    error_msg.set(Some(err));
-                    busy.set(false);
+                    let _ = error_msg.try_set(Some(err));
+                    let _ = busy.try_set(false);
                 }
             }
         });

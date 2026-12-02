@@ -1,8 +1,8 @@
 //! Persistent WebSocket client for local `trainer-bridge` daemon (`ws://127.0.0.1:8765/ws`).
 
 use paincave_core::protocol::{
-    BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, RoutePayload, SensorStatus,
-    UploadStatus, WorkoutExecutionState, WorkoutStepMode,
+    BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, RideUploadSummary, RoutePayload,
+    SensorStatus, UploadStatus, WorkoutExecutionState, WorkoutStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,6 +51,21 @@ pub struct RideSavedView {
     pub fit_bytes: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RideSummaryPreviewView {
+    pub summary: RideUploadSummary,
+    pub sample_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadStatusUpdateView {
+    pub ride_uuid: String,
+    pub upload_status: UploadStatus,
+    pub error: Option<String>,
+    pub strava_upload_status: Option<String>,
+    pub pending_uploads: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct PersistedBridgeSession {
     pub loaded_workout_name: Option<String>,
@@ -64,7 +79,9 @@ pub struct PersistedBridgeSession {
 pub struct BridgeClientSnapshot {
     pub connected: bool,
     pub telemetry: Option<TelemetryView>,
+    pub summary_preview: Option<RideSummaryPreviewView>,
     pub last_saved: Option<RideSavedView>,
+    pub last_upload_update: Option<UploadStatusUpdateView>,
     pub last_error: Option<String>,
     pub loaded_workout_name: Option<String>,
     pub loaded_steps: Vec<FlattenedStep>,
@@ -77,6 +94,18 @@ impl BridgeClientSnapshot {
         matches!(
             self.telemetry.as_ref().map(|t| t.state),
             None | Some(WorkoutExecutionState::Idle)
+        )
+    }
+
+    pub fn has_active_ride(&self) -> bool {
+        matches!(
+            self.telemetry.as_ref().map(|t| t.state),
+            Some(
+                WorkoutExecutionState::Running
+                    | WorkoutExecutionState::Paused
+                    | WorkoutExecutionState::AutoPaused
+                    | WorkoutExecutionState::Completed
+            )
         )
     }
 
@@ -102,14 +131,11 @@ impl BridgeClientSnapshot {
             Some(p) => {
                 let start = p.live_history.len().saturating_sub(MAX_HISTORY_POINTS);
                 Self {
-                    connected: false,
-                    telemetry: None,
-                    last_saved: None,
-                    last_error: None,
                     loaded_workout_name: p.loaded_workout_name,
                     loaded_steps: p.loaded_steps,
                     loaded_route: p.loaded_route,
                     live_history: p.live_history[start..].to_vec(),
+                    ..Self::default()
                 }
             }
             None => Self::default(),
@@ -138,6 +164,24 @@ impl BridgeStateMachine {
     pub fn clear_saved_ride(&mut self) -> bool {
         if self.snapshot.last_saved.is_some() {
             self.snapshot.last_saved = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_summary_preview(&mut self) -> bool {
+        if self.snapshot.summary_preview.is_some() {
+            self.snapshot.summary_preview = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_error(&mut self) -> bool {
+        if self.snapshot.last_error.is_some() {
+            self.snapshot.last_error = None;
             true
         } else {
             false
@@ -279,12 +323,22 @@ impl BridgeStateMachine {
                     self.snapshot.telemetry = Some(tv);
                 }
             }
+            BridgeEvent::RideSummaryPreview {
+                summary,
+                sample_count,
+            } => {
+                self.snapshot.summary_preview = Some(RideSummaryPreviewView {
+                    summary: *summary,
+                    sample_count,
+                });
+            }
             BridgeEvent::RideSaved {
                 ride_uuid,
                 upload_status,
                 fit_bytes,
             } => {
                 self.saw_non_idle_state = false;
+                self.snapshot.summary_preview = None;
                 self.snapshot.last_saved = Some(RideSavedView {
                     ride_uuid,
                     upload_status,
@@ -296,6 +350,29 @@ impl BridgeStateMachine {
                 self.snapshot.live_history.clear();
                 persist_dirty = true;
             }
+            BridgeEvent::UploadStatusUpdate {
+                ride_uuid,
+                upload_status,
+                error,
+                strava_upload_status,
+                pending_uploads,
+            } => {
+                if let Some(ref mut tel) = self.snapshot.telemetry {
+                    tel.pending_uploads = pending_uploads;
+                }
+                if let Some(ref mut saved) = self.snapshot.last_saved
+                    && saved.ride_uuid == ride_uuid
+                {
+                    saved.upload_status = upload_status;
+                }
+                self.snapshot.last_upload_update = Some(UploadStatusUpdateView {
+                    ride_uuid,
+                    upload_status,
+                    error,
+                    strava_upload_status,
+                    pending_uploads,
+                });
+            }
             BridgeEvent::Error { code, message } => {
                 self.snapshot.last_error = Some(format!("{code}: {message}"));
             }
@@ -305,28 +382,35 @@ impl BridgeStateMachine {
 
     pub fn prepare_send(&mut self, cmd: &BridgeCommand, is_open: bool, now_ms: f64) -> bool {
         let mut persist_dirty = false;
+        let is_active = self.snapshot.has_active_ride();
         match cmd {
             BridgeCommand::LoadWorkout {
                 name, steps, route, ..
             } => {
-                self.local_load_at_ms = now_ms;
-                self.saw_non_idle_state = false;
-                self.snapshot.loaded_workout_name = Some(name.clone());
-                self.snapshot.loaded_steps = steps.clone();
-                self.snapshot.loaded_route = route.clone();
-                self.snapshot.live_history.clear();
-                self.snapshot.last_saved = None;
-                persist_dirty = true;
+                if !is_active {
+                    self.local_load_at_ms = now_ms;
+                    self.saw_non_idle_state = false;
+                    self.snapshot.loaded_workout_name = Some(name.clone());
+                    self.snapshot.loaded_steps = steps.clone();
+                    self.snapshot.loaded_route = route.clone();
+                    self.snapshot.live_history.clear();
+                    self.snapshot.last_saved = None;
+                    self.snapshot.summary_preview = None;
+                    persist_dirty = true;
+                }
             }
             BridgeCommand::LoadRoute { name, route, .. } => {
-                self.local_load_at_ms = now_ms;
-                self.saw_non_idle_state = false;
-                self.snapshot.loaded_workout_name = Some(name.clone());
-                self.snapshot.loaded_steps.clear();
-                self.snapshot.loaded_route = Some(route.clone());
-                self.snapshot.live_history.clear();
-                self.snapshot.last_saved = None;
-                persist_dirty = true;
+                if !is_active {
+                    self.local_load_at_ms = now_ms;
+                    self.saw_non_idle_state = false;
+                    self.snapshot.loaded_workout_name = Some(name.clone());
+                    self.snapshot.loaded_steps.clear();
+                    self.snapshot.loaded_route = Some(route.clone());
+                    self.snapshot.live_history.clear();
+                    self.snapshot.last_saved = None;
+                    self.snapshot.summary_preview = None;
+                    persist_dirty = true;
+                }
             }
             BridgeCommand::Discard => {
                 self.saw_non_idle_state = false;
@@ -335,12 +419,14 @@ impl BridgeStateMachine {
                 self.snapshot.loaded_steps.clear();
                 self.snapshot.loaded_route = None;
                 self.snapshot.live_history.clear();
+                self.snapshot.summary_preview = None;
                 persist_dirty = true;
             }
             _ => {}
         }
 
         if !is_open
+            && !is_active
             && matches!(
                 cmd,
                 BridgeCommand::LoadWorkout { .. } | BridgeCommand::LoadRoute { .. }
@@ -431,6 +517,13 @@ pub mod wasm {
         pub snapshot: ReadSignal<BridgeClientSnapshot>,
     }
 
+    fn detach_ws(ws: &WebSocket) {
+        ws.set_onopen(None);
+        ws.set_onmessage(None);
+        ws.set_onclose(None);
+        ws.set_onerror(None);
+    }
+
     fn connect_rc(rc: &Rc<RefCell<Inner>>) {
         {
             let mut inner = rc.borrow_mut();
@@ -445,10 +538,12 @@ pub mod wasm {
 
         let url = rc.borrow().url.clone();
         let Ok(ws) = WebSocket::new(&url) else {
-            let mut inner = rc.borrow_mut();
-            inner.machine.snapshot.last_error = Some("WebSocket unavailable".to_owned());
-            let snap = inner.machine.snapshot.clone();
-            inner.signal.set(snap);
+            let (sig, snap) = {
+                let mut inner = rc.borrow_mut();
+                inner.machine.snapshot.last_error = Some("WebSocket unavailable".to_owned());
+                (inner.signal, inner.machine.snapshot.clone())
+            };
+            sig.set(snap);
             return;
         };
 
@@ -458,14 +553,16 @@ pub mod wasm {
             let Some(rc_open) = weak_open.upgrade() else {
                 return;
             };
-            let mut inner = rc_open.borrow_mut();
-            inner.machine.reconnect_attempt = 0;
-            inner.machine.snapshot.connected = true;
-            inner.machine.snapshot.last_error = None;
-            let cmds = std::mem::take(&mut inner.machine.pending_commands);
-            let snap = inner.machine.snapshot.clone();
-            inner.signal.set(snap);
-            drop(inner);
+            let (cmds, sig, snap) = {
+                let mut inner = rc_open.borrow_mut();
+                inner.machine.reconnect_attempt = 0;
+                inner.machine.snapshot.connected = true;
+                inner.machine.snapshot.last_error = None;
+                let cmds = std::mem::take(&mut inner.machine.pending_commands);
+                let snap = inner.machine.snapshot.clone();
+                (cmds, inner.signal, snap)
+            };
+            sig.set(snap);
 
             if ws_open.ready_state() == WebSocket::OPEN {
                 for cmd in cmds {
@@ -487,15 +584,28 @@ pub mod wasm {
             let Some(rc_msg) = weak_msg.upgrade() else {
                 return;
             };
-            let mut inner = rc_msg.borrow_mut();
-            let now_ms = js_sys::Date::now();
-            let persist_dirty = inner.machine.apply_event(event, now_ms);
-            let url_copy = inner.url.clone();
-            let snap = inner.machine.snapshot.clone();
-            if persist_dirty {
-                write_persisted_session(&url_copy, &snap);
+            if matches!(
+                &event,
+                BridgeEvent::RideSaved { .. }
+                    | BridgeEvent::UploadStatusUpdate {
+                        upload_status: UploadStatus::Uploaded,
+                        ..
+                    }
+            ) {
+                crate::api::client::clear_api_get_cache();
             }
-            inner.signal.set(snap);
+            let (sig, snap) = {
+                let mut inner = rc_msg.borrow_mut();
+                let now_ms = js_sys::Date::now();
+                let persist_dirty = inner.machine.apply_event(event, now_ms);
+                let url_copy = inner.url.clone();
+                let snap = inner.machine.snapshot.clone();
+                if persist_dirty {
+                    write_persisted_session(&url_copy, &snap);
+                }
+                (inner.signal, snap)
+            };
+            sig.set(snap);
         });
 
         let weak_close = Rc::downgrade(rc);
@@ -503,16 +613,18 @@ pub mod wasm {
             let Some(rc_close) = weak_close.upgrade() else {
                 return;
             };
-            let (should_reconnect, delay_ms, snap) = {
+            let (should_reconnect, delay_ms, sig, snap) = {
                 let mut inner = rc_close.borrow_mut();
-                inner.ws = None;
+                if let Some(old_ws) = inner.ws.take() {
+                    detach_ws(&old_ws);
+                }
                 inner.machine.snapshot.connected = false;
                 let delay = bridge_reconnect_delay_ms(inner.machine.reconnect_attempt);
                 inner.machine.reconnect_attempt = inner.machine.reconnect_attempt.saturating_add(1);
                 let snap = inner.machine.snapshot.clone();
-                (!inner.stopped, delay, snap)
+                (!inner.stopped, delay, inner.signal, snap)
             };
-            rc_close.borrow().signal.set(snap);
+            sig.set(snap);
 
             if should_reconnect && let Some(win) = web_sys::window() {
                 let rc_retry = Rc::clone(&rc_close);
@@ -534,10 +646,12 @@ pub mod wasm {
             let Some(rc_err) = weak_err.upgrade() else {
                 return;
             };
-            let mut inner = rc_err.borrow_mut();
-            inner.machine.snapshot.last_error = Some("Bridge connection error".to_owned());
-            let snap = inner.machine.snapshot.clone();
-            inner.signal.set(snap);
+            let (sig, snap) = {
+                let mut inner = rc_err.borrow_mut();
+                inner.machine.snapshot.last_error = Some("Bridge connection error".to_owned());
+                (inner.signal, inner.machine.snapshot.clone())
+            };
+            sig.set(snap);
         });
 
         ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
@@ -546,6 +660,10 @@ pub mod wasm {
         ws.set_onerror(Some(on_err.as_ref().unchecked_ref()));
 
         let mut inner = rc.borrow_mut();
+        if let Some(old_ws) = inner.ws.take() {
+            detach_ws(&old_ws);
+            let _ = old_ws.close();
+        }
         inner.ws = Some(ws);
         inner._closures = vec![on_open, on_close, on_err];
         inner._msg_closure = Some(on_msg);
@@ -611,6 +729,7 @@ pub mod wasm {
                     win.clear_timeout_with_handle(tid);
                 }
                 if let Some(ws) = inner.ws.take() {
+                    detach_ws(&ws);
                     let _ = ws.close();
                 }
                 inner._closures.clear();
@@ -625,23 +744,61 @@ pub mod wasm {
         pub fn reconnect(&self) {
             self.disconnect();
             self.inner.with_value(|rc| {
-                {
+                let (sig, snap) = {
                     let mut inner = rc.borrow_mut();
                     inner.machine.snapshot.connected = false;
                     inner.machine.snapshot.last_error = None;
-                    let snap = inner.machine.snapshot.clone();
-                    inner.signal.set(snap);
-                }
+                    (inner.signal, inner.machine.snapshot.clone())
+                };
+                sig.set(snap);
                 connect_rc(rc);
             });
         }
 
         pub fn clear_saved_ride(&self) {
             self.inner.with_value(|rc| {
-                let mut inner = rc.borrow_mut();
-                if inner.machine.clear_saved_ride() {
-                    let snap = inner.machine.snapshot.clone();
-                    inner.signal.set(snap);
+                let update = {
+                    let mut inner = rc.borrow_mut();
+                    if inner.machine.clear_saved_ride() {
+                        Some((inner.signal, inner.machine.snapshot.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((sig, snap)) = update {
+                    sig.set(snap);
+                }
+            });
+        }
+
+        pub fn clear_summary_preview(&self) {
+            self.inner.with_value(|rc| {
+                let update = {
+                    let mut inner = rc.borrow_mut();
+                    if inner.machine.clear_summary_preview() {
+                        Some((inner.signal, inner.machine.snapshot.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((sig, snap)) = update {
+                    sig.set(snap);
+                }
+            });
+        }
+
+        pub fn clear_error(&self) {
+            self.inner.with_value(|rc| {
+                let update = {
+                    let mut inner = rc.borrow_mut();
+                    if inner.machine.clear_error() {
+                        Some((inner.signal, inner.machine.snapshot.clone()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((sig, snap)) = update {
+                    sig.set(snap);
                 }
             });
         }
@@ -785,5 +942,95 @@ mod tests {
         );
         assert_eq!(machine.snapshot.live_history.len(), 1);
         assert!(!machine.snapshot.is_workout_idle());
+        assert!(machine.snapshot.has_active_ride());
+    }
+
+    #[test]
+    fn active_load_is_not_clobbered_and_upload_status_updates_snapshot() {
+        let mut machine = BridgeStateMachine::new(None);
+        machine.apply_event(
+            BridgeEvent::Telemetry {
+                ts_ms: 2000,
+                ride_uuid: Some("r-active".into()),
+                workout_name: Some("Ongoing Ride".into()),
+                state: WorkoutExecutionState::Running,
+                elapsed_s: 15,
+                step_index: 0,
+                total_steps: 1,
+                step_label: Some("Main".into()),
+                step_elapsed_s: 15,
+                step_remaining_s: 45,
+                mode: WorkoutStepMode::Erg,
+                target_watts: Some(200),
+                target_grade_pct: None,
+                erg_bias_pct: 100,
+                target_cadence_rpm: None,
+                watts: Some(200),
+                watts_3s: Some(200),
+                cadence_rpm: Some(90),
+                hr_bpm: Some(150),
+                speed_kph: Some(32.0),
+                synthetic_route: false,
+                lat_deg: None,
+                lon_deg: None,
+                elevation_m: None,
+                distance_m: None,
+                grade_pct: None,
+                text_cue: None,
+                sensors: SensorStatus {
+                    trainer: SensorConnectionState::Connected,
+                    hr: SensorConnectionState::Connected,
+                    transport: "mock".into(),
+                },
+                pending_uploads: 1,
+            },
+            2000.0,
+        );
+
+        let load_other = BridgeCommand::LoadWorkout {
+            workout_id: Some("w-other".into()),
+            planned_session_id: None,
+            name: "Other Workout".into(),
+            ftp_watts: 250,
+            lthr_bpm: None,
+            hrmax_bpm: None,
+            weight_kg: None,
+            steps: vec![],
+            route: None,
+        };
+        assert!(!machine.prepare_send(&load_other, false, 2100.0));
+        assert!(machine.pending_commands.is_empty());
+        assert_eq!(
+            machine.snapshot.loaded_workout_name.as_deref(),
+            Some("Ongoing Ride")
+        );
+        assert_eq!(machine.snapshot.live_history.len(), 1);
+
+        machine.apply_event(
+            BridgeEvent::UploadStatusUpdate {
+                ride_uuid: "r-active".into(),
+                upload_status: UploadStatus::Uploaded,
+                error: None,
+                strava_upload_status: Some("uploaded".into()),
+                pending_uploads: 0,
+            },
+            2200.0,
+        );
+        assert_eq!(
+            machine
+                .snapshot
+                .telemetry
+                .as_ref()
+                .map(|t| t.pending_uploads),
+            Some(0)
+        );
+        assert_eq!(
+            machine
+                .snapshot
+                .last_upload_update
+                .as_ref()
+                .map(|u| u.upload_status),
+            Some(UploadStatus::Uploaded)
+        );
     }
 }

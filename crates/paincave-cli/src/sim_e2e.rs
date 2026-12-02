@@ -287,9 +287,11 @@ async fn run_bridge_workout_session(
                 if !sent_stop && (state == WorkoutExecutionState::Completed || elapsed_s >= 600) {
                     sent_stop = true;
                     let stop = BridgeCommand::StopAndSave {
+                        name: None,
                         rpe: Some(7),
                         feel: Some(4),
                         notes: Some("Vertical E2E 60x mock ride".to_owned()),
+                        upload_strava: None,
                     };
                     ws.send(Message::Text(serde_json::to_string(&stop)?.into()))
                         .await?;
@@ -310,7 +312,9 @@ async fn run_bridge_workout_session(
                     max_watts,
                 });
             }
-            BridgeEvent::SessionState { .. } => {}
+            BridgeEvent::SessionState { .. }
+            | BridgeEvent::RideSummaryPreview { .. }
+            | BridgeEvent::UploadStatusUpdate { .. } => {}
         }
     }
 }

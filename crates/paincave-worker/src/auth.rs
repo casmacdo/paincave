@@ -866,14 +866,13 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     };
 
     if let Some(err_code) = oauth_err {
-        return AppResponse::redirect(format!(
-            "{}?error={}",
-            payload.error_callback_url,
-            pct_encode(&err_code)
-        ));
+        return AppResponse::redirect(append_error_query(&payload.error_callback_url, &err_code));
     }
     if code.is_empty() {
-        return AppResponse::redirect(format!("{}?error=missing_code", payload.error_callback_url));
+        return AppResponse::redirect(append_error_query(
+            &payload.error_callback_url,
+            "missing_code",
+        ));
     }
 
     let base_url = match resolve_public_origin(rt, req) {
@@ -904,9 +903,9 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     {
         Ok(r) if r.is_ok() => r,
         _ => {
-            return AppResponse::redirect(format!(
-                "{}?error=oauth_token_exchange_failed",
-                payload.error_callback_url
+            return AppResponse::redirect(append_error_query(
+                &payload.error_callback_url,
+                "oauth_token_exchange_failed",
             ));
         }
     };
@@ -930,9 +929,9 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     let token_json: GoogleTokenJson = match token_resp.json() {
         Ok(t) => t,
         Err(_) => {
-            return AppResponse::redirect(format!(
-                "{}?error=invalid_token_response",
-                payload.error_callback_url
+            return AppResponse::redirect(append_error_query(
+                &payload.error_callback_url,
+                "invalid_token_response",
             ));
         }
     };
@@ -951,25 +950,25 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     {
         Ok(r) if r.is_ok() => r,
         _ => {
-            return AppResponse::redirect(format!(
-                "{}?error=userinfo_failed",
-                payload.error_callback_url
+            return AppResponse::redirect(append_error_query(
+                &payload.error_callback_url,
+                "userinfo_failed",
             ));
         }
     };
     let info: GoogleUserInfo = match userinfo_resp.json() {
         Ok(u) => u,
         Err(_) => {
-            return AppResponse::redirect(format!(
-                "{}?error=invalid_userinfo",
-                payload.error_callback_url
+            return AppResponse::redirect(append_error_query(
+                &payload.error_callback_url,
+                "invalid_userinfo",
             ));
         }
     };
     if info.email_verified == Some(false) {
-        return AppResponse::redirect(format!(
-            "{}?error=email_not_verified",
-            payload.error_callback_url
+        return AppResponse::redirect(append_error_query(
+            &payload.error_callback_url,
+            "email_not_verified",
         ));
     }
 
@@ -1020,10 +1019,9 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
         {
             Ok(u) => u,
             Err(err) => {
-                return AppResponse::redirect(format!(
-                    "{}?error={}",
-                    payload.error_callback_url,
-                    pct_encode(err.message())
+                return AppResponse::redirect(append_error_query(
+                    &payload.error_callback_url,
+                    err.message(),
                 ));
             }
         }
@@ -1193,6 +1191,18 @@ fn sanitize_relative_redirect(raw: Option<&str>) -> String {
     }
 }
 
+fn append_error_query(target: &str, err_code: &str) -> String {
+    let (before_hash, hash_opt) = match target.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (target, None),
+    };
+    let sep = if before_hash.contains('?') { '&' } else { '?' };
+    match hash_opt {
+        Some(frag) => format!("{before_hash}{sep}error={}#{frag}", pct_encode(err_code)),
+        None => format!("{before_hash}{sep}error={}", pct_encode(err_code)),
+    }
+}
+
 fn is_https_request(rt: &dyn Runtime, req: &AppRequest) -> bool {
     if let Ok(origin) = resolve_public_origin(rt, req) {
         return origin.starts_with("https://");
@@ -1203,4 +1213,29 @@ fn is_https_request(rt: &dyn Runtime, req: &AppRequest) -> bool {
 fn clear_cookie_header(name: &str, secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
     format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_error_query;
+
+    #[test]
+    fn append_error_query_preserves_fragments_and_existing_params() {
+        assert_eq!(
+            append_error_query("/", "access_denied"),
+            "/?error=access_denied"
+        );
+        assert_eq!(
+            append_error_query("/#settings", "access_denied"),
+            "/?error=access_denied#settings"
+        );
+        assert_eq!(
+            append_error_query("/oauth/authorize?client_id=1", "missing_code"),
+            "/oauth/authorize?client_id=1&error=missing_code"
+        );
+        assert_eq!(
+            append_error_query("/oauth/authorize?client_id=1#top", "invalid_userinfo"),
+            "/oauth/authorize?client_id=1&error=invalid_userinfo#top"
+        );
+    }
 }

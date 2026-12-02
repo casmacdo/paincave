@@ -298,3 +298,101 @@ fn extracts_route_from_fit_and_tags_virtual_strava_upload() {
         assert!(ext_val["route"]["total_ascent_m"].as_f64().unwrap_or(0.0) > 10.0);
     });
 }
+
+#[test]
+fn edits_trims_and_sets_default_route() {
+    run_local(|rt| async move {
+        let cookie =
+            create_test_session(&rt, "Route Editor", "routes-editor@example.com", true, true).await;
+
+        let def0 = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/routes/default",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(def0["route"]["id"], json!("preset-mont-royal-loop"));
+        assert_eq!(def0["route"]["is_default"], json!(true));
+        let mr_pts = def0["points"].as_array().map(Vec::len).unwrap_or(0);
+        assert!(mr_pts > 20);
+
+        // Save trimmed copy of Mount Royal preset and set as default
+        let copy_res = rt
+            .json_req(
+                HttpMethod::Patch,
+                "https://paincave.test/api/routes/preset-mont-royal-loop",
+                vec![("Cookie", &cookie)],
+                &json!({
+                    "name": "Camillien-Houde Repeat",
+                    "loop_route": true,
+                    "trim_start_idx": 4,
+                    "trim_end_idx": 24,
+                    "save_as_copy": true,
+                    "set_default": true
+                }),
+            )
+            .await;
+        assert_eq!(copy_res.status, 201);
+        let copy_val = resp_val(&copy_res);
+        let copy_id = copy_val["route"]["id"].as_str().unwrap_or("").to_owned();
+        assert_eq!(copy_val["route"]["name"], json!("Camillien-Houde Repeat"));
+        assert_eq!(copy_val["route"]["is_default"], json!(true));
+        assert_eq!(copy_val["points"].as_array().map(Vec::len), Some(21));
+
+        // Subsequent GET /api/routes/default resolves to the custom trimmed copy
+        let def1 = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/routes/default",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(def1["route"]["id"], json!(copy_id));
+
+        // Trim in-place cleanly updates distance and point count
+        let patch_res = rt
+            .json_req(
+                HttpMethod::Patch,
+                &format!("https://paincave.test/api/routes/{copy_id}"),
+                vec![("Cookie", &cookie)],
+                &json!({
+                    "name": "Camillien-Houde Sprint",
+                    "loop_route": false,
+                    "trim_start_idx": 2,
+                    "trim_end_idx": 16
+                }),
+            )
+            .await;
+        assert_eq!(patch_res.status, 200);
+        let patched = resp_val(&patch_res);
+        assert_eq!(patched["route"]["name"], json!("Camillien-Houde Sprint"));
+        assert_eq!(patched["route"]["loop_route"], json!(false));
+        assert_eq!(patched["points"].as_array().map(Vec::len), Some(15));
+
+        // Explicit default switch back to preset
+        let set_def = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/routes/preset-rolling-hills/default",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(set_def.status, 200);
+        let def2 = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/routes/default",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(def2["route"]["id"], json!("preset-rolling-hills"));
+    });
+}

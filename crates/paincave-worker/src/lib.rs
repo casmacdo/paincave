@@ -139,34 +139,18 @@ async fn route_inner(rt: Rc<dyn Runtime>, req: &AppRequest, path: &str) -> AppRe
     }
 }
 
-/// Apply standard security headers and private short-lived caching to read-only data endpoints.
+/// Apply standard security headers and strict no-store caching to API and OAuth endpoints.
 pub fn apply_security_headers(
     mut resp: AppResponse,
     path: &str,
-    method: HttpMethod,
+    _method: HttpMethod,
 ) -> AppResponse {
     resp = resp
         .set_header("X-Content-Type-Options", "nosniff")
         .set_header("X-Frame-Options", "DENY")
         .set_header("Referrer-Policy", "no-referrer");
     if path.starts_with("/api/") || path.starts_with("/oauth/") {
-        let cacheable_read = method == HttpMethod::Get
-            && (path.starts_with("/api/fitness/")
-                || path.starts_with("/api/rides")
-                || path.starts_with("/api/workouts")
-                || path.starts_with("/api/calendar")
-                || path.starts_with("/api/athlete/")
-                || path.starts_with("/api/routes"));
-        if cacheable_read {
-            resp = resp
-                .set_header(
-                    "Cache-Control",
-                    "private, max-age=10, stale-while-revalidate=30",
-                )
-                .set_header("Vary", "Cookie, Authorization");
-        } else {
-            resp = resp.set_header("Cache-Control", "no-store");
-        }
+        resp = resp.set_header("Cache-Control", "no-store");
     }
     resp
 }

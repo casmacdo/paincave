@@ -6,6 +6,7 @@ use paincave_core::workout::{
     AnyWorkoutSpec, AtomicStep, SteadyStep, WorkoutCategory, WorkoutSpec, WorkoutStep,
     flatten_run_workout, flatten_workout, import_workout_file,
 };
+use std::collections::HashSet;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
@@ -20,6 +21,10 @@ use crate::components::live_workout_chart::LiveWorkoutChart;
 use crate::i18n::{Locale, tr, tr_sport};
 use crate::pages::shared::{launch_workout_on_trainer, read_file_bytes};
 use crate::state_helpers::{AppRoute, format_duration_clock, format_pace_per_km};
+use crate::workout_filters::{
+    CATEGORY_FILTER_OPTIONS, DURATION_FILTER_OPTIONS, DurationFilter, INTENSITY_FILTER_OPTIONS,
+    IntensityFilter, SORT_FILTER_OPTIONS, WorkoutFilterCriteria, WorkoutSort,
+};
 
 fn build_quick_spec(
     name: String,
@@ -121,6 +126,10 @@ pub fn WorkoutsPage(
 ) -> impl IntoView {
     let workouts = RwSignal::new(Vec::<WorkoutRecord>::new());
     let sport_filter = RwSignal::new("all".to_owned());
+    let category_filter = RwSignal::new("all".to_owned());
+    let duration_filter = RwSignal::new(DurationFilter::All);
+    let intensity_filter = RwSignal::new(IntensityFilter::All);
+    let sort_by = RwSignal::new(WorkoutSort::Recent);
     let search_q = RwSignal::new(String::new());
     let schedule_date = RwSignal::new(Utc::now().format("%Y-%m-%d").to_string());
     let new_name = RwSignal::new("Sweet Spot 3x8m".to_owned());
@@ -132,13 +141,31 @@ pub fn WorkoutsPage(
     let status_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
     let refresh_tick = RwSignal::new(0_u32);
+    let load_seq = RwSignal::new(0_u64);
+    let pending_deleted_ids = RwSignal::new(HashSet::<String>::new());
 
     Effect::new(move |_| {
         let _t = refresh_tick.get();
+        let seq = load_seq.get_untracked().wrapping_add(1);
+        load_seq.set(seq);
         spawn_local(async move {
             match get_workouts().await {
-                Ok(list) => workouts.set(list),
-                Err(e) => error_msg.set(Some(e)),
+                Ok(list) => {
+                    if load_seq.try_get_untracked() != Some(seq) {
+                        return;
+                    }
+                    let blocked = pending_deleted_ids.try_get_untracked().unwrap_or_default();
+                    let _ = workouts.try_set(
+                        list.into_iter()
+                            .filter(|w| !blocked.contains(&w.id))
+                            .collect(),
+                    );
+                }
+                Err(e) => {
+                    if load_seq.try_get_untracked() == Some(seq) {
+                        let _ = error_msg.try_set(Some(e));
+                    }
+                }
             }
         });
     });
@@ -166,20 +193,26 @@ pub fn WorkoutsPage(
                                 .await
                             {
                                 Ok(created) => {
-                                    status_msg.set(Some(format!(
+                                    let _ = status_msg.try_set(Some(format!(
                                         "{} {}",
                                         tr(loc_now, "workouts.imported"),
                                         created.workout.name
                                     )));
-                                    refresh_tick.update(|v| *v += 1);
+                                    let _ = refresh_tick.try_update(|v| *v += 1);
                                 }
-                                Err(e) => error_msg.set(Some(e)),
+                                Err(e) => {
+                                    let _ = error_msg.try_set(Some(e));
+                                }
                             }
                         }
-                        Err(e) => error_msg.set(Some(e)),
+                        Err(e) => {
+                            let _ = error_msg.try_set(Some(e));
+                        }
                     }
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    let _ = error_msg.try_set(Some(e));
+                }
             }
         });
     };
@@ -227,14 +260,16 @@ pub fn WorkoutsPage(
         spawn_local(async move {
             match create_workout(&spec, None).await {
                 Ok(created) => {
-                    status_msg.set(Some(format!(
+                    let _ = status_msg.try_set(Some(format!(
                         "{} {}",
                         tr(loc_now, "workouts.saved"),
                         created.workout.name
                     )));
-                    refresh_tick.update(|v| *v += 1);
+                    let _ = refresh_tick.try_update(|v| *v += 1);
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    let _ = error_msg.try_set(Some(e));
+                }
             }
         });
     };
@@ -311,24 +346,101 @@ pub fn WorkoutsPage(
                 </div>
             </div>
 
+            <div class="pc-filter-bar">
+                <select
+                    class="pc-select"
+                    aria-label="Workout type filter"
+                    prop:value=move || category_filter.get()
+                    on:change=move |ev| category_filter.set(event_target_value(&ev))
+                >
+                    {CATEGORY_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                        <option value=val>{move || tr(locale.get(), key)}</option>
+                    }).collect_view()}
+                </select>
+                <select
+                    class="pc-select"
+                    aria-label="Workout duration filter"
+                    prop:value=move || duration_filter.get().as_str()
+                    on:change=move |ev| duration_filter.set(DurationFilter::from_code(&event_target_value(&ev)))
+                >
+                    {DURATION_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                        <option value=val>{move || tr(locale.get(), key)}</option>
+                    }).collect_view()}
+                </select>
+                <select
+                    class="pc-select"
+                    aria-label="Workout intensity filter"
+                    prop:value=move || intensity_filter.get().as_str()
+                    on:change=move |ev| intensity_filter.set(IntensityFilter::from_code(&event_target_value(&ev)))
+                >
+                    {INTENSITY_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                        <option value=val>{move || tr(locale.get(), key)}</option>
+                    }).collect_view()}
+                </select>
+                <select
+                    class="pc-select"
+                    aria-label="Workout sort order"
+                    prop:value=move || sort_by.get().as_str()
+                    on:change=move |ev| sort_by.set(WorkoutSort::from_code(&event_target_value(&ev)))
+                >
+                    {SORT_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                        <option value=val>{move || tr(locale.get(), key)}</option>
+                    }).collect_view()}
+                </select>
+                {move || {
+                    let loc = locale.get();
+                    let criteria = WorkoutFilterCriteria {
+                        query: search_q.get(),
+                        sport: sport_filter.get(),
+                        category: category_filter.get(),
+                        duration: duration_filter.get(),
+                        intensity: intensity_filter.get(),
+                        sort: sort_by.get(),
+                    };
+                    let total = workouts.get().len();
+                    let shown = criteria.filter_and_sort_workouts(&workouts.get()).len();
+                    view! {
+                        <div class="pc-row" style="margin-left: auto;">
+                            <span class="pc-muted" style="font-size: 0.78rem;">
+                                {format!("{shown} / {total} {}", tr(loc, "filters.results_suffix"))}
+                            </span>
+                            {criteria.is_active().then(|| view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-sm"
+                                    on:click=move |_| {
+                                        sport_filter.set("all".to_owned());
+                                        category_filter.set("all".to_owned());
+                                        duration_filter.set(DurationFilter::All);
+                                        intensity_filter.set(IntensityFilter::All);
+                                        sort_by.set(WorkoutSort::Recent);
+                                        search_q.set(String::new());
+                                    }
+                                >{tr(loc, "workouts.reset_filters")}</button>
+                            })}
+                        </div>
+                    }
+                }}
+            </div>
+
             <div class="pc-row" style="font-size: 0.78rem;">
                 <span class="pc-muted">{move || tr(locale.get(), "workouts.quick_templates")}</span>
                 {[
-                    ("Sweet Spot 3x8m", 45_u32, 90_u32, 3_u32),
-                    ("Seuil / Threshold 2x15m", 55, 100, 2),
-                    ("VO2max 5x3m", 45, 118, 5),
-                    ("Endurance 60m", 60, 68, 1),
-                ].into_iter().map(|(lbl, m, p, iv)| view! {
+                    ("workouts.tpl_sweetspot", 45_u32, 90_u32, 3_u32),
+                    ("workouts.tpl_threshold", 55, 100, 2),
+                    ("workouts.tpl_vo2", 45, 118, 5),
+                    ("workouts.tpl_endurance", 60, 68, 1),
+                ].into_iter().map(|(key, m, p, iv)| view! {
                     <button
                         type="button"
                         class="pc-btn pc-btn-sm"
                         on:click=move |_| {
-                            new_name.set(lbl.to_owned());
+                            new_name.set(tr(locale.get_untracked(), key).to_owned());
                             new_minutes.set(m);
                             new_target_pct.set(p);
                             new_intervals.set(iv);
                         }
-                    >{lbl}</button>
+                    >{move || tr(locale.get(), key)}</button>
                 }).collect_view()}
             </div>
 
@@ -404,24 +516,20 @@ pub fn WorkoutsPage(
         // Filtered Workout Cards with Expandable Multi-Sport Steps/Blocks Inspector
         {move || {
             let loc = locale.get();
-            let sf = sport_filter.get();
-            let q = search_q.get().trim().to_ascii_lowercase();
             let ftp = ftp_val.get();
             let tp = latest_thresholds
                 .get()
                 .and_then(|t| t.threshold_pace_s_per_km)
                 .unwrap_or(270.0);
-            let filtered: Vec<WorkoutRecord> = workouts
-                .get()
-                .into_iter()
-                .filter(|w| sf == "all" || w.effective_sport() == sf)
-                .filter(|w| {
-                    q.is_empty()
-                        || w.name.to_ascii_lowercase().contains(&q)
-                        || w.category.to_ascii_lowercase().contains(&q)
-                        || w.description.to_ascii_lowercase().contains(&q)
-                })
-                .collect();
+            let criteria = WorkoutFilterCriteria {
+                query: search_q.get(),
+                sport: sport_filter.get(),
+                category: category_filter.get(),
+                duration: duration_filter.get(),
+                intensity: intensity_filter.get(),
+                sort: sort_by.get(),
+            };
+            let filtered = criteria.filter_and_sort_workouts(&workouts.get());
 
             if filtered.is_empty() {
                 return view! {
@@ -431,6 +539,10 @@ pub fn WorkoutsPage(
                             class="pc-btn"
                             on:click=move |_| {
                                 sport_filter.set("all".to_owned());
+                                category_filter.set("all".to_owned());
+                                duration_filter.set(DurationFilter::All);
+                                intensity_filter.set(IntensityFilter::All);
+                                sort_by.set(WorkoutSort::Recent);
                                 search_q.set(String::new());
                             }
                         >
@@ -441,7 +553,7 @@ pub fn WorkoutsPage(
             }
 
             view! {
-                <div class="pc-grid pc-grid-2">
+                <div class="pc-workouts-grid">
                     {filtered.into_iter().map(|w| {
                         let wid_sched = w.id.clone();
                         let wid_launch = w.id.clone();
@@ -468,7 +580,7 @@ pub fn WorkoutsPage(
                         let cycling_steps_table = cycling_steps.clone();
 
                         view! {
-                            <div class="pc-card pc-stack" style="height: 100%;">
+                            <div class="pc-card pc-stack pc-workout-card">
                                 <div class="pc-between">
                                     <div class="pc-row">
                                         <span class="pc-pill">{tr_sport(loc, &sport)}</span>
@@ -493,13 +605,14 @@ pub fn WorkoutsPage(
                                             ftp_watts=ftp_val
                                             height=115.0
                                             interactive=true
+                                            compact=true
                                             locale=loc_sig
                                         />
                                     }
                                 })}
 
                                 {is_inspected.then(|| view! {
-                                    <div class="pc-inset pc-stack">
+                                    <div class="pc-inset pc-stack pc-steps-inspector">
                                         {cycling_steps_table.map(|steps| view! {
                                             <table class="pc-table">
                                                 <thead><tr><th>{tr(loc, "common.step")}</th><th>{tr(loc, "common.duration")}</th><th>{tr(loc, "common.target")}</th><th>{tr(loc, "common.cadence")}</th></tr></thead>
@@ -566,9 +679,10 @@ pub fn WorkoutsPage(
                                                 class="pc-btn pc-btn-sm pc-btn-primary"
                                                 on:click=move |_| {
                                                     let wid = wid_launch.clone();
+                                                    let loc_now = locale.get_untracked();
                                                     spawn_local(async move {
-                                                        if let Err(e) = launch_workout_on_trainer(wid, None, bridge, on_navigate).await {
-                                                            error_msg.set(Some(e));
+                                                        if let Err(e) = launch_workout_on_trainer(wid, None, loc_now, bridge, on_navigate).await {
+                                                            let _ = error_msg.try_set(Some(e));
                                                         }
                                                     });
                                                 }
@@ -600,8 +714,12 @@ pub fn WorkoutsPage(
                                                         coach_rationale: None,
                                                         replace_existing: Some(false),
                                                     }).await {
-                                                        Ok(_) => status_msg.set(Some(format!("{} {wn} ({day})", tr(loc, "calendar.scheduled_msg")))),
-                                                        Err(e) => error_msg.set(Some(e)),
+                                                        Ok(_) => {
+                                                            let _ = status_msg.try_set(Some(format!("{} {wn} ({day})", tr(loc, "calendar.scheduled_msg"))));
+                                                        }
+                                                        Err(e) => {
+                                                            let _ = error_msg.try_set(Some(e));
+                                                        }
                                                     }
                                                 });
                                             }
@@ -623,12 +741,38 @@ pub fn WorkoutsPage(
                                                     class="pc-btn pc-btn-sm pc-btn-danger"
                                                     on:click=move |_| {
                                                         let wid = wid_del.clone();
+                                                        confirm_delete_id.set(None);
+                                                        error_msg.set(None);
+                                                        status_msg.set(None);
+                                                        pending_deleted_ids.update(|set| {
+                                                            set.insert(wid.clone());
+                                                        });
+                                                        workouts.update(|list| list.retain(|item| item.id != wid));
                                                         spawn_local(async move {
-                                                            if delete_workout(&wid).await.is_ok() {
-                                                                confirm_delete_id.set(None);
-                                                                status_msg.set(None);
-                                                                error_msg.set(None);
-                                                                refresh_tick.update(|v| *v += 1);
+                                                            match delete_workout(&wid).await {
+                                                                Ok(()) => {
+                                                                    if pending_deleted_ids
+                                                                        .try_update(|set| {
+                                                                            set.remove(&wid);
+                                                                        })
+                                                                        .is_none()
+                                                                    {
+                                                                        return;
+                                                                    }
+                                                                    if pending_deleted_ids
+                                                                        .try_get_untracked()
+                                                                        .is_some_and(|s| s.is_empty())
+                                                                    {
+                                                                        let _ = refresh_tick.try_update(|v| *v += 1);
+                                                                    }
+                                                                }
+                                                                Err(e) => {
+                                                                    let _ = pending_deleted_ids.try_update(|set| {
+                                                                        set.remove(&wid);
+                                                                    });
+                                                                    let _ = error_msg.try_set(Some(e));
+                                                                    let _ = refresh_tick.try_update(|v| *v += 1);
+                                                                }
                                                             }
                                                         });
                                                     }

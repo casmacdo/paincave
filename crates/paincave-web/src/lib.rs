@@ -12,6 +12,7 @@ pub mod components;
 pub mod i18n;
 pub mod pages;
 pub mod state_helpers;
+pub mod workout_filters;
 
 #[cfg(target_arch = "wasm32")]
 pub mod app;

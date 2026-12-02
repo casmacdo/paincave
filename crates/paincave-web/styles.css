@@ -657,7 +657,6 @@ button {
 }
 
 .pc-map-card {
-  min-height: 300px;
   overflow: hidden;
   border: 1px solid var(--pc-border);
   border-radius: 0.65rem;
@@ -666,7 +665,6 @@ button {
 
 .pc-maplibre {
   width: 100%;
-  min-height: 300px;
 }
 
 .pc-modal-lg {
@@ -1046,4 +1044,175 @@ button {
   white-space: normal;
   align-items: flex-start;
   gap: 0.25rem;
+}
+
+/* Redesigned Live Ride HUD Stage & Compact Charts */
+.pc-chart-compact {
+  padding: 0.45rem;
+}
+
+.pc-hud-kpi {
+  position: relative;
+  overflow: hidden;
+}
+
+.pc-hud-value {
+  font-variant-numeric: tabular-nums;
+}
+
+.pc-ride-stage {
+  display: grid;
+  grid-template-columns: minmax(0, 1.38fr) minmax(0, 1fr);
+  gap: 1rem;
+  align-items: start;
+}
+
+.pc-ride-stage.pc-ride-stage-solo {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 1024px) {
+  .pc-ride-stage {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.pc-ride-stage-main,
+.pc-ride-stage-map {
+  min-width: 0;
+}
+
+.pc-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2rem;
+  background: var(--pc-inset);
+  border: 1px solid var(--pc-border);
+  border-radius: 0.55rem;
+  padding: 0.18rem;
+}
+
+.pc-mode-group .pc-btn-sm {
+  border-color: transparent;
+}
+
+.pc-nav-live-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.08rem 0.42rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: rgba(45, 106, 79, 0.14);
+  color: var(--pc-accent);
+  border: 1px solid rgba(45, 106, 79, 0.3);
+}
+
+.pc-trainer-drawer {
+  background: var(--pc-card);
+  border: 1px solid var(--pc-border-strong);
+  border-radius: 0.85rem;
+  padding: 0.9rem 1rem;
+  box-shadow: 0 6px 20px rgba(31, 29, 26, 0.06);
+}
+
+.pc-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.pc-filter-bar .pc-select {
+  width: auto;
+  min-width: 128px;
+  font-size: 0.82rem;
+  padding: 0.34rem 0.55rem;
+}
+
+.pc-dock-filters {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.3rem;
+}
+
+.pc-dock-filters .pc-select {
+  width: 100%;
+  min-width: 0;
+  font-size: 0.73rem;
+  padding: 0.24rem 0.35rem;
+}
+
+.pc-dock-expanded {
+  margin-top: 0.35rem;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--pc-border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  cursor: default;
+}
+
+.pc-dock-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.16rem;
+  font-size: 0.71rem;
+  color: var(--pc-text-secondary);
+}
+
+.pc-dock-step-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.35rem;
+  padding: 0.12rem 0.3rem;
+  border-radius: 0.3rem;
+  background: rgba(255, 255, 255, 0.52);
+  font-variant-numeric: tabular-nums;
+}
+
+.pc-workouts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr));
+  gap: 1rem;
+  align-items: start;
+}
+
+.pc-workout-card {
+  min-width: 0;
+}
+
+.pc-steps-inspector {
+  min-width: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 0.6rem 0.7rem;
+}
+
+.pc-steps-inspector .pc-table {
+  font-size: 0.8rem;
+  table-layout: auto;
+}
+
+.pc-steps-inspector .pc-table th,
+.pc-steps-inspector .pc-table td {
+  padding: 0.36rem 0.42rem;
+}
+
+.pc-steps-inspector .pc-table th {
+  position: sticky;
+  top: -0.6rem;
+  background: var(--pc-inset);
+  z-index: 1;
+}
+
+.pc-steps-inspector .pc-table td:first-child {
+  word-break: break-word;
+}
+
+.pc-steps-inspector .pc-table td:not(:first-child),
+.pc-steps-inspector .pc-table th:not(:first-child) {
+  white-space: nowrap;
 }

@@ -9,7 +9,9 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
-use paincave_bridge::protocol::{BridgeCommand, BridgeEvent, FlattenedStep, WorkoutStepMode};
+use paincave_bridge::protocol::{
+    BridgeCommand, BridgeEvent, FlattenedStep, UploadStatus, WorkoutStepMode,
+};
 use paincave_bridge::start_bridge_service;
 use paincave_bridge::storage::sqlite::SqliteStore;
 use paincave_bridge::transport::mock::MockTransport;
@@ -180,42 +182,89 @@ async fn websocket_workout_control_and_upload_retry_recovery() -> anyhow::Result
     drop(ws2);
 
     ws.send(Message::Text(
+        serde_json::to_string(&BridgeCommand::RequestRideSummary)?.into(),
+    ))
+    .await?;
+
+    let mut saw_preview = false;
+    let preview_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tokio::time::Instant::now() < preview_deadline {
+        if let Some(Ok(Message::Text(txt))) = ws.next().await
+            && let Ok(BridgeEvent::RideSummaryPreview {
+                summary,
+                sample_count,
+            }) = serde_json::from_str::<BridgeEvent>(&txt)
+        {
+            assert_eq!(summary.name, "WS Integration Ride");
+            assert!(sample_count >= 12);
+            saw_preview = true;
+            break;
+        }
+    }
+    assert!(saw_preview, "Expected mid-ride RequestRideSummary preview");
+
+    ws.send(Message::Text(
         serde_json::to_string(&BridgeCommand::StopAndSave {
+            name: None,
             rpe: Some(6),
             feel: Some(4),
             notes: Some("WS test complete".to_string()),
+            upload_strava: None,
         })?
         .into(),
     ))
     .await?;
 
     let mut ride_saved_uuid = None;
-    let save_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut saw_failed_update = false;
+    let mut saw_uploaded_update = false;
+    let save_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
     while tokio::time::Instant::now() < save_deadline {
-        if let Some(Ok(Message::Text(txt))) = ws.next().await
-            && let Ok(BridgeEvent::RideSaved {
-                ride_uuid,
-                fit_bytes,
-                ..
-            }) = serde_json::from_str::<BridgeEvent>(&txt)
+        if let Ok(Some(Ok(Message::Text(txt)))) =
+            tokio::time::timeout(std::time::Duration::from_millis(500), ws.next()).await
+            && let Ok(evt) = serde_json::from_str::<BridgeEvent>(&txt)
         {
-            assert!(fit_bytes > 100);
-            ride_saved_uuid = Some(ride_uuid);
+            match evt {
+                BridgeEvent::RideSaved {
+                    ride_uuid,
+                    fit_bytes,
+                    ..
+                } => {
+                    assert!(fit_bytes > 100);
+                    ride_saved_uuid = Some(ride_uuid);
+                }
+                BridgeEvent::UploadStatusUpdate {
+                    ride_uuid,
+                    upload_status,
+                    pending_uploads,
+                    ..
+                } if ride_saved_uuid.as_deref() == Some(ride_uuid.as_str()) => {
+                    if upload_status == UploadStatus::Failed {
+                        saw_failed_update = true;
+                    } else if upload_status == UploadStatus::Uploaded {
+                        assert_eq!(pending_uploads, 0);
+                        saw_uploaded_update = true;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if ride_saved_uuid.is_some()
+            && saw_uploaded_update
+            && cloud_state.uploaded_ride_uuid.lock().await.is_some()
+        {
             break;
         }
     }
     let expected_uuid =
         ride_saved_uuid.ok_or_else(|| anyhow::anyhow!("Missing RideSaved event"))?;
 
-    // Wait up to 8s for attempt #1 (503) + retry #2 (201)
-    let upload_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
-    while tokio::time::Instant::now() < upload_deadline {
-        if cloud_state.uploaded_ride_uuid.lock().await.is_some() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    }
-
+    assert!(saw_failed_update, "Expected 503 failure UploadStatusUpdate");
+    assert!(
+        saw_uploaded_update,
+        "Expected Uploaded UploadStatusUpdate after retry"
+    );
     assert!(cloud_state.attempts.load(Ordering::SeqCst) >= 2);
     assert_eq!(
         cloud_state.uploaded_ride_uuid.lock().await.as_deref(),

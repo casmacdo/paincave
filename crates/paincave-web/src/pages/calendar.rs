@@ -3,7 +3,8 @@
 use chrono::{Datelike, Duration, NaiveDate, Utc};
 use leptos::prelude::*;
 use paincave_core::physiology::js_round;
-use paincave_core::workout::{AnyWorkoutSpec, flatten_workout};
+use paincave_core::workout::{AnyWorkoutSpec, flatten_run_workout, flatten_workout};
+use std::collections::HashSet;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::client::{
@@ -11,8 +12,8 @@ use crate::api::client::{
     update_calendar_session,
 };
 use crate::api::{
-    PlannedSessionRecord, RideRecord, ScheduleSessionPayload, UpdateCalendarSessionPayload,
-    WorkoutRecord, workout_export_fit_url,
+    AthleteThreshold, PlannedSessionRecord, RideRecord, ScheduleSessionPayload,
+    UpdateCalendarSessionPayload, WorkoutRecord, workout_export_fit_url,
 };
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::calendar_templates::{
@@ -21,9 +22,15 @@ use crate::calendar_templates::{
 };
 use crate::chart_math::build_workout_profile_polygons;
 use crate::components::activity_detail_modal::ActivityDetailModal;
+use crate::components::live_workout_chart::LiveWorkoutChart;
 use crate::i18n::{Locale, tr, tr_sport, tr_status};
 use crate::pages::shared::launch_workout_on_trainer;
-use crate::state_helpers::AppRoute;
+use crate::state_helpers::{AppRoute, format_duration_clock};
+use crate::workout_filters::{
+    CATEGORY_FILTER_OPTIONS, DURATION_FILTER_OPTIONS, DurationFilter, INTENSITY_FILTER_OPTIONS,
+    IntensityFilter, WorkoutFilterCriteria, WorkoutSort, estimate_workout_if,
+    template_category_and_if,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum CalendarDrag {
@@ -110,10 +117,180 @@ fn start_drag_transfer(ev: &web_sys::DragEvent, key: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn render_dock_expanded_details(
+    loc: Locale,
+    ftp_sig: Signal<u16>,
+    loc_sig: Signal<Locale>,
+    description: Option<String>,
+    category_label: &str,
+    if_val: f64,
+    spec_opt: Option<AnyWorkoutSpec>,
+    arm_item: CalendarDrag,
+    armed_drag: RwSignal<Option<CalendarDrag>>,
+    launch_wid: Option<String>,
+    indoor_trainer_enabled: Signal<bool>,
+    bridge: BridgeHandle,
+    on_navigate: Callback<AppRoute>,
+    error_msg: RwSignal<Option<String>>,
+) -> AnyView {
+    let ftp = ftp_sig.get_untracked().max(50);
+    let cycling_steps = match spec_opt {
+        Some(AnyWorkoutSpec::Cycling(ref c)) => flatten_workout(c, ftp).ok(),
+        _ => None,
+    };
+    let run_steps = match spec_opt {
+        Some(AnyWorkoutSpec::Running(ref r)) => Some(flatten_run_workout(r, 270.0)),
+        _ => None,
+    };
+    let strength_blocks = match spec_opt {
+        Some(AnyWorkoutSpec::Strength(ref s)) => Some(s.blocks.clone()),
+        _ => None,
+    };
+    let key_cmp = arm_item.key();
+    let key_lbl = arm_item.key();
+    let cat_owned = category_label.to_owned();
+    let can_load = indoor_trainer_enabled.get() && launch_wid.is_some();
+
+    view! {
+        <div
+            class="pc-dock-expanded"
+            on:click=move |ev| ev.stop_propagation()
+        >
+            {description.filter(|d| !d.trim().is_empty()).map(|d| view! {
+                <div class="pc-muted" style="font-size: 0.75rem; line-height: 1.38;">{d}</div>
+            })}
+            <div class="pc-row" style="gap: 0.25rem; flex-wrap: wrap;">
+                <span class="pc-pill" style="font-size: 0.68rem;">{cat_owned}</span>
+                {(if_val > 0.0).then(|| view! {
+                    <span class="pc-pill" style="font-size: 0.68rem;">{format!("IF {if_val:.2}")}</span>
+                })}
+            </div>
+            {cycling_steps.map(|steps| {
+                let total_steps = steps.len();
+                let preview: Vec<_> = steps.iter().take(5).cloned().collect();
+                let extra = total_steps.saturating_sub(preview.len());
+                let step_sig = Signal::derive(move || steps.clone());
+                view! {
+                    <div class="pc-stack" style="gap: 0.3rem;">
+                        <LiveWorkoutChart
+                            steps=step_sig
+                            ftp_watts=ftp_sig
+                            height=74.0
+                            interactive=true
+                            compact=true
+                            locale=loc_sig
+                        />
+                        <div class="pc-dock-step-list">
+                            {preview.into_iter().map(|st| {
+                                let tgt = match (st.watts_start, st.watts_end) {
+                                    (Some(a), Some(b)) if a != b => format!("{a}–{b} W"),
+                                    (Some(a), _) => format!("{a} W"),
+                                    _ => tr(loc, "common.open").to_owned(),
+                                };
+                                view! {
+                                    <div class="pc-dock-step-row">
+                                        <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{st.label}</span>
+                                        <span>{format!("{} · {tgt}", format_duration_clock(st.duration_s))}</span>
+                                    </div>
+                                }
+                            }).collect_view()}
+                            {(extra > 0).then(|| view! {
+                                <div class="pc-muted" style="font-size: 0.69rem;">
+                                    {format!("+{extra} {}", tr(loc, "calendar.steps_more"))}
+                                </div>
+                            })}
+                        </div>
+                    </div>
+                }
+            })}
+            {run_steps.map(|rsteps| {
+                let preview: Vec<_> = rsteps.iter().take(4).cloned().collect();
+                let extra = rsteps.len().saturating_sub(preview.len());
+                view! {
+                    <div class="pc-dock-step-list">
+                        {preview.into_iter().map(|st| view! {
+                            <div class="pc-dock-step-row">
+                                <span>{st.label}</span>
+                                <span>{format_duration_clock(st.duration_s)}</span>
+                            </div>
+                        }).collect_view()}
+                        {(extra > 0).then(|| view! {
+                            <div class="pc-muted" style="font-size: 0.69rem;">
+                                {format!("+{extra} {}", tr(loc, "calendar.steps_more"))}
+                            </div>
+                        })}
+                    </div>
+                }
+            })}
+            {strength_blocks.map(|blocks| view! {
+                <div class="pc-dock-step-list">
+                    {blocks.into_iter().take(4).map(|blk| view! {
+                        <div class="pc-dock-step-row">
+                            <span>{blk.label}</span>
+                            <span>{format!("{} ex.", blk.exercises.len())}</span>
+                        </div>
+                    }).collect_view()}
+                </div>
+            })}
+            <div class="pc-row" style="gap: 0.3rem; flex-wrap: wrap;">
+                <button
+                    type="button"
+                    class=move || {
+                        if armed_drag.get().as_ref().is_some_and(|a| a.key() == key_cmp) {
+                            "pc-btn pc-btn-sm pc-btn-primary"
+                        } else {
+                            "pc-btn pc-btn-sm"
+                        }
+                    }
+                    on:click=move |_| {
+                        let next = arm_item.clone();
+                        armed_drag.update(|cur| {
+                            *cur = if cur.as_ref().is_some_and(|c| c.key() == next.key()) {
+                                None
+                            } else {
+                                Some(next)
+                            };
+                        });
+                    }
+                >
+                    {move || {
+                        let loc_now = loc_sig.get();
+                        if armed_drag.get().as_ref().is_some_and(|a| a.key() == key_lbl) {
+                            tr(loc_now, "calendar.stamp_active")
+                        } else {
+                            tr(loc_now, "calendar.stamp_multi")
+                        }
+                    }}
+                </button>
+                {can_load.then(|| {
+                    let wid = launch_wid.unwrap_or_default();
+                    view! {
+                        <button
+                            type="button"
+                            class="pc-btn pc-btn-sm pc-btn-primary"
+                            on:click=move |_| {
+                                let w = wid.clone();
+                                let loc_now = loc_sig.get_untracked();
+                                spawn_local(async move {
+                                    if let Err(e) = launch_workout_on_trainer(w, None, loc_now, bridge, on_navigate).await {
+                                        let _ = error_msg.try_set(Some(e));
+                                    }
+                                });
+                            }
+                        >{tr(loc, "calendar.load_trainer")}</button>
+                    }
+                })}
+            </div>
+        </div>
+    }.into_any()
+}
+
 #[component]
 pub fn CalendarPage(
     locale: RwSignal<Locale>,
     indoor_trainer_enabled: Signal<bool>,
+    latest_thresholds: Signal<Option<AthleteThreshold>>,
     bridge: BridgeHandle,
     on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
@@ -129,7 +306,20 @@ pub fn CalendarPage(
     let show_dock = RwSignal::new(true);
     let dock_tab = RwSignal::new("library");
     let dock_sport = RwSignal::new("all".to_owned());
+    let dock_category = RwSignal::new("all".to_owned());
+    let dock_duration = RwSignal::new(DurationFilter::All);
+    let dock_intensity = RwSignal::new(IntensityFilter::All);
     let dock_search = RwSignal::new(String::new());
+    let expanded_dock_key = RwSignal::new(Option::<String>::None);
+
+    let ftp_sig = Signal::derive(move || {
+        latest_thresholds
+            .get()
+            .and_then(|t| t.ftp_watts)
+            .unwrap_or(250)
+            .max(50)
+    });
+    let loc_sig = Signal::derive(move || locale.get());
 
     let active_drag = RwSignal::new(Option::<CalendarDrag>::None);
     let drag_over_day = RwSignal::new(Option::<String>::None);
@@ -140,6 +330,9 @@ pub fn CalendarPage(
     let warnings = RwSignal::new(Vec::<String>::new());
     let error_msg = RwSignal::new(Option::<String>::None);
     let refresh_tick = RwSignal::new(0_u32);
+    let cal_load_seq = RwSignal::new(0_u64);
+    let wkts_load_seq = RwSignal::new(0_u64);
+    let pending_deleted_ids = RwSignal::new(HashSet::<String>::new());
 
     Effect::new(move |_| {
         let _tick = refresh_tick.get();
@@ -147,21 +340,82 @@ pub fn CalendarPage(
         let end = start + Duration::days(27);
         let start_s = start.format("%Y-%m-%d").to_string();
         let end_s = end.format("%Y-%m-%d").to_string();
+        let cal_seq = cal_load_seq.get_untracked().wrapping_add(1);
+        cal_load_seq.set(cal_seq);
+        let wkt_seq = wkts_load_seq.get_untracked().wrapping_add(1);
+        wkts_load_seq.set(wkt_seq);
         spawn_local(async move {
             match get_calendar(&start_s, &end_s).await {
                 Ok(res) => {
-                    planned.set(res.planned_sessions);
-                    rides.set(res.completed_rides);
+                    if cal_load_seq.try_get_untracked() != Some(cal_seq) {
+                        return;
+                    }
+                    let blocked = pending_deleted_ids.try_get_untracked().unwrap_or_default();
+                    let _ = planned.try_set(
+                        res.planned_sessions
+                            .into_iter()
+                            .filter(|s| !blocked.contains(&s.id))
+                            .collect(),
+                    );
+                    let _ = rides.try_set(res.completed_rides);
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    if cal_load_seq.try_get_untracked() == Some(cal_seq) {
+                        let _ = error_msg.try_set(Some(e));
+                    }
+                }
             }
         });
         spawn_local(async move {
-            if let Ok(wkts) = get_workouts().await {
-                workouts.set(wkts);
+            if let Ok(wkts) = get_workouts().await
+                && wkts_load_seq.try_get_untracked() == Some(wkt_seq)
+            {
+                let _ = workouts.try_set(wkts);
             }
         });
     });
+
+    let remove_planned_session = move |session_id: String, name: String| {
+        let loc_now = locale.get_untracked();
+        pending_deleted_ids.update(|set| {
+            set.insert(session_id.clone());
+        });
+        planned.update(|list| list.retain(|s| s.id != session_id));
+        if expanded_session_id.get_untracked().as_deref() == Some(session_id.as_str()) {
+            expanded_session_id.set(None);
+        }
+        spawn_local(async move {
+            match delete_calendar_session(&session_id).await {
+                Ok(()) => {
+                    if pending_deleted_ids
+                        .try_update(|set| {
+                            set.remove(&session_id);
+                        })
+                        .is_none()
+                    {
+                        return;
+                    }
+                    let _ = status_msg.try_set(Some(format!(
+                        "{} {name}",
+                        tr(loc_now, "calendar.removed_msg")
+                    )));
+                    if pending_deleted_ids
+                        .try_get_untracked()
+                        .is_some_and(|s| s.is_empty())
+                    {
+                        let _ = refresh_tick.try_update(|v| *v += 1);
+                    }
+                }
+                Err(e) => {
+                    let _ = pending_deleted_ids.try_update(|set| {
+                        set.remove(&session_id);
+                    });
+                    let _ = error_msg.try_set(Some(e));
+                    let _ = refresh_tick.try_update(|v| *v += 1);
+                }
+            }
+        });
+    };
 
     let apply_item_to_day = move |drag: CalendarDrag, target_day: String, alt_copy: bool| {
         error_msg.set(None);
@@ -188,14 +442,16 @@ pub fn CalendarPage(
                     };
                     match schedule_session(&payload).await {
                         Ok(res) => {
-                            warnings.set(res.warnings);
-                            status_msg.set(Some(format!(
+                            let _ = warnings.try_set(res.warnings);
+                            let _ = status_msg.try_set(Some(format!(
                                 "{} {name} ({target_day})",
                                 tr(loc_now, "calendar.scheduled_msg")
                             )));
-                            refresh_tick.update(|v| *v += 1);
+                            let _ = refresh_tick.try_update(|v| *v += 1);
                         }
-                        Err(e) => error_msg.set(Some(e)),
+                        Err(e) => {
+                            let _ = error_msg.try_set(Some(e));
+                        }
                     }
                 }
                 CalendarDrag::QuickTemplate {
@@ -212,13 +468,14 @@ pub fn CalendarPage(
                         existing_w.id.clone()
                     } else {
                         let Some(spec) = build_template_spec(template_id) else {
-                            error_msg.set(Some(format!("Unknown template: {template_id}")));
+                            let _ =
+                                error_msg.try_set(Some(format!("Unknown template: {template_id}")));
                             return;
                         };
                         match create_workout(&spec, None).await {
                             Ok(res) => res.workout.id,
                             Err(e) => {
-                                error_msg.set(Some(e));
+                                let _ = error_msg.try_set(Some(e));
                                 return;
                             }
                         }
@@ -231,14 +488,16 @@ pub fn CalendarPage(
                     };
                     match schedule_session(&payload).await {
                         Ok(res) => {
-                            warnings.set(res.warnings);
-                            status_msg.set(Some(format!(
+                            let _ = warnings.try_set(res.warnings);
+                            let _ = status_msg.try_set(Some(format!(
                                 "{} {name} ({target_day})",
                                 tr(loc_now, "calendar.scheduled_msg")
                             )));
-                            refresh_tick.update(|v| *v += 1);
+                            let _ = refresh_tick.try_update(|v| *v += 1);
                         }
-                        Err(e) => error_msg.set(Some(e)),
+                        Err(e) => {
+                            let _ = error_msg.try_set(Some(e));
+                        }
                     }
                 }
                 CalendarDrag::PlannedSession {
@@ -256,14 +515,16 @@ pub fn CalendarPage(
                         };
                         match schedule_session(&payload).await {
                             Ok(res) => {
-                                warnings.set(res.warnings);
-                                status_msg.set(Some(format!(
+                                let _ = warnings.try_set(res.warnings);
+                                let _ = status_msg.try_set(Some(format!(
                                     "{} {name} ({target_day})",
                                     tr(loc_now, "calendar.copied_msg")
                                 )));
-                                refresh_tick.update(|v| *v += 1);
+                                let _ = refresh_tick.try_update(|v| *v += 1);
                             }
-                            Err(e) => error_msg.set(Some(e)),
+                            Err(e) => {
+                                let _ = error_msg.try_set(Some(e));
+                            }
                         }
                         return;
                     }
@@ -289,14 +550,16 @@ pub fn CalendarPage(
                         .await;
                         match (res_a, res_b) {
                             (Ok(_), Ok(_)) => {
-                                status_msg.set(Some(format!(
+                                let _ = status_msg.try_set(Some(format!(
                                     "{} {name} ↔ {} ({target_day} ↔ {from_day})",
                                     tr(loc_now, "calendar.swapped_msg"),
                                     other.workout_name
                                 )));
-                                refresh_tick.update(|v| *v += 1);
+                                let _ = refresh_tick.try_update(|v| *v += 1);
                             }
-                            (Err(e), _) | (_, Err(e)) => error_msg.set(Some(e)),
+                            (Err(e), _) | (_, Err(e)) => {
+                                let _ = error_msg.try_set(Some(e));
+                            }
                         }
                     } else {
                         match update_calendar_session(
@@ -309,13 +572,15 @@ pub fn CalendarPage(
                         .await
                         {
                             Ok(_) => {
-                                status_msg.set(Some(format!(
+                                let _ = status_msg.try_set(Some(format!(
                                     "{} {name} → {target_day}",
                                     tr(loc_now, "calendar.moved_msg")
                                 )));
-                                refresh_tick.update(|v| *v += 1);
+                                let _ = refresh_tick.try_update(|v| *v += 1);
                             }
-                            Err(e) => error_msg.set(Some(e)),
+                            Err(e) => {
+                                let _ = error_msg.try_set(Some(e));
+                            }
                         }
                     }
                 }
@@ -323,7 +588,7 @@ pub fn CalendarPage(
         });
     };
 
-    let _esc = window_event_listener(leptos::ev::keydown, move |ev| {
+    let esc = window_event_listener(leptos::ev::keydown, move |ev| {
         if ev.key() == "Escape" {
             armed_drag.set(None);
             active_drag.set(None);
@@ -331,6 +596,7 @@ pub fn CalendarPage(
             drag_over_trash.set(false);
         }
     });
+    on_cleanup(move || esc.remove());
 
     let today_str = today.format("%Y-%m-%d").to_string();
 
@@ -434,49 +700,101 @@ pub fn CalendarPage(
                             {move || tr(locale.get(), "calendar.drag_hint")}
                         </div>
 
-                        <Show when=move || dock_tab.get() == "library">
-                            <div class="pc-stack" style="gap: 0.4rem;">
-                                <input
-                                    type="search"
-                                    class="pc-input"
-                                    style="font-size: 0.82rem; padding: 0.35rem 0.55rem;"
-                                    placeholder=move || tr(locale.get(), "calendar.filter_placeholder")
-                                    prop:value=move || dock_search.get()
-                                    on:input=move |ev| dock_search.set(event_target_value(&ev))
-                                />
-                                <div class="pc-row" style="gap: 0.25rem;">
-                                    {["all", "cycling", "running", "strength"].into_iter().map(|val| {
-                                        let v_cmp = val.to_owned();
-                                        let v_set = val.to_owned();
-                                        view! {
-                                            <button
-                                                type="button"
-                                                class=move || if dock_sport.get() == v_cmp { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
-                                                on:click=move |_| dock_sport.set(v_set.clone())
-                                            >{move || if val == "all" { tr(locale.get(), "common.all") } else { tr_sport(locale.get(), val) }}</button>
-                                        }
-                                    }).collect_view()}
-                                </div>
+                        <div class="pc-stack" style="gap: 0.4rem;">
+                            <input
+                                type="search"
+                                class="pc-input"
+                                style="font-size: 0.82rem; padding: 0.35rem 0.55rem;"
+                                placeholder=move || tr(locale.get(), "calendar.filter_placeholder")
+                                prop:value=move || dock_search.get()
+                                on:input=move |ev| dock_search.set(event_target_value(&ev))
+                            />
+                            <div class="pc-row" style="gap: 0.25rem; flex-wrap: wrap;">
+                                {["all", "cycling", "running", "strength"].into_iter().map(|val| {
+                                    let v_cmp = val.to_owned();
+                                    let v_set = val.to_owned();
+                                    view! {
+                                        <button
+                                            type="button"
+                                            class=move || if dock_sport.get() == v_cmp { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                                            on:click=move |_| dock_sport.set(v_set.clone())
+                                        >{move || if val == "all" { tr(locale.get(), "common.all") } else { tr_sport(locale.get(), val) }}</button>
+                                    }
+                                }).collect_view()}
                             </div>
-                        </Show>
+                            <div class="pc-dock-filters">
+                                <select
+                                    class="pc-select"
+                                    aria-label="Dock workout type"
+                                    prop:value=move || dock_category.get()
+                                    on:change=move |ev| dock_category.set(event_target_value(&ev))
+                                >
+                                    {CATEGORY_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                                        <option value=val>{move || tr(locale.get(), key)}</option>
+                                    }).collect_view()}
+                                </select>
+                                <select
+                                    class="pc-select"
+                                    aria-label="Dock workout length"
+                                    prop:value=move || dock_duration.get().as_str()
+                                    on:change=move |ev| dock_duration.set(DurationFilter::from_code(&event_target_value(&ev)))
+                                >
+                                    {DURATION_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                                        <option value=val>{move || tr(locale.get(), key)}</option>
+                                    }).collect_view()}
+                                </select>
+                                <select
+                                    class="pc-select"
+                                    aria-label="Dock workout intensity"
+                                    prop:value=move || dock_intensity.get().as_str()
+                                    on:change=move |ev| dock_intensity.set(IntensityFilter::from_code(&event_target_value(&ev)))
+                                >
+                                    {INTENSITY_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                                        <option value=val>{move || tr(locale.get(), key)}</option>
+                                    }).collect_view()}
+                                </select>
+                            </div>
+                            {move || {
+                                let loc = locale.get();
+                                let criteria = WorkoutFilterCriteria {
+                                    query: dock_search.get(),
+                                    sport: dock_sport.get(),
+                                    category: dock_category.get(),
+                                    duration: dock_duration.get(),
+                                    intensity: dock_intensity.get(),
+                                    sort: WorkoutSort::Recent,
+                                };
+                                criteria.is_active().then(|| view! {
+                                    <div class="pc-between" style="font-size: 0.72rem;">
+                                        <button
+                                            type="button"
+                                            class="pc-btn pc-btn-sm"
+                                            on:click=move |_| {
+                                                dock_sport.set("all".to_owned());
+                                                dock_category.set("all".to_owned());
+                                                dock_duration.set(DurationFilter::All);
+                                                dock_intensity.set(IntensityFilter::All);
+                                                dock_search.set(String::new());
+                                            }
+                                        >{tr(loc, "workouts.reset_filters")}</button>
+                                    </div>
+                                })
+                            }}
+                        </div>
 
                         <div class="pc-cal-dock-list">
                             {move || {
                                 let loc = locale.get();
+                                let criteria = WorkoutFilterCriteria {
+                                    query: dock_search.get(),
+                                    sport: dock_sport.get(),
+                                    category: dock_category.get(),
+                                    duration: dock_duration.get(),
+                                    intensity: dock_intensity.get(),
+                                    sort: WorkoutSort::Recent,
+                                };
                                 if dock_tab.get() == "library" {
-                                    let q = dock_search.get().trim().to_ascii_lowercase();
-                                    let sf = dock_sport.get();
-                                    let items: Vec<WorkoutRecord> = workouts
-                                        .get()
-                                        .into_iter()
-                                        .filter(|w| {
-                                            let sp = w.effective_sport();
-                                            (sf == "all" || sp == sf)
-                                                && (q.is_empty()
-                                                    || w.name.to_ascii_lowercase().contains(&q)
-                                                    || w.category.to_ascii_lowercase().contains(&q))
-                                        })
-                                        .collect();
+                                    let items = criteria.filter_and_sort_workouts(&workouts.get());
 
                                     if items.is_empty() {
                                         return view! {
@@ -495,17 +813,25 @@ pub fn CalendarPage(
                                         };
                                         let drag_start_item = drag_item.clone();
                                         let arm_item = drag_item.clone();
+                                        let stamp_arm_item = drag_item.clone();
                                         let drag_key = drag_item.key();
                                         let key_cmp = drag_key.clone();
                                         let key_cmp_drag = drag_key.clone();
+                                        let key_expand = drag_key.clone();
+                                        let is_expanded = expanded_dock_key.get().as_deref() == Some(drag_key.as_str());
                                         let spec_opt = w.parsed_spec();
                                         let dur = format_compact_mins(w.duration_s);
                                         let tss_lbl = w.predicted_tss.map(|t| format!(" · ~{} TSS", js_round(t) as i64)).unwrap_or_default();
+                                        let if_val = estimate_workout_if(&w);
+                                        let cat_lbl = w.category.clone();
+                                        let desc_opt = (!w.description.trim().is_empty()).then(|| w.description.clone());
+                                        let launch_wid = is_expanded.then(|| w.id.clone());
                                         let base_cls = format!("pc-drag-card {}", sport_accent_class(&sport));
 
                                         view! {
                                             <div
                                                 draggable="true"
+                                                title=tr(loc, "calendar.alt_click_hint")
                                                 class=move || {
                                                     let is_armed = armed_drag.get().as_ref().is_some_and(|a| a.key() == key_cmp);
                                                     let is_dragging = active_drag.get().as_ref().is_some_and(|a| a.key() == key_cmp_drag);
@@ -527,15 +853,27 @@ pub fn CalendarPage(
                                                     drag_over_day.set(None);
                                                     drag_over_trash.set(false);
                                                 }
-                                                on:click=move |_| {
-                                                    let next = arm_item.clone();
-                                                    armed_drag.update(|cur| {
-                                                        if cur.as_ref().is_some_and(|c| c.key() == next.key()) {
-                                                            *cur = None;
-                                                        } else {
-                                                            *cur = Some(next);
-                                                        }
-                                                    });
+                                                on:click=move |ev: web_sys::MouseEvent| {
+                                                    if ev.alt_key() {
+                                                        ev.prevent_default();
+                                                        let next = arm_item.clone();
+                                                        armed_drag.update(|cur| {
+                                                            *cur = if cur.as_ref().is_some_and(|c| c.key() == next.key()) {
+                                                                None
+                                                            } else {
+                                                                Some(next)
+                                                            };
+                                                        });
+                                                    } else {
+                                                        let k = key_expand.clone();
+                                                        expanded_dock_key.update(|cur| {
+                                                            *cur = if cur.as_deref() == Some(k.as_str()) {
+                                                                None
+                                                            } else {
+                                                                Some(k)
+                                                            };
+                                                        });
+                                                    }
                                                 }
                                             >
                                                 <div class="pc-between" style="flex-wrap: nowrap; gap: 0.35rem;">
@@ -543,17 +881,49 @@ pub fn CalendarPage(
                                                         <span class="pc-drag-grip">"⋮⋮"</span>
                                                         <strong style="font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{w.name}</strong>
                                                     </div>
-                                                    <span class="pc-pill pc-drag-pill-sport">{tr_sport(loc, &sport)}</span>
+                                                    <div class="pc-row" style="gap: 0.2rem; flex-shrink: 0;">
+                                                        <span class="pc-pill pc-drag-pill-sport">{tr_sport(loc, &sport)}</span>
+                                                        <span class="pc-muted" style="font-size: 0.72rem;">{if is_expanded { "▴" } else { "▾" }}</span>
+                                                    </div>
                                                 </div>
                                                 <div class="pc-muted" style="font-size: 0.74rem;">
                                                     {format!("{dur}{tss_lbl}")}
                                                 </div>
-                                                {spec_opt.map(|s| view! { <MiniCyclingProfile spec=s /> })}
+                                                {(!is_expanded).then(|| spec_opt.clone().map(|s| view! { <MiniCyclingProfile spec=s /> })).flatten()}
+                                                {is_expanded.then(|| render_dock_expanded_details(
+                                                    loc,
+                                                    ftp_sig,
+                                                    loc_sig,
+                                                    desc_opt,
+                                                    &cat_lbl,
+                                                    if_val,
+                                                    spec_opt,
+                                                    stamp_arm_item,
+                                                    armed_drag,
+                                                    launch_wid,
+                                                    indoor_trainer_enabled,
+                                                    bridge,
+                                                    on_navigate,
+                                                    error_msg,
+                                                ))}
                                             </div>
                                         }
                                     }).collect_view().into_any()
                                 } else {
-                                    quick_templates().iter().map(|tpl| {
+                                    let templates: Vec<_> = quick_templates()
+                                        .iter()
+                                        .filter(|tpl| criteria.matches_template(tpl))
+                                        .collect();
+
+                                    if templates.is_empty() {
+                                        return view! {
+                                            <div class="pc-muted" style="font-size: 0.8rem; padding: 0.5rem 0;">
+                                                {tr(loc, "workouts.empty")}
+                                            </div>
+                                        }.into_any();
+                                    }
+
+                                    templates.into_iter().map(|tpl| {
                                         let tpl_name = tpl.display_name(loc);
                                         let tpl_sub = tpl.display_subtitle(loc);
                                         let drag_item = CalendarDrag::QuickTemplate {
@@ -563,15 +933,20 @@ pub fn CalendarPage(
                                         };
                                         let drag_start_item = drag_item.clone();
                                         let arm_item = drag_item.clone();
+                                        let stamp_arm_item = drag_item.clone();
                                         let drag_key = drag_item.key();
                                         let key_cmp = drag_key.clone();
                                         let key_cmp_drag = drag_key.clone();
+                                        let key_expand = drag_key.clone();
+                                        let is_expanded = expanded_dock_key.get().as_deref() == Some(drag_key.as_str());
                                         let spec_opt = build_template_spec(tpl.id);
+                                        let (cat_lbl, if_val) = template_category_and_if(tpl.id);
                                         let base_cls = format!("pc-drag-card {}", sport_accent_class(tpl.sport));
 
                                         view! {
                                             <div
                                                 draggable="true"
+                                                title=tr(loc, "calendar.alt_click_hint")
                                                 class=move || {
                                                     let is_armed = armed_drag.get().as_ref().is_some_and(|a| a.key() == key_cmp);
                                                     let is_dragging = active_drag.get().as_ref().is_some_and(|a| a.key() == key_cmp_drag);
@@ -593,15 +968,27 @@ pub fn CalendarPage(
                                                     drag_over_day.set(None);
                                                     drag_over_trash.set(false);
                                                 }
-                                                on:click=move |_| {
-                                                    let next = arm_item.clone();
-                                                    armed_drag.update(|cur| {
-                                                        if cur.as_ref().is_some_and(|c| c.key() == next.key()) {
-                                                            *cur = None;
-                                                        } else {
-                                                            *cur = Some(next);
-                                                        }
-                                                    });
+                                                on:click=move |ev: web_sys::MouseEvent| {
+                                                    if ev.alt_key() {
+                                                        ev.prevent_default();
+                                                        let next = arm_item.clone();
+                                                        armed_drag.update(|cur| {
+                                                            *cur = if cur.as_ref().is_some_and(|c| c.key() == next.key()) {
+                                                                None
+                                                            } else {
+                                                                Some(next)
+                                                            };
+                                                        });
+                                                    } else {
+                                                        let k = key_expand.clone();
+                                                        expanded_dock_key.update(|cur| {
+                                                            *cur = if cur.as_deref() == Some(k.as_str()) {
+                                                                None
+                                                            } else {
+                                                                Some(k)
+                                                            };
+                                                        });
+                                                    }
                                                 }
                                             >
                                                 <div class="pc-between" style="flex-wrap: nowrap; gap: 0.35rem;">
@@ -609,12 +996,31 @@ pub fn CalendarPage(
                                                         <span class="pc-drag-grip">"⋮⋮"</span>
                                                         <strong style="font-size: 0.82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">{tpl_name}</strong>
                                                     </div>
-                                                    <span class="pc-pill pc-drag-pill-sport">{tr_sport(loc, tpl.sport)}</span>
+                                                    <div class="pc-row" style="gap: 0.2rem; flex-shrink: 0;">
+                                                        <span class="pc-pill pc-drag-pill-sport">{tr_sport(loc, tpl.sport)}</span>
+                                                        <span class="pc-muted" style="font-size: 0.72rem;">{if is_expanded { "▴" } else { "▾" }}</span>
+                                                    </div>
                                                 </div>
                                                 <div class="pc-muted" style="font-size: 0.74rem;">
                                                     {format!("{tpl_sub} · {} · ~{} TSS", format_compact_mins(tpl.duration_s), tpl.estimated_tss)}
                                                 </div>
-                                                {spec_opt.map(|s| view! { <MiniCyclingProfile spec=s /> })}
+                                                {(!is_expanded).then(|| spec_opt.clone().map(|s| view! { <MiniCyclingProfile spec=s /> })).flatten()}
+                                                {is_expanded.then(|| render_dock_expanded_details(
+                                                    loc,
+                                                    ftp_sig,
+                                                    loc_sig,
+                                                    Some(tpl_sub.to_owned()),
+                                                    cat_lbl,
+                                                    if_val,
+                                                    spec_opt,
+                                                    stamp_arm_item,
+                                                    armed_drag,
+                                                    None,
+                                                    indoor_trainer_enabled,
+                                                    bridge,
+                                                    on_navigate,
+                                                    error_msg,
+                                                ))}
                                             </div>
                                         }
                                     }).collect_view().into_any()
@@ -650,16 +1056,7 @@ pub fn CalendarPage(
                                 drag_over_day.set(None);
                                 drag_over_trash.set(false);
                                 if let Some(CalendarDrag::PlannedSession { session_id, name, .. }) = drag_opt {
-                                    let loc_now = locale.get_untracked();
-                                    spawn_local(async move {
-                                        match delete_calendar_session(&session_id).await {
-                                            Ok(()) => {
-                                                status_msg.set(Some(format!("{} {name}", tr(loc_now, "calendar.removed_msg"))));
-                                                refresh_tick.update(|v| *v += 1);
-                                            }
-                                            Err(e) => error_msg.set(Some(e)),
-                                        }
-                                    });
+                                    remove_planned_session(session_id, name);
                                 }
                             }
                         >
@@ -847,6 +1244,7 @@ pub fn CalendarPage(
                                                         let sid_expand = s.id.clone();
                                                         let sid_resched = s.id.clone();
                                                         let sid_del = s.id.clone();
+                                                        let s_name_del = s.workout_name.clone();
                                                         let next_status = if s.status == "skipped" { "planned" } else { "skipped" };
                                                         let sport = s.workout_sport.clone().unwrap_or_else(|| "cycling".to_owned());
                                                         let is_cycling = sport == "cycling";
@@ -913,70 +1311,67 @@ pub fn CalendarPage(
                                                                                 ev.stop_propagation();
                                                                                 let wid = wid.clone();
                                                                                 let sid = sid_launch.clone();
-                                                                                spawn_local(async move {
-                                                                                    if let Err(e) = launch_workout_on_trainer(wid, Some(sid), bridge, on_navigate).await {
-                                                                                        error_msg.set(Some(e));
-                                                                                    }
-                                                                                });
-                                                                            }
-                                                                        >{tr(loc, "calendar.go")}</button>
-                                                                    })}
-                                                                    <a
-                                                                        class="pc-btn pc-btn-sm"
-                                                                        href=workout_export_fit_url(&s.workout_id)
-                                                                        download=""
-                                                                        on:click=move |ev| ev.stop_propagation()
-                                                                    >".FIT"</a>
-                                                                    <button
-                                                                        class="pc-btn pc-btn-sm"
-                                                                        on:click=move |ev| {
-                                                                            ev.stop_propagation();
-                                                                            let sid = sid_toggle.clone();
-                                                                            let ns = next_status.to_owned();
-                                                                            spawn_local(async move {
-                                                                                let _ = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
-                                                                                    status: Some(ns),
-                                                                                    ..Default::default()
-                                                                                }).await;
-                                                                                refresh_tick.update(|v| *v += 1);
-                                                                            });
-                                                                        }
-                                                                    >
-                                                                        {if s.status == "skipped" { tr(loc, "calendar.restore") } else { tr(loc, "calendar.skip") }}
-                                                                    </button>
-                                                                    <button
-                                                                        class="pc-btn pc-btn-sm pc-btn-danger"
-                                                                        on:click=move |ev| {
-                                                                            ev.stop_propagation();
-                                                                            let sid = sid_del.clone();
-                                                                            spawn_local(async move {
-                                                                                let _ = delete_calendar_session(&sid).await;
-                                                                                refresh_tick.update(|v| *v += 1);
-                                                                            });
-                                                                        }
-                                                                    >"×"</button>
-                                                                </div>
-                                                                {is_exp.then(|| view! {
-                                                                    <div style="margin-top: 0.3rem; border-top: 1px solid var(--pc-border); padding-top: 0.3rem;" on:click=move |ev| ev.stop_propagation()>
-                                                                        <input
-                                                                            type="date"
-                                                                            class="pc-input"
-                                                                            style="font-size: 0.72rem; padding: 0.2rem 0.35rem;"
-                                                                            prop:value=cur_sched_date
-                                                                            on:change=move |ev| {
-                                                                                let next_d = event_target_value(&ev);
-                                                                                let sid = sid_resched.clone();
-                                                                                spawn_local(async move {
-                                                                                    let _ = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
-                                                                                        scheduled_date: Some(next_d),
-                                                                                        ..Default::default()
-                                                                                    }).await;
-                                                                                    refresh_tick.update(|v| *v += 1);
-                                                                                });
-                                                                            }
-                                                                        />
-                                                                    </div>
-                                                                })}
+                                                                                let loc_now = locale.get_untracked();
+                                                  spawn_local(async move {
+                                                      if let Err(e) = launch_workout_on_trainer(wid, Some(sid), loc_now, bridge, on_navigate).await {
+                                                          let _ = error_msg.try_set(Some(e));
+                                                      }
+                                                  });
+                                              }
+                                          >{tr(loc, "calendar.go")}</button>
+                                      })}
+                                      <a
+                                          class="pc-btn pc-btn-sm"
+                                          href=workout_export_fit_url(&s.workout_id)
+                                          download=""
+                                          on:click=move |ev| ev.stop_propagation()
+                                      >".FIT"</a>
+                                      <button
+                                          class="pc-btn pc-btn-sm"
+                                          on:click=move |ev| {
+                                              ev.stop_propagation();
+                                              let sid = sid_toggle.clone();
+                                              let ns = next_status.to_owned();
+                                              spawn_local(async move {
+                                                  let _ = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
+                                                      status: Some(ns),
+                                                      ..Default::default()
+                                                  }).await;
+                                                  let _ = refresh_tick.try_update(|v| *v += 1);
+                                              });
+                                          }
+                                      >
+                                          {if s.status == "skipped" { tr(loc, "calendar.restore") } else { tr(loc, "calendar.skip") }}
+                                      </button>
+                                      <button
+                                          class="pc-btn pc-btn-sm pc-btn-danger"
+                                          on:click=move |ev| {
+                                              ev.stop_propagation();
+                                              remove_planned_session(sid_del.clone(), s_name_del.clone());
+                                          }
+                                      >"×"</button>
+                                  </div>
+                                  {is_exp.then(|| view! {
+                                      <div style="margin-top: 0.3rem; border-top: 1px solid var(--pc-border); padding-top: 0.3rem;" on:click=move |ev| ev.stop_propagation()>
+                                          <input
+                                              type="date"
+                                              class="pc-input"
+                                              style="font-size: 0.72rem; padding: 0.2rem 0.35rem;"
+                                              prop:value=cur_sched_date
+                                              on:change=move |ev| {
+                                                  let next_d = event_target_value(&ev);
+                                                  let sid = sid_resched.clone();
+                                                  spawn_local(async move {
+                                                      let _ = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
+                                                          scheduled_date: Some(next_d),
+                                                          ..Default::default()
+                                                      }).await;
+                                                      let _ = refresh_tick.try_update(|v| *v += 1);
+                                                  });
+                                              }
+                                          />
+                                      </div>
+                                  })}
                                                             </div>
                                                         }
                                                     }).collect_view()}
@@ -1022,7 +1417,7 @@ pub fn CalendarPage(
                                                                     selected_ride_uuid.set(Some(uuid_click.clone()));
                                                                 }
                                                             >
-                                                                <span style="word-break: break-word; overflow: hidden;">{r.name}</span>
+                                                                <span style="overflow-wrap: break-word; min-width: 0; overflow: hidden;">{r.name}</span>
                                                                 <span style="flex-shrink: 0;">{format!("{} TSS", js_round(r.tss) as i64)}</span>
                                                             </button>
                                                         }
@@ -1045,6 +1440,9 @@ pub fn CalendarPage(
                         ride_uuid=uuid_sig
                         locale=locale
                         on_close=Callback::new(move |_| selected_ride_uuid.set(None))
+                        on_deleted=Callback::new(move |deleted_uuid: String| {
+                            rides.update(|list| list.retain(|r| r.ride_uuid != deleted_uuid));
+                        })
                         on_changed=Callback::new(move |_| refresh_tick.update(|v| *v += 1))
                         on_navigate=on_navigate
                     />

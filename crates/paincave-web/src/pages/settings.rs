@@ -2,6 +2,7 @@
 
 use chrono::Utc;
 use leptos::prelude::*;
+use std::collections::HashSet;
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -55,7 +56,13 @@ pub fn SettingsPage(
     // Profile signals
     let display_name = RwSignal::new(String::new());
     let timezone = RwSignal::new("UTC".to_owned());
+    let saved_display_name = RwSignal::new(String::new());
+    let saved_timezone = RwSignal::new("UTC".to_owned());
     let units = RwSignal::new("metric".to_owned());
+    let profile_dirty = Memo::new(move |_| {
+        display_name.get().trim() != saved_display_name.get().trim()
+            || timezone.get().trim() != saved_timezone.get().trim()
+    });
 
     // Thresholds signals
     let thresholds = RwSignal::new(Vec::<AthleteThreshold>::new());
@@ -97,78 +104,128 @@ pub fn SettingsPage(
     let confirm_disconnect_garmin = RwSignal::new(false);
     let confirm_revoke_hash = RwSignal::new(Option::<String>::None);
     let refresh_tick = RwSignal::new(0_u32);
+    let load_seq = RwSignal::new(0_u64);
+    let pending_deleted_thresholds = RwSignal::new(HashSet::<String>::new());
+    let pending_revoked_tokens = RwSignal::new(HashSet::<String>::new());
 
     Effect::new(move |_| {
         let _t = refresh_tick.get();
+        let seq = load_seq.get_untracked().wrapping_add(1);
+        load_seq.set(seq);
         spawn_local(async move {
-            if let Ok(p) = crate::api::client::get_profile().await {
-                display_name.set(p.profile.display_name);
-                timezone.set(p.profile.timezone);
-                units.set(p.profile.units);
+            if let Ok(p) = crate::api::client::get_profile().await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let units_val = p.profile.units;
+                if display_name
+                    .try_set(p.profile.display_name.clone())
+                    .is_some()
+                {
+                    return;
+                }
+                let _ = saved_display_name.try_set(p.profile.display_name);
+                let _ = timezone.try_set(p.profile.timezone.clone());
+                let _ = saved_timezone.try_set(p.profile.timezone);
+                let _ = units.try_set(units_val.clone());
                 if let Some(lt) = p.latest_thresholds {
                     if let Some(f) = lt.ftp_watts {
-                        th_ftp.set(f.to_string());
+                        let _ = th_ftp.try_set(f.to_string());
                     }
                     if let Some(tp) = lt.threshold_pace_s_per_km {
-                        th_pace.set(format!(
+                        let _ = th_pace.try_set(format!(
                             "{:.0}",
-                            pace_s_per_km_to_display(tp, units.get().as_str())
+                            pace_s_per_km_to_display(tp, units_val.as_str())
                         ));
                     }
                     if let Some(l) = lt.lthr_bpm {
-                        th_lthr.set(l.to_string());
+                        let _ = th_lthr.try_set(l.to_string());
                     }
                     if let Some(h) = lt.hrmax_bpm {
-                        th_hrmax.set(h.to_string());
+                        let _ = th_hrmax.try_set(h.to_string());
                     }
                     if let Some(w) = lt.weight_kg {
-                        th_weight.set(format!(
+                        let _ = th_weight.try_set(format!(
                             "{:.1}",
-                            kg_to_display_weight(w, units.get().as_str())
+                            kg_to_display_weight(w, units_val.as_str())
                         ));
                     }
                 }
             }
         });
         spawn_local(async move {
-            if let Ok(list) = get_thresholds().await {
-                thresholds.set(list);
+            if let Ok(list) = get_thresholds().await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let blocked = pending_deleted_thresholds
+                    .try_get_untracked()
+                    .unwrap_or_default();
+                let _ = thresholds.try_set(
+                    list.into_iter()
+                        .filter(|t| !blocked.contains(&t.id))
+                        .collect(),
+                );
             }
         });
         spawn_local(async move {
-            if let Ok(bs) = get_blocks().await {
-                blocks.set(bs);
+            if let Ok(bs) = get_blocks().await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let _ = blocks.try_set(bs);
             }
         });
         spawn_local(async move {
-            strava.set(get_strava_status().await);
-            garmin.set(get_garmin_status().await);
+            let st = get_strava_status().await;
+            let gm = get_garmin_status().await;
+            if load_seq.try_get_untracked() == Some(seq) {
+                let _ = strava.try_set(st);
+                let _ = garmin.try_set(gm);
+            }
         });
         spawn_local(async move {
-            if let Ok(tks) = crate::api::client::list_device_tokens().await {
-                tokens.set(tks);
+            if let Ok(tks) = crate::api::client::list_device_tokens().await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let blocked = pending_revoked_tokens
+                    .try_get_untracked()
+                    .unwrap_or_default();
+                let _ = tokens.try_set(
+                    tks.into_iter()
+                        .filter(|t| !blocked.contains(&t.token_hash))
+                        .collect(),
+                );
             }
         });
     });
 
     let on_save_profile = move |ev: web_sys::SubmitEvent| {
         ev.prevent_default();
+        if !profile_dirty.get_untracked() {
+            return;
+        }
         let loc_now = locale.get_untracked();
         error_msg.set(None);
         status_msg.set(None);
+        let next_name = display_name.get_untracked().trim().to_owned();
+        let next_tz = timezone.get_untracked().trim().to_owned();
         let payload = UpdateProfilePayload {
-            display_name: Some(display_name.get().trim().to_owned()),
-            timezone: Some(timezone.get().trim().to_owned()),
-            units: Some(units.get()),
+            display_name: Some(next_name.clone()),
+            timezone: Some(next_tz.clone()),
+            units: Some(units.get_untracked()),
             primary_sports: None,
         };
         spawn_local(async move {
             match update_profile(&payload).await {
                 Ok(_) => {
-                    status_msg.set(Some(tr(loc_now, "settings.profile_saved").to_owned()));
-                    on_profile_refresh.run(());
+                    if saved_display_name.try_set(next_name).is_none() {
+                        let _ = saved_timezone.try_set(next_tz);
+                        let _ = status_msg
+                            .try_set(Some(tr(loc_now, "settings.profile_saved").to_owned()));
+                        on_profile_refresh.run(());
+                    }
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    let _ = error_msg.try_set(Some(e));
+                }
             }
         });
     };
@@ -202,12 +259,15 @@ pub fn SettingsPage(
         spawn_local(async move {
             match create_threshold(&payload).await {
                 Ok(_) => {
-                    th_notes.set(String::new());
-                    status_msg.set(Some(tr(loc_now, "workouts.saved").to_owned()));
-                    refresh_tick.update(|v| *v += 1);
-                    on_profile_refresh.run(());
+                    if th_notes.try_set(String::new()).is_none() {
+                        let _ = status_msg.try_set(Some(tr(loc_now, "workouts.saved").to_owned()));
+                        let _ = refresh_tick.try_update(|v| *v += 1);
+                        on_profile_refresh.run(());
+                    }
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    let _ = error_msg.try_set(Some(e));
+                }
             }
         });
     };
@@ -236,11 +296,14 @@ pub fn SettingsPage(
         spawn_local(async move {
             match create_block(&payload).await {
                 Ok(_) => {
-                    blk_name.set(String::new());
-                    blk_event.set(String::new());
-                    refresh_tick.update(|v| *v += 1);
+                    if blk_name.try_set(String::new()).is_none() {
+                        let _ = blk_event.try_set(String::new());
+                        let _ = refresh_tick.try_update(|v| *v += 1);
+                    }
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    let _ = error_msg.try_set(Some(e));
+                }
             }
         });
     };
@@ -256,11 +319,15 @@ pub fn SettingsPage(
         spawn_local(async move {
             match connect_garmin(&key).await {
                 Ok(res) => {
-                    garmin_key.set(String::new());
-                    garmin.set(res.status);
-                    status_msg.set(Some(tr(loc_now, "settings.connected").to_owned()));
+                    if garmin_key.try_set(String::new()).is_none() {
+                        let _ = garmin.try_set(res.status);
+                        let _ =
+                            status_msg.try_set(Some(tr(loc_now, "settings.connected").to_owned()));
+                    }
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    let _ = error_msg.try_set(Some(e));
+                }
             }
         });
     };
@@ -284,24 +351,36 @@ pub fn SettingsPage(
             let total = chunks.len();
             let mut imported_total = 0_usize;
             for (idx, (start_d, end_d)) in chunks.into_iter().enumerate() {
-                if backfill_cancel.get_untracked() {
-                    backfill_status.set(Some(tr(loc_now, "common.cancel").to_owned()));
-                    backfill_running.set(false);
+                let Some(canceled) = backfill_cancel.try_get_untracked() else {
+                    return;
+                };
+                if canceled {
+                    let _ = backfill_status.try_set(Some(tr(loc_now, "common.cancel").to_owned()));
+                    let _ = backfill_running.try_set(false);
                     return;
                 }
-                backfill_status.set(Some(format!(
-                    "{}/{}: {} → {} ({imported_total})...",
-                    idx + 1,
-                    total,
-                    start_d,
-                    end_d
-                )));
+                if backfill_status
+                    .try_set(Some(format!(
+                        "{}/{}: {} → {} ({imported_total})...",
+                        idx + 1,
+                        total,
+                        start_d,
+                        end_d
+                    )))
+                    .is_some()
+                {
+                    return;
+                }
 
                 let mut attempt = 0_u32;
                 loop {
-                    if backfill_cancel.get_untracked() {
-                        backfill_status.set(Some(tr(loc_now, "common.cancel").to_owned()));
-                        backfill_running.set(false);
+                    let Some(canceled) = backfill_cancel.try_get_untracked() else {
+                        return;
+                    };
+                    if canceled {
+                        let _ =
+                            backfill_status.try_set(Some(tr(loc_now, "common.cancel").to_owned()));
+                        let _ = backfill_running.try_set(false);
                         return;
                     }
                     match sync_garmin_range(&start_d, &end_d, true, Some(20)).await {
@@ -309,12 +388,12 @@ pub fn SettingsPage(
                             let wait_s = res.retry_after_s.unwrap_or(20).clamp(5, 120);
                             attempt += 1;
                             if attempt > 4 {
-                                error_msg.set(Some(format!("Garmin 429 ({start_d})")));
-                                backfill_running.set(false);
+                                let _ = error_msg.try_set(Some(format!("Garmin 429 ({start_d})")));
+                                let _ = backfill_running.try_set(false);
                                 return;
                             }
-                            backfill_status
-                                .set(Some(format!("{start_d} → {end_d} ({wait_s}s)...")));
+                            let _ = backfill_status
+                                .try_set(Some(format!("{start_d} → {end_d} ({wait_s}s)...")));
                             sleep_ms((wait_s as i32) * 1000).await;
                         }
                         Ok(res) => {
@@ -322,20 +401,20 @@ pub fn SettingsPage(
                             break;
                         }
                         Err(e) => {
-                            error_msg.set(Some(e));
-                            backfill_running.set(false);
+                            let _ = error_msg.try_set(Some(e));
+                            let _ = backfill_running.try_set(false);
                             return;
                         }
                     }
                 }
             }
             let _ = rebuild_pmc().await;
-            backfill_status.set(Some(format!(
+            let _ = backfill_status.try_set(Some(format!(
                 "{} {imported_total}",
                 tr(loc_now, "settings.backfill_complete")
             )));
-            backfill_running.set(false);
-            refresh_tick.update(|v| *v += 1);
+            let _ = backfill_running.try_set(false);
+            let _ = refresh_tick.try_update(|v| *v += 1);
         });
     };
 
@@ -350,10 +429,13 @@ pub fn SettingsPage(
         spawn_local(async move {
             match create_device_token(&lbl, &sc).await {
                 Ok(created) => {
-                    newly_created_token.set(Some(created.token));
-                    refresh_tick.update(|v| *v += 1);
+                    if newly_created_token.try_set(Some(created.token)).is_none() {
+                        let _ = refresh_tick.try_update(|v| *v += 1);
+                    }
                 }
-                Err(e) => error_msg.set(Some(e)),
+                Err(e) => {
+                    let _ = error_msg.try_set(Some(e));
+                }
             }
         });
     };
@@ -417,24 +499,46 @@ pub fn SettingsPage(
                             prop:value=move || units.get()
                             on:change=move |ev| {
                                 let next = event_target_value(&ev);
-                                let previous = units.get();
+                                let previous = units.get_untracked();
                                 if previous != next {
-                                    if let Ok(weight) = th_weight.get().trim().parse::<f64>() {
+                                    if let Ok(weight) = th_weight.get_untracked().trim().parse::<f64>() {
                                         th_weight.set(format!("{:.1}", if next == "imperial" {
                                             kg_to_display_weight(weight, "imperial")
                                         } else {
                                             display_weight_to_kg(weight, "imperial")
                                         }));
                                     }
-                                    if let Ok(pace) = th_pace.get().trim().parse::<f64>() {
+                                    if let Ok(pace) = th_pace.get_untracked().trim().parse::<f64>() {
                                         th_pace.set(format!("{:.0}", if next == "imperial" {
                                             pace_s_per_km_to_display(pace, "imperial")
                                         } else {
                                             pace_s_per_display_to_km(pace, "imperial")
                                         }));
                                     }
+                                    units.set(next.clone());
+                                    let loc_now = locale.get_untracked();
+                                    let payload = UpdateProfilePayload {
+                                        display_name: None,
+                                        timezone: None,
+                                        units: Some(next),
+                                        primary_sports: None,
+                                    };
+                                    spawn_local(async move {
+                                        match update_profile(&payload).await {
+                                            Ok(_) => {
+                                                if status_msg
+                                                    .try_set(Some(tr(loc_now, "settings.units_saved").to_owned()))
+                                                    .is_none()
+                                                {
+                                                    on_profile_refresh.run(());
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let _ = error_msg.try_set(Some(e));
+                                            }
+                                        }
+                                    });
                                 }
-                                units.set(next);
                             }
                         >
                             <option value="metric">{move || tr(locale.get(), "settings.units_metric")}</option>
@@ -442,7 +546,20 @@ pub fn SettingsPage(
                         </select>
                     </div>
                 </div>
-                <button type="submit" class="pc-btn pc-btn-primary">{move || tr(locale.get(), "settings.save_profile")}</button>
+                <button
+                    type="submit"
+                    class=move || if profile_dirty.get() { "pc-btn pc-btn-primary" } else { "pc-btn" }
+                    disabled=move || !profile_dirty.get()
+                >
+                    {move || {
+                        let loc = locale.get();
+                        if profile_dirty.get() {
+                            tr(loc, "settings.save_profile")
+                        } else {
+                            tr(loc, "settings.profile_synced")
+                        }
+                    }}
+                </button>
             </form>
 
             // Remote MCP & Account
@@ -459,7 +576,7 @@ pub fn SettingsPage(
                         let loc_now = locale.get_untracked();
                         spawn_local(async move {
                             let _ = copy_to_clipboard(&u).await;
-                            status_msg.set(Some(tr(loc_now, "settings.mcp_copied").to_owned()));
+                            let _ = status_msg.try_set(Some(tr(loc_now, "settings.mcp_copied").to_owned()));
                         });
                     }
                 >
@@ -495,7 +612,7 @@ pub fn SettingsPage(
                 </div>
                 <div>
                     <label class="pc-label">{move || tr(locale.get(), "settings.lthr_hrmax")}</label>
-                    <div class="pc-row">
+                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem;">
                         <input type="number" class="pc-input" placeholder="LTHR" prop:value=move || th_lthr.get() on:input=move |ev| th_lthr.set(event_target_value(&ev)) />
                         <input type="number" class="pc-input" placeholder="Max" prop:value=move || th_hrmax.get() on:input=move |ev| th_hrmax.set(event_target_value(&ev)) />
                     </div>
@@ -526,7 +643,7 @@ pub fn SettingsPage(
                             <th>"FTP"</th>
                             <th>{move || tr(locale.get(), "common.pace")}</th>
                             <th>"LTHR"</th>
-                            <th>"FC max"</th>
+                            <th>{move || tr(locale.get(), "settings.hrmax_col")}</th>
                             <th>{move || tr(locale.get(), if units.get() == "imperial" { "settings.weight_lb" } else { "settings.weight_kg" })}</th>
                             <th>{move || tr(locale.get(), "common.actions")}</th>
                         </tr>
@@ -564,14 +681,40 @@ pub fn SettingsPage(
                                                         class="pc-btn pc-btn-sm pc-btn-danger"
                                                         on:click=move |_| {
                                                             let id = tid_delete.clone();
+                                                            confirm_delete_threshold_id.set(None);
+                                                            error_msg.set(None);
+                                                            pending_deleted_thresholds.update(|set| {
+                                                                set.insert(id.clone());
+                                                            });
+                                                            thresholds.update(|list| list.retain(|item| item.id != id));
                                                             spawn_local(async move {
                                                                 match delete_threshold(&id).await {
                                                                     Ok(_) => {
-                                                                        confirm_delete_threshold_id.set(None);
-                                                                        status_msg.set(Some(tr(locale.get_untracked(), "settings.threshold_deleted").to_owned()));
-                                                                        refresh_tick.update(|v| *v += 1);
+                                                                        if pending_deleted_thresholds
+                                                                            .try_update(|set| {
+                                                                                set.remove(&id);
+                                                                            })
+                                                                            .is_none()
+                                                                        {
+                                                                            return;
+                                                                        }
+                                                                        let loc_now = locale.try_get_untracked().unwrap_or_default();
+                                                                        let _ = status_msg.try_set(Some(tr(loc_now, "settings.threshold_deleted").to_owned()));
+                                                                        if pending_deleted_thresholds
+                                                                            .try_get_untracked()
+                                                                            .is_some_and(|s| s.is_empty())
+                                                                        {
+                                                                            let _ = refresh_tick.try_update(|v| *v += 1);
+                                                                        }
+                                                                        on_profile_refresh.run(());
                                                                     }
-                                                                    Err(e) => error_msg.set(Some(e)),
+                                                                    Err(e) => {
+                                                                        let _ = pending_deleted_thresholds.try_update(|set| {
+                                                                            set.remove(&id);
+                                                                        });
+                                                                        let _ = error_msg.try_set(Some(e));
+                                                                        let _ = refresh_tick.try_update(|v| *v += 1);
+                                                                    }
                                                                 }
                                                             });
                                                         }
@@ -695,15 +838,19 @@ pub fn SettingsPage(
                                 let loc_now = locale.get_untracked();
                                 spawn_local(async move {
                                     match sync_garmin_now(7).await {
-                                        Ok(r) => status_msg.set(Some(format!(
-                                            "{} +{} / {}",
-                                            tr(loc_now, "settings.garmin_synced"),
-                                            r.activities_imported,
-                                            r.biometrics_upserted
-                                        ))),
-                                        Err(e) => error_msg.set(Some(e)),
+                                        Ok(r) => {
+                                            let _ = status_msg.try_set(Some(format!(
+                                                "{} +{} / {}",
+                                                tr(loc_now, "settings.garmin_synced"),
+                                                r.activities_imported,
+                                                r.biometrics_upserted
+                                            )));
+                                        }
+                                        Err(e) => {
+                                            let _ = error_msg.try_set(Some(e));
+                                        }
                                     }
-                                    refresh_tick.update(|v| *v += 1);
+                                    let _ = refresh_tick.try_update(|v| *v += 1);
                                 });
                             }
                         >
@@ -720,9 +867,12 @@ pub fn SettingsPage(
                                                 confirm_disconnect_garmin.set(false);
                                                 let loc_now = locale.get_untracked();
                                                 spawn_local(async move {
-                                                    if disconnect_garmin().await.is_ok() {
-                                                        status_msg.set(Some(tr(loc_now, "settings.garmin_disconnected").to_owned()));
-                                                        refresh_tick.update(|v| *v += 1);
+                                                    if disconnect_garmin().await.is_ok()
+                                                        && status_msg
+                                                            .try_set(Some(tr(loc_now, "settings.garmin_disconnected").to_owned()))
+                                                            .is_none()
+                                                    {
+                                                        let _ = refresh_tick.try_update(|v| *v += 1);
                                                     }
                                                 });
                                             }
@@ -837,9 +987,36 @@ pub fn SettingsPage(
                                                 on:click=move |_| {
                                                     let h = h_del.clone();
                                                     confirm_revoke_hash.set(None);
+                                                    error_msg.set(None);
+                                                    pending_revoked_tokens.update(|set| {
+                                                        set.insert(h.clone());
+                                                    });
+                                                    tokens.update(|list| list.retain(|item| item.token_hash != h));
                                                     spawn_local(async move {
-                                                        if delete_device_token(&h).await.is_ok() {
-                                                            refresh_tick.update(|v| *v += 1);
+                                                        match delete_device_token(&h).await {
+                                                            Ok(()) => {
+                                                                if pending_revoked_tokens
+                                                                    .try_update(|set| {
+                                                                        set.remove(&h);
+                                                                    })
+                                                                    .is_none()
+                                                                {
+                                                                    return;
+                                                                }
+                                                                if pending_revoked_tokens
+                                                                    .try_get_untracked()
+                                                                    .is_some_and(|s| s.is_empty())
+                                                                {
+                                                                    let _ = refresh_tick.try_update(|v| *v += 1);
+                                                                }
+                                                            }
+                                                            Err(e) => {
+                                                                let _ = pending_revoked_tokens.try_update(|set| {
+                                                                    set.remove(&h);
+                                                                });
+                                                                let _ = error_msg.try_set(Some(e));
+                                                                let _ = refresh_tick.try_update(|v| *v += 1);
+                                                            }
                                                         }
                                                     });
                                                 }

@@ -199,13 +199,25 @@ pub enum BridgeCommand {
         #[serde(default)]
         resistance_pct: Option<f64>,
     },
+    SetRouteMode {
+        sim_mode: bool,
+        #[serde(default)]
+        trainer_difficulty_pct: Option<u8>,
+    },
+    ClearManualTarget,
+    RequestRideSummary,
+    RetryUploads,
     StopAndSave {
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         rpe: Option<u8>,
         #[serde(default)]
         feel: Option<u8>,
         #[serde(default)]
         notes: Option<String>,
+        #[serde(default)]
+        upload_strava: Option<bool>,
     },
     Discard,
     InjectMockFault {
@@ -287,7 +299,28 @@ impl BridgeCommand {
                     return Err("resistance_pct must be within 0..=100".to_string());
                 }
             }
-            Self::StopAndSave { rpe, feel, notes } => {
+            Self::SetRouteMode {
+                trainer_difficulty_pct,
+                ..
+            } => {
+                if let Some(diff) = trainer_difficulty_pct
+                    && !(10..=100).contains(diff)
+                {
+                    return Err("trainer_difficulty_pct must be within 10..=100".to_string());
+                }
+            }
+            Self::StopAndSave {
+                name,
+                rpe,
+                feel,
+                notes,
+                ..
+            } => {
+                if let Some(title) = name
+                    && (title.trim().is_empty() || title.chars().count() > 200)
+                {
+                    return Err("name must be 1..=200 characters".to_string());
+                }
                 if let Some(r) = rpe
                     && !(1..=10).contains(r)
                 {
@@ -317,6 +350,9 @@ impl BridgeCommand {
             | Self::Resume
             | Self::SkipStep
             | Self::PrevStep
+            | Self::ClearManualTarget
+            | Self::RequestRideSummary
+            | Self::RetryUploads
             | Self::Discard => {}
         }
         Ok(())
@@ -419,10 +455,23 @@ pub enum BridgeEvent {
         #[serde(default)]
         history: Vec<LiveHistoryPoint>,
     },
+    RideSummaryPreview {
+        summary: Box<RideUploadSummary>,
+        sample_count: usize,
+    },
     RideSaved {
         ride_uuid: String,
         upload_status: UploadStatus,
         fit_bytes: usize,
+    },
+    UploadStatusUpdate {
+        ride_uuid: String,
+        upload_status: UploadStatus,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        strava_upload_status: Option<String>,
+        pending_uploads: usize,
     },
     Error {
         code: String,
@@ -537,6 +586,12 @@ pub struct RideUploadSummary {
     pub duration_s: u32,
     pub elapsed_s: u32,
     pub work_kj: f64,
+    #[serde(default)]
+    pub distance_m: Option<f64>,
+    #[serde(default)]
+    pub elevation_gain_m: Option<f64>,
+    #[serde(default)]
+    pub elevation_loss_m: Option<f64>,
     pub avg_power: Option<u16>,
     pub np_watts: Option<u16>,
     pub intensity_factor: Option<f64>,
@@ -569,6 +624,8 @@ pub struct RideUploadSummary {
     pub feel: Option<u8>,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub upload_strava: Option<bool>,
 
     #[serde(default)]
     pub intervals: Vec<IntervalExecution>,
@@ -612,6 +669,21 @@ impl RideUploadSummary {
         }
         if !self.tss.is_finite() || self.tss < 0.0 {
             return Err("tss must be non-negative".to_string());
+        }
+        if let Some(d) = self.distance_m
+            && (!d.is_finite() || d < 0.0)
+        {
+            return Err("distance_m must be non-negative".to_string());
+        }
+        if let Some(g) = self.elevation_gain_m
+            && (!g.is_finite() || g < 0.0)
+        {
+            return Err("elevation_gain_m must be non-negative".to_string());
+        }
+        if let Some(l) = self.elevation_loss_m
+            && (!l.is_finite() || l < 0.0)
+        {
+            return Err("elevation_loss_m must be non-negative".to_string());
         }
         if let Some(c) = self.compliance_pct
             && (!c.is_finite() || !(0.0..=100.0).contains(&c))
@@ -697,6 +769,59 @@ mod tests {
         assert_eq!(sample.elevation_m, None);
         assert_eq!(sample.distance_m, None);
         assert_eq!(sample.grade_pct, None);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_stop_and_save_and_summary_deserialize_with_defaults() -> Result<(), serde_json::Error>
+    {
+        let cmd: BridgeCommand =
+            serde_json::from_str(r#"{"type":"stop_and_save","rpe":7,"feel":4,"notes":"good"}"#)?;
+        assert!(matches!(
+            cmd,
+            BridgeCommand::StopAndSave {
+                name: None,
+                rpe: Some(7),
+                feel: Some(4),
+                notes: Some(_),
+                upload_strava: None,
+            }
+        ));
+        assert!(cmd.validate().is_ok());
+
+        let summary_json = r#"{
+            "ride_uuid":"550e8400-e29b-41d4-a716-446655440000",
+            "name":"Legacy Ride",
+            "source":"indoor_bridge",
+            "started_at":"2026-05-12T07:30:00Z",
+            "ride_day":"2026-05-12",
+            "duration_s":600,
+            "elapsed_s":600,
+            "work_kj":120.0,
+            "avg_power":200,
+            "np_watts":205,
+            "intensity_factor":0.8,
+            "tss":10.7,
+            "variability_index":1.02,
+            "avg_hr":145,
+            "max_hr":165,
+            "efficiency_factor":1.41,
+            "pw_hr_decoupling":1.2,
+            "hrr_60s":18,
+            "time_gt_90_hrmax_s":0,
+            "avg_cadence":90,
+            "compliance_pct":98.0,
+            "power_zones":{"z1":100,"z2":200,"z3":300,"z4":0,"z5":0,"z6":0,"z7":0},
+            "hr_zones":{"z1":100,"z2":300,"z3":200,"z4":0,"z5":0},
+            "quality_flags":{"power_dropouts_s":0,"hr_dropouts_s":0,"erg_smoothing_detected":false},
+            "ftp_snapshot":255
+        }"#;
+        let summary: RideUploadSummary = serde_json::from_str(summary_json)?;
+        assert_eq!(summary.distance_m, None);
+        assert_eq!(summary.elevation_gain_m, None);
+        assert_eq!(summary.elevation_loss_m, None);
+        assert_eq!(summary.upload_strava, None);
+        assert!(summary.validate().is_ok());
         Ok(())
     }
 }

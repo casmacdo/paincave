@@ -265,6 +265,9 @@ fn ingests_ride_even_when_workout_or_session_deleted_and_decodes_timeseries() {
             "duration_s": 30,
             "elapsed_s": 30,
             "work_kj": 7.2,
+            "distance_m": 250.5,
+            "elevation_gain_m": 12.4,
+            "elevation_loss_m": 4.2,
             "avg_power": 240,
             "np_watts": 240,
             "intensity_factor": 0.92,
@@ -313,13 +316,18 @@ fn ingests_ride_even_when_workout_or_session_deleted_and_decodes_timeseries() {
 
         let row = rt
             .db_first(
-                "SELECT workout_id FROM rides WHERE ride_uuid = ?",
+                "SELECT workout_id, distance_m, elevation_gain_m, elevation_loss_m FROM rides WHERE ride_uuid = ?",
                 &[SqlVal::from(ride_uuid)],
             )
             .await
             .ok()
             .flatten();
-        assert!(row.is_some_and(|r| r["workout_id"].is_null()));
+        assert!(row.as_ref().is_some_and(|r| {
+            r["workout_id"].is_null()
+                && r["distance_m"] == json!(250.5)
+                && r["elevation_gain_m"] == json!(12.4)
+                && r["elevation_loss_m"] == json!(4.2)
+        }));
 
         let ts = rt
             .req(

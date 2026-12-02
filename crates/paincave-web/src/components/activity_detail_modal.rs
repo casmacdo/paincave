@@ -67,6 +67,7 @@ pub fn ActivityDetailPanel(
     let confirm_delete = RwSignal::new(false);
     let status_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
+    let hover_map_pos = RwSignal::new(Option::<(f64, f64)>::None);
 
     // Fetch ride detail whenever ride_uuid changes
     Effect::new(move |_| {
@@ -74,11 +75,13 @@ pub fn ActivityDetailPanel(
         if uuid.is_empty() {
             detail.set(None);
             ts_points.set(Vec::new());
+            hover_map_pos.set(None);
             return;
         }
         loading.set(true);
         detail.set(None);
         ts_points.set(Vec::new());
+        hover_map_pos.set(None);
         rpe_saved.set(false);
         confirm_delete.set(false);
         status_msg.set(None);
@@ -86,25 +89,25 @@ pub fn ActivityDetailPanel(
         spawn_local(async move {
             match get_ride_detail(&uuid).await {
                 Ok(det) => {
-                    if ride_uuid.get_untracked() != uuid {
+                    if ride_uuid.try_get_untracked().as_deref() != Some(uuid.as_str()) {
                         return;
                     }
-                    rpe_edit.set(det.ride.rpe);
+                    let _ = rpe_edit.try_set(det.ride.rpe);
                     if det.ride.duration_s < 30 {
-                        bucket_s.set(1);
-                    } else if bucket_s.get_untracked() < 5 {
-                        bucket_s.set(15);
+                        let _ = bucket_s.try_set(1);
+                    } else if bucket_s.try_get_untracked().is_some_and(|b| b < 5) {
+                        let _ = bucket_s.try_set(15);
                     }
-                    detail.set(Some(det));
+                    let _ = detail.try_set(Some(det));
                 }
                 Err(e) => {
-                    if ride_uuid.get_untracked() == uuid {
-                        error_msg.set(Some(e));
+                    if ride_uuid.try_get_untracked().as_deref() == Some(uuid.as_str()) {
+                        let _ = error_msg.try_set(Some(e));
                     }
                 }
             }
-            if ride_uuid.get_untracked() == uuid {
-                loading.set(false);
+            if ride_uuid.try_get_untracked().as_deref() == Some(uuid.as_str()) {
+                let _ = loading.try_set(false);
             }
         });
     });
@@ -124,31 +127,38 @@ pub fn ActivityDetailPanel(
         spawn_local(async move {
             if let Ok(ts) = get_ride_timeseries(&uuid, b).await {
                 if detail
-                    .get_untracked()
+                    .try_get_untracked()
+                    .flatten()
                     .is_some_and(|cur| cur.ride.ride_uuid == uuid)
                 {
-                    ts_points.set(ts.points);
+                    let _ = ts_points.try_set(ts.points);
                 }
             } else if detail
-                .get_untracked()
+                .try_get_untracked()
+                .flatten()
                 .is_some_and(|cur| cur.ride.ride_uuid == uuid)
             {
-                ts_points.set(Vec::new());
+                let _ = ts_points.try_set(Vec::new());
             }
         });
     });
 
     let ts_sig = Signal::derive(move || ts_points.get());
-    let map_points_sig = Signal::derive(move || {
+    let map_points_sig = Memo::new(move |_| {
         ts_points
             .get()
             .into_iter()
             .filter_map(|point| match (point.lon_deg, point.lat_deg) {
-                (Some(lon), Some(lat)) => Some((lon, lat)),
+                (Some(lon), Some(lat))
+                    if lon.is_finite() && lat.is_finite() && !(lon == 0.0 && lat == 0.0) =>
+                {
+                    Some((lon, lat))
+                }
                 _ => None,
             })
-            .collect()
+            .collect::<Vec<(f64, f64)>>()
     });
+    let has_map_points = Memo::new(move |_| map_points_sig.get().len() >= 2);
     let loc_sig = Signal::derive(move || locale.get());
 
     view! {
@@ -220,6 +230,11 @@ pub fn ActivityDetailPanel(
                                         tr_status(loc, &ride.strava_upload_status)
                                     )}
                                 </div>
+                                {ride.strava_error.as_ref().filter(|e| !e.trim().is_empty()).map(|err| view! {
+                                    <div class="pc-alert pc-alert-warn" style="margin-top: 0.35rem; margin-bottom: 0; font-size: 0.78rem;">
+                                        {format!("Strava: {err}")}
+                                    </div>
+                                })}
                             </div>
 
                             <div class="pc-row">
@@ -236,12 +251,21 @@ pub fn ActivityDetailPanel(
                                             spawn_local(async move {
                                                 match extract_route_from_ride(&u).await {
                                                     Ok(r) => {
-                                                        status_msg.set(Some(format!("{} {}", tr(loc_now, "activity.route_extracted"), r.route.name)));
-                                                        if let Some(nav) = on_navigate {
+                                                        if status_msg
+                                                            .try_set(Some(format!(
+                                                                "{} {}",
+                                                                tr(loc_now, "activity.route_extracted"),
+                                                                r.route.name
+                                                            )))
+                                                            .is_none()
+                                                            && let Some(nav) = on_navigate
+                                                        {
                                                             nav.run(AppRoute::TrainerRoutes);
                                                         }
                                                     }
-                                                    Err(e) => error_msg.set(Some(e)),
+                                                    Err(e) => {
+                                                        let _ = error_msg.try_set(Some(e));
+                                                    }
                                                 }
                                             });
                                         }
@@ -255,8 +279,15 @@ pub fn ActivityDetailPanel(
                                         let loc_now = locale.get_untracked();
                                         spawn_local(async move {
                                             match retry_strava_upload(&u).await {
-                                                Ok(r) => status_msg.set(Some(format!("Strava: {}", tr_status(loc_now, &r.status)))),
-                                                Err(e) => error_msg.set(Some(e)),
+                                                Ok(r) => {
+                                                    let _ = status_msg.try_set(Some(format!(
+                                                        "Strava: {}",
+                                                        tr_status(loc_now, &r.status)
+                                                    )));
+                                                }
+                                                Err(e) => {
+                                                    let _ = error_msg.try_set(Some(e));
+                                                }
                                             }
                                         });
                                     }
@@ -274,11 +305,15 @@ pub fn ActivityDetailPanel(
                                                     spawn_local(async move {
                                                         match delete_ride(&u).await {
                                                             Ok(()) => {
-                                                                if let Some(cb) = on_deleted {
+                                                                if error_msg.try_get_untracked().is_some()
+                                                                    && let Some(cb) = on_deleted
+                                                                {
                                                                     cb.run(());
                                                                 }
                                                             }
-                                                            Err(e) => error_msg.set(Some(e)),
+                                                            Err(e) => {
+                                                                let _ = error_msg.try_set(Some(e));
+                                                            }
                                                         }
                                                     });
                                                 }
@@ -401,8 +436,19 @@ pub fn ActivityDetailPanel(
                                             }).collect_view()}
                                         </div>
                                     </div>
-                                    <RideTimeseriesChart points=ts_sig locale=loc_sig />
-                                    <MapLibreMap points=map_points_sig locale=loc_sig height=300.0 />
+                                    <RideTimeseriesChart
+                                        points=ts_sig
+                                        on_hover_point=Some(Callback::new(move |pos| hover_map_pos.set(pos)))
+                                        locale=loc_sig
+                                    />
+                                    <Show when=move || has_map_points.get()>
+                                        <MapLibreMap
+                                            points=map_points_sig
+                                            hover_pos=hover_map_pos
+                                            locale=loc_sig
+                                            height=300.0
+                                        />
+                                    </Show>
                                 </div>
                             }
                         })}
@@ -555,18 +601,22 @@ pub fn ActivityDetailPanel(
                                                     };
                                                     match patch_ride(&u, &payload).await {
                                                         Ok(updated) => {
-                                                            saving.set(false);
-                                                            rpe_saved.set(true);
-                                                            if let Some(ref mut d) = *detail.write() {
-                                                                d.ride = updated;
+                                                            if saving.try_set(false).is_some() {
+                                                                return;
                                                             }
+                                                            let _ = rpe_saved.try_set(true);
+                                                            let _ = detail.try_update(|d| {
+                                                                if let Some(det) = d {
+                                                                    det.ride = updated;
+                                                                }
+                                                            });
                                                             if let Some(cb) = on_changed {
                                                                 cb.run(());
                                                             }
                                                         }
                                                         Err(e) => {
-                                                            saving.set(false);
-                                                            error_msg.set(Some(e));
+                                                            let _ = saving.try_set(false);
+                                                            let _ = error_msg.try_set(Some(e));
                                                         }
                                                     }
                                                 });
@@ -590,13 +640,15 @@ pub fn ActivityDetailModal(
     locale: RwSignal<Locale>,
     on_close: Callback<()>,
     #[prop(optional)] on_changed: Option<Callback<()>>,
+    #[prop(optional)] on_deleted: Option<Callback<String>>,
     #[prop(optional)] on_navigate: Option<Callback<AppRoute>>,
 ) -> impl IntoView {
-    let _esc = window_event_listener(leptos::ev::keydown, move |ev| {
+    let esc = window_event_listener(leptos::ev::keydown, move |ev| {
         if ev.key() == "Escape" {
             on_close.run(());
         }
     });
+    on_cleanup(move || esc.remove());
 
     view! {
         <div
@@ -613,6 +665,9 @@ pub fn ActivityDetailModal(
                     locale=locale
                     on_changed=on_changed.unwrap_or_else(|| Callback::new(|_| {}))
                     on_deleted=Callback::new(move |_| {
+                        if let Some(cb) = on_deleted {
+                            cb.run(ride_uuid.get_untracked());
+                        }
                         if let Some(cb) = on_changed {
                             cb.run(());
                         }

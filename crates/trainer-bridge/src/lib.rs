@@ -75,8 +75,15 @@ pub async fn start_bridge_service_with_options(
 
     let uploader_store = store.clone();
     let uploader_notify = Arc::clone(&upload_notify);
+    let uploader_event_tx = event_tx.clone();
     tokio::spawn(async move {
-        run_uploader_loop(uploader_store, uploader_config, uploader_notify).await;
+        run_uploader_loop(
+            uploader_store,
+            uploader_config,
+            uploader_notify,
+            uploader_event_tx,
+        )
+        .await;
     });
 
     let mut engine = WorkoutEngine::new(Arc::clone(&transport), store.clone(), upload_notify)
@@ -135,13 +142,25 @@ pub async fn start_bridge_service_with_options(
                     }
                 }
                 _ = ticker.tick() => {
+                    let prev_state = engine.state();
                     let ev = engine.tick_one_second().await;
-                    *engine_state.write().await = engine.state();
+                    let cur_state = engine.state();
+                    *engine_state.write().await = cur_state;
                     *engine_latest_telemetry.write().await = Some(ev.clone());
-                    if engine.state() != WorkoutExecutionState::Idle {
+                    if cur_state != WorkoutExecutionState::Idle {
                         *engine_latest_session.write().await = engine.session_state_event();
                     }
                     let _ = engine_event_tx.send(ev);
+                    if prev_state != WorkoutExecutionState::Completed
+                        && cur_state == WorkoutExecutionState::Completed
+                        && let Some(summary) =
+                            engine.build_current_ride_summary(None, None, None, None, None)
+                    {
+                        let _ = engine_event_tx.send(BridgeEvent::RideSummaryPreview {
+                            summary: Box::new(summary),
+                            sample_count: engine.sample_count(),
+                        });
+                    }
                 }
             }
         }

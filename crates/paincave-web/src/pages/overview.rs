@@ -3,6 +3,7 @@
 use chrono::Utc;
 use leptos::prelude::*;
 use paincave_core::physiology::js_round;
+use std::collections::HashSet;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
@@ -41,34 +42,56 @@ pub fn OverviewPage(
     let error_msg = RwSignal::new(Option::<String>::None);
     let copied_mcp = RwSignal::new(false);
     let refresh_tick = RwSignal::new(0_u32);
+    let load_seq = RwSignal::new(0_u64);
+    let pending_archived_notes = RwSignal::new(HashSet::<String>::new());
 
     Effect::new(move |_| {
         let _tick = refresh_tick.get();
+        let seq = load_seq.get_untracked().wrapping_add(1);
+        load_seq.set(seq);
         let today = Utc::now().date_naive();
         let end_day = today + chrono::Duration::days(7);
         let start_s = today.format("%Y-%m-%d").to_string();
         let end_s = end_day.format("%Y-%m-%d").to_string();
         spawn_local(async move {
-            if let Ok(ov) = get_fitness_overview(42).await {
-                fitness.set(Some(ov));
+            if let Ok(ov) = get_fitness_overview(42).await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let _ = fitness.try_set(Some(ov));
             }
         });
         spawn_local(async move {
-            biometrics.set(get_biometrics(30).await);
-        });
-        spawn_local(async move {
-            if let Ok(cal) = get_calendar(&start_s, &end_s).await {
-                upcoming.set(cal.planned_sessions);
+            let b = get_biometrics(30).await;
+            if load_seq.try_get_untracked() == Some(seq) {
+                let _ = biometrics.try_set(b);
             }
         });
         spawn_local(async move {
-            if let Ok(r) = get_rides(10).await {
-                recent.set(r);
+            if let Ok(cal) = get_calendar(&start_s, &end_s).await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let _ = upcoming.try_set(cal.planned_sessions);
             }
         });
         spawn_local(async move {
-            if let Ok(n) = get_notes().await {
-                notes.set(n);
+            if let Ok(r) = get_rides(10).await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let _ = recent.try_set(r);
+            }
+        });
+        spawn_local(async move {
+            if let Ok(n) = get_notes().await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let blocked = pending_archived_notes
+                    .try_get_untracked()
+                    .unwrap_or_default();
+                let _ = notes.try_set(
+                    n.into_iter()
+                        .filter(|note| !blocked.contains(&note.id))
+                        .collect(),
+                );
             }
         });
     });
@@ -88,15 +111,15 @@ pub fn OverviewPage(
         spawn_local(async move {
             match parse_and_upload_fit_file(&file, th.as_ref()).await {
                 Ok(uuid) => {
-                    busy_msg.set(Some(format!(
+                    let _ = busy_msg.try_set(Some(format!(
                         "{} ({uuid})",
                         tr(loc_now, "overview.uploaded")
                     )));
-                    refresh_tick.update(|v| *v += 1);
+                    let _ = refresh_tick.try_update(|v| *v += 1);
                 }
                 Err(err) => {
-                    busy_msg.set(None);
-                    error_msg.set(Some(err));
+                    let _ = busy_msg.try_set(None);
+                    let _ = error_msg.try_set(Some(err));
                 }
             }
         });
@@ -335,9 +358,10 @@ pub fn OverviewPage(
                                                         on:click=move |_| {
                                                             let wid = wid.clone();
                                                             let sid = sid.clone();
+                                                            let loc_now = locale.get_untracked();
                                                             spawn_local(async move {
-                                                                if let Err(err) = launch_workout_on_trainer(wid, Some(sid), bridge, on_navigate).await {
-                                                                    error_msg.set(Some(err));
+                                                                if let Err(err) = launch_workout_on_trainer(wid, Some(sid), loc_now, bridge, on_navigate).await {
+                                                                    let _ = error_msg.try_set(Some(err));
                                                                 }
                                                             });
                                                         }
@@ -447,9 +471,27 @@ pub fn OverviewPage(
                                             class="pc-btn pc-btn-sm"
                                             on:click=move |_| {
                                                 let nid = nid.clone();
+                                                pending_archived_notes.update(|set| {
+                                                    set.insert(nid.clone());
+                                                });
+                                                notes.update(|list| list.retain(|item| item.id != nid));
                                                 spawn_local(async move {
-                                                    if archive_note(&nid).await.is_ok() {
-                                                        refresh_tick.update(|v| *v += 1);
+                                                    match archive_note(&nid).await {
+                                                        Ok(()) => {
+                                                            let _ = pending_archived_notes.try_update(|set| {
+                                                                set.remove(&nid);
+                                                            });
+                                                            if pending_archived_notes.try_get_untracked().is_some_and(|s| s.is_empty()) {
+                                                                let _ = refresh_tick.try_update(|v| *v += 1);
+                                                            }
+                                                        }
+                                                        Err(e) => {
+                                                            let _ = pending_archived_notes.try_update(|set| {
+                                                                set.remove(&nid);
+                                                            });
+                                                            let _ = error_msg.try_set(Some(e));
+                                                            let _ = refresh_tick.try_update(|v| *v += 1);
+                                                        }
                                                     }
                                                 });
                                             }
@@ -476,7 +518,7 @@ pub fn OverviewPage(
                             let u = mcp_url();
                             spawn_local(async move {
                                 if copy_to_clipboard(&u).await.is_ok() {
-                                    copied_mcp.set(true);
+                                    let _ = copied_mcp.try_set(true);
                                 }
                             });
                         }
@@ -504,6 +546,9 @@ pub fn OverviewPage(
                     ride_uuid=uuid_sig
                     locale=locale
                     on_close=Callback::new(move |_| selected_ride_uuid.set(None))
+                    on_deleted=Callback::new(move |deleted_uuid: String| {
+                        recent.update(|list| list.retain(|r| r.ride_uuid != deleted_uuid));
+                    })
                     on_changed=Callback::new(move |_| refresh_tick.update(|v| *v += 1))
                     on_navigate=on_navigate
                 />

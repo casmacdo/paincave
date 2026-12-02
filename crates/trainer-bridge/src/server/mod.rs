@@ -36,6 +36,7 @@ struct HealthResponse {
     hr: crate::protocol::SensorConnectionState,
     workout_state: WorkoutExecutionState,
     pending_uploads: usize,
+    last_upload_error: Option<String>,
     unfinished_rides: Vec<RecoveredRideSummary>,
 }
 
@@ -85,6 +86,7 @@ async fn health_handler(State(state): State<BridgeServerState>) -> Json<HealthRe
     let (_, sensors): (_, SensorStatus) = state.transport.read_sample().await;
     let workout_state = *state.current_state.read().await;
     let pending_uploads = state.store.pending_upload_count().unwrap_or(0);
+    let last_upload_error = state.store.latest_upload_error().ok().flatten();
     let unfinished_rides = state
         .store
         .detect_unfinished_rides()
@@ -106,6 +108,7 @@ async fn health_handler(State(state): State<BridgeServerState>) -> Json<HealthRe
         hr: sensors.hr,
         workout_state,
         pending_uploads,
+        last_upload_error,
         unfinished_rides,
     })
 }

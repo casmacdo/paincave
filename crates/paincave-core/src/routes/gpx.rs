@@ -289,7 +289,28 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
         return Err("GPX file contains fewer than 2 valid track points".to_string());
     }
 
-    analyze_route_points(&raw_points, &resolved_name, 900)
+    let analyzed = analyze_route_points(&raw_points, &resolved_name, 900)?;
+    Ok(analyzed)
+}
+
+/// Extract and re-analyze a contiguous slice `[start_idx..=end_idx]` of route points.
+pub fn trim_route_points(
+    points: &[RoutePoint],
+    start_idx: usize,
+    end_idx: usize,
+    name: &str,
+) -> Result<AnalyzedRoute, String> {
+    if points.len() < 2 {
+        return Err("Route must contain at least 2 points".to_string());
+    }
+    if start_idx >= end_idx || end_idx >= points.len() {
+        return Err("Invalid trim bounds for route".to_string());
+    }
+    let sliced = &points[start_idx..=end_idx];
+    if sliced.len() < 2 {
+        return Err("Trimmed route must contain at least 2 points".to_string());
+    }
+    analyze_route_points(sliced, name, 900)
 }
 
 pub fn extract_route_from_samples(
@@ -312,7 +333,76 @@ pub fn extract_route_from_samples(
     if raw_points.len() < 2 {
         return Err("Ride FIT file does not contain a GPS track".to_string());
     }
-    analyze_route_points(&raw_points, name, 900)
+    let analyzed = analyze_route_points(&raw_points, name, 900)?;
+    Ok(analyzed)
+}
+
+pub fn mont_royal_circuit_preset() -> BuiltInRoutePreset {
+    // Public Parc du Mont-Royal / Grand Prix Cycliste de Montréal landmark loop:
+    // Avenue du Parc -> Voie Camillien-Houde -> Chemin Remembrance -> Côte-des-Neiges
+    // -> Boul. Édouard-Montpetit -> Côte-Sainte-Catherine -> Avenue du Parc.
+    let anchors: [(f64, f64, f64); 15] = [
+        (45.5142, -73.5882, 72.0),  // Avenue du Parc / Parc Jeanne-Mance base
+        (45.5125, -73.5892, 85.0),  // Approach to Camillien-Houde
+        (45.5091, -73.5911, 118.0), // Voie Camillien-Houde lower switchback
+        (45.5065, -73.5924, 168.0), // Voie Camillien-Houde mid climb
+        (45.5042, -73.5934, 212.0), // Belvédère Camillien-Houde crest
+        (45.5018, -73.5964, 198.0), // Ridge transition onto Remembrance
+        (45.5005, -73.5996, 174.0), // Chemin Remembrance
+        (45.4995, -73.6062, 132.0), // Descent toward Côte-des-Neiges
+        (45.4995, -73.6115, 96.0),  // Chemin de la Côte-des-Neiges
+        (45.5040, -73.6152, 84.0),  // Turn north onto Édouard-Montpetit
+        (45.5102, -73.6130, 88.0),  // Édouard-Montpetit / Vincent-d'Indy rise
+        (45.5150, -73.6085, 86.0),  // Chemin de la Côte-Sainte-Catherine
+        (45.5174, -73.6012, 78.0),  // Outremont false flat
+        (45.5162, -73.5935, 74.0),  // Return via Laurier / Parc approach
+        (45.5142, -73.5882, 72.0),  // Close loop on Avenue du Parc
+    ];
+    let mut points = Vec::with_capacity(anchors.len() * 6);
+    for pair in anchors.windows(2) {
+        let steps = 6_usize;
+        for s in 0..steps {
+            let t = (s as f64) / (steps as f64);
+            points.push(RoutePoint {
+                lat_deg: pair[0].0 + (pair[1].0 - pair[0].0) * t,
+                lon_deg: pair[0].1 + (pair[1].1 - pair[0].1) * t,
+                elevation_m: pair[0].2 + (pair[1].2 - pair[0].2) * t,
+            });
+        }
+    }
+    if let Some(last) = anchors.last() {
+        points.push(RoutePoint {
+            lat_deg: last.0,
+            lon_deg: last.1,
+            elevation_m: last.2,
+        });
+    }
+    let analyzed = analyze_route_points(&points, "Mont-Royal Circuit (Montréal)", 900)
+        .unwrap_or_else(|_| AnalyzedRoute {
+            name: "Mont-Royal Circuit (Montréal)".to_string(),
+            points,
+            distance_m: 8_200.0,
+            total_ascent_m: 150.0,
+            total_descent_m: 150.0,
+            max_grade_pct: 8.5,
+            min_elevation_m: 72.0,
+            max_elevation_m: 212.0,
+        });
+    BuiltInRoutePreset {
+        id: "preset-mont-royal-loop".to_string(),
+        description:
+            "Public Parc du Mont-Royal looping circuit via Voie Camillien-Houde & Chemin Remembrance."
+                .to_string(),
+        loop_route: true,
+        name: analyzed.name,
+        points: analyzed.points,
+        distance_m: analyzed.distance_m,
+        total_ascent_m: analyzed.total_ascent_m,
+        total_descent_m: analyzed.total_descent_m,
+        max_grade_pct: analyzed.max_grade_pct,
+        min_elevation_m: analyzed.min_elevation_m,
+        max_elevation_m: analyzed.max_elevation_m,
+    }
 }
 
 fn build_oval_preset(
@@ -501,7 +591,31 @@ pub fn built_in_route_presets() -> Vec<BuiltInRoutePreset> {
 }
 
 pub fn get_built_in_route_preset(id: &str) -> Option<BuiltInRoutePreset> {
+    if id == "preset-mont-royal-loop" {
+        return Some(mont_royal_circuit_preset());
+    }
     built_in_route_presets()
         .into_iter()
         .find(|preset| preset.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mont_royal_preset_and_trim_route_points_work() -> Result<(), String> {
+        let mr = mont_royal_circuit_preset();
+        assert_eq!(mr.id, "preset-mont-royal-loop");
+        assert!(mr.loop_route);
+        assert!(mr.distance_m > 5000.0);
+        assert!(mr.total_ascent_m > 100.0);
+        assert!(mr.points.len() > 20);
+
+        let trimmed = trim_route_points(&mr.points, 5, 25, "Mont-Royal Trim")?;
+        assert_eq!(trimmed.name, "Mont-Royal Trim");
+        assert!(trimmed.distance_m > 500.0 && trimmed.distance_m < mr.distance_m);
+        assert!(trim_route_points(&mr.points, 10, 10, "Invalid").is_err());
+        Ok(())
+    }
 }

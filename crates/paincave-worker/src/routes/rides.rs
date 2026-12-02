@@ -122,12 +122,15 @@ async fn upload_ride(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
         }
     };
 
-    let res = match ingest_ride(
+    let mut res = match ingest_ride(
         rt.as_ref(),
         &summary,
         IngestRideOptions {
             user_id: auth.user_id.clone(),
             fit_bytes,
+            distance_m: summary.distance_m,
+            elevation_gain_m: summary.elevation_gain_m,
+            elevation_loss_m: summary.elevation_loss_m,
             ..Default::default()
         },
     )
@@ -143,6 +146,46 @@ async fn upload_ride(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
             return AppResponse::error(status, e);
         }
     };
+
+    if !res.idempotent && res.strava_upload_status == "pending" {
+        match summary.upload_strava {
+            Some(true) if res.fit_bytes > 0 => {
+                match upload_fit_to_strava(rt.as_ref(), &auth.user_id, &res.ride_uuid).await {
+                    Ok(Some(outcome)) => {
+                        res.strava_upload_status = outcome.status;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        rt.log_json(
+                            "warn",
+                            "Immediate Strava upload after ride ingest failed",
+                            json!({ "ride_uuid": res.ride_uuid, "error": err }),
+                        );
+                        res.strava_upload_status = "failed".to_owned();
+                    }
+                }
+            }
+            Some(false) => {
+                let now = now_iso_utc(rt.as_ref());
+                if rt
+                    .db_run(
+                        "UPDATE rides SET strava_upload_status = 'skipped', updated_at = ?
+                         WHERE ride_uuid = ? AND user_id = ?",
+                        &[
+                            SqlVal::from(now),
+                            SqlVal::from(res.ride_uuid.as_str()),
+                            SqlVal::from(auth.user_id.as_str()),
+                        ],
+                    )
+                    .await
+                    .is_ok()
+                {
+                    res.strava_upload_status = "skipped".to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
 
     let status = if res.idempotent { 200 } else { 201 };
     AppResponse::json(status, &res)

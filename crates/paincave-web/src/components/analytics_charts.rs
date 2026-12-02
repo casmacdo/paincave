@@ -1,4 +1,4 @@
-//! Interactive pure-Rust SVG charts (PMC, MMP, Weekly Bars, Ride Timeseries) with hover crosshairs.
+//! Interactive pure-Rust SVG charts (PMC, MMP, Weekly Bars, Ride Timeseries) with hover crosshairs & drag-range stats.
 
 use leptos::prelude::*;
 use paincave_core::physiology::js_round;
@@ -6,7 +6,8 @@ use wasm_bindgen::JsCast;
 
 use crate::api::{DailyPmcRow, MmpRow, RideTimeseriesPoint, WeeklyRollupRow};
 use crate::chart_math::{
-    MmpInputPoint, PmcInputPoint, build_mmp_svg_path, build_pmc_svg, find_nearest_x_index,
+    MmpInputPoint, PmcInputPoint, build_mmp_svg_path, build_pmc_svg, compute_mmp_range_stats,
+    compute_pmc_range_stats, compute_timeseries_range_stats, find_nearest_x_index,
     format_mmp_duration, tsb_form_label,
 };
 use crate::i18n::{Locale, tr};
@@ -42,9 +43,12 @@ pub fn PmcChart(
     let show_tsb = RwSignal::new(true);
     let hover_idx = RwSignal::new(Option::<usize>::None);
     let pinned_idx = RwSignal::new(Option::<usize>::None);
+    let drag_start = RwSignal::new(Option::<usize>::None);
+    let drag_cur = RwSignal::new(Option::<usize>::None);
+    let range_sel = RwSignal::new(Option::<(usize, usize)>::None);
 
-    let geom = Memo::new(move |_| {
-        let input: Vec<PmcInputPoint> = points
+    let inputs_memo = Memo::new(move |_| {
+        points
             .get()
             .into_iter()
             .map(|r| PmcInputPoint {
@@ -54,11 +58,19 @@ pub fn PmcChart(
                 atl: r.atl,
                 tsb: r.tsb,
             })
-            .collect();
-        build_pmc_svg(&input)
+            .collect::<Vec<_>>()
     });
+    let geom = Memo::new(move |_| build_pmc_svg(&inputs_memo.get()));
 
     let active_idx = Signal::derive(move || hover_idx.get().or_else(|| pinned_idx.get()));
+    let active_range = Signal::derive(move || {
+        drag_start
+            .get()
+            .zip(drag_cur.get())
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .filter(|(a, b)| a != b)
+            .or_else(|| range_sel.get())
+    });
 
     view! {
         <div
@@ -68,11 +80,15 @@ pub fn PmcChart(
                 if ev.key() == "Escape" {
                     hover_idx.set(None);
                     pinned_idx.set(None);
+                    drag_start.set(None);
+                    drag_cur.set(None);
+                    range_sel.set(None);
                 }
             }
         >
             {move || {
                 let pts = points.get();
+                let inputs = inputs_memo.get();
                 let loc = locale.get();
                 if pts.is_empty() {
                     return view! {
@@ -81,8 +97,9 @@ pub fn PmcChart(
                 }
                 let g = geom.get();
                 let xs: Vec<f64> = g.coords.iter().map(|c| c.0).collect();
+                let xs_down = xs.clone();
                 let xs_move = xs.clone();
-                let xs_click = xs;
+                let xs_up = xs;
 
                 let y_of = |v: f64| -> f64 { 14.0 + ((g.max_val - v) / g.span) * 176.0 };
                 let mid_val = g.max_val - g.span * 0.5;
@@ -90,13 +107,28 @@ pub fn PmcChart(
                 let mid_day = pts.get(pts.len() / 2).map(|p| p.day.clone()).unwrap_or_default();
                 let last_day = pts.last().map(|p| p.day.clone()).unwrap_or_default();
 
-                let sel_idx = active_idx.get().filter(|&i| i < pts.len() && i < g.coords.len());
+                let valid_range = active_range
+                    .get()
+                    .filter(|&(a, b)| a < b && b < pts.len() && b < g.coords.len());
+                let range_stats = valid_range
+                    .and_then(|(lo, hi)| compute_pmc_range_stats(&inputs, lo, hi));
+                let range_rect = valid_range.and_then(|(lo, hi)| {
+                    let x0 = g.coords.get(lo)?.0;
+                    let x1 = g.coords.get(hi)?.0;
+                    Some((x0.min(x1), (x1 - x0).abs().max(2.0)))
+                });
+
+                let sel_idx = if valid_range.is_none() {
+                    active_idx.get().filter(|&i| i < pts.len() && i < g.coords.len())
+                } else {
+                    None
+                };
                 let sel_pt = sel_idx.and_then(|i| pts.get(i).cloned());
                 let sel_x = sel_idx.and_then(|i| g.coords.get(i).map(|c| c.0));
 
                 view! {
                     <>
-                        <div class="pc-between" style="margin-bottom: 0.35rem; font-size: 0.78rem;">
+                        <div class="pc-between" style="margin-bottom: 0.35rem; font-size: 0.78rem; flex-wrap: wrap; gap: 0.35rem;">
                             <div class="pc-row">
                                 <button
                                     type="button"
@@ -118,7 +150,7 @@ pub fn PmcChart(
                                 >{tr(loc, "chart.tsb_legend")}</button>
                             </div>
                             <span class="pc-muted" style="font-size: 0.74rem;">
-                                {tr(loc, "chart.hover_hint")}
+                                {tr(loc, "chart.range_hint")}
                             </span>
                         </div>
 
@@ -127,19 +159,51 @@ pub fn PmcChart(
                             class="pc-svg-responsive"
                             role="img"
                             aria-label="PMC Chart"
-                            style="cursor: crosshair;"
-                            on:mousemove=move |ev| {
-                                if let Some(px) = svg_pointer_x(&ev, 760.0) {
-                                    hover_idx.set(find_nearest_x_index(&xs_move, px));
+                            style="cursor: crosshair; user-select: none; -webkit-user-select: none;"
+                            on:mousedown=move |ev| {
+                                if ev.button() == 0 && let Some(px) = svg_pointer_x(&ev, 760.0) {
+                                    let idx = find_nearest_x_index(&xs_down, px);
+                                    drag_start.set(idx);
+                                    drag_cur.set(idx);
                                 }
                             }
-                            on:mouseleave=move |_| hover_idx.set(None)
-                            on:click=move |ev| {
+                            on:mousemove=move |ev| {
                                 if let Some(px) = svg_pointer_x(&ev, 760.0) {
-                                    let next = find_nearest_x_index(&xs_click, px);
-                                    pinned_idx.update(|cur| {
-                                        *cur = if *cur == next { None } else { next };
-                                    });
+                                    let idx = find_nearest_x_index(&xs_move, px);
+                                    hover_idx.set(idx);
+                                    if drag_start.get_untracked().is_some() {
+                                        drag_cur.set(idx);
+                                    }
+                                }
+                            }
+                            on:mouseup=move |ev| {
+                                if let Some(a) = drag_start.get_untracked() {
+                                    let b = svg_pointer_x(&ev, 760.0)
+                                        .and_then(|px| find_nearest_x_index(&xs_up, px))
+                                        .or_else(|| drag_cur.get_untracked())
+                                        .unwrap_or(a);
+                                    drag_start.set(None);
+                                    drag_cur.set(None);
+                                    if a != b {
+                                        pinned_idx.set(None);
+                                        range_sel.set(Some((a.min(b), a.max(b))));
+                                    } else {
+                                        range_sel.set(None);
+                                        pinned_idx.update(|cur| {
+                                            *cur = if *cur == Some(a) { None } else { Some(a) };
+                                        });
+                                    }
+                                }
+                            }
+                            on:mouseleave=move |_| {
+                                hover_idx.set(None);
+                                if let (Some(a), Some(b)) = (drag_start.get_untracked(), drag_cur.get_untracked()) {
+                                    drag_start.set(None);
+                                    drag_cur.set(None);
+                                    if a != b {
+                                        pinned_idx.set(None);
+                                        range_sel.set(Some((a.min(b), a.max(b))));
+                                    }
                                 }
                             }
                         >
@@ -160,6 +224,22 @@ pub fn PmcChart(
                             <text x="36" y="205" font-size="10" fill="var(--pc-chart-axis)">{first_day}</text>
                             <text x="372" y="205" font-size="10" fill="var(--pc-chart-axis)">{mid_day}</text>
                             <text x="688" y="205" font-size="10" fill="var(--pc-chart-axis)">{last_day}</text>
+
+                            {range_rect.map(|(rx, rw)| view! {
+                                <>
+                                    <rect
+                                        x=format!("{rx:.1}")
+                                        y="14"
+                                        width=format!("{rw:.1}")
+                                        height="176"
+                                        fill="rgba(45, 106, 79, 0.14)"
+                                        stroke="rgba(45, 106, 79, 0.45)"
+                                        stroke-width="1"
+                                    />
+                                    <line x1=format!("{rx:.1}") y1="14" x2=format!("{rx:.1}") y2="190" stroke="var(--pc-accent)" stroke-width="1.5" />
+                                    <line x1=format!("{:.1}", rx + rw) y1="14" x2=format!("{:.1}", rx + rw) y2="190" stroke="var(--pc-accent)" stroke-width="1.5" />
+                                </>
+                            })}
 
                             {show_tsb.get().then(|| view! {
                                 <path d=g.tsb_path fill="none" stroke="#387556" stroke-width="1.8" />
@@ -196,34 +276,50 @@ pub fn PmcChart(
                         </svg>
 
                         <div class="pc-hover-bar">
-                            {match sel_pt {
-                                Some(p) => {
-                                    let (form_lbl, form_cls) = tsb_form_label(p.tsb, loc);
-                                    view! {
-                                        <div class="pc-row">
-                                            <strong>{p.day}</strong>
-                                            <span class="pc-pill">{format!("TSS {:.0}", p.total_tss)}</span>
-                                            <span>{format!("CTL {:.1}", p.ctl)}</span>
-                                            <span>{format!("ATL {:.1}", p.atl)}</span>
-                                            <span>{format!("TSB {:+.1}", p.tsb)}</span>
-                                            <span class=form_cls>{form_lbl}</span>
-                                            <span class="pc-muted">{format!("{} {:+.1}", tr(loc, "chart.ramp"), p.ramp_rate_7d)}</span>
-                                        </div>
-                                        {pinned_idx.get().map(|_| view! {
-                                            <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| pinned_idx.set(None)>{tr(loc, "chart.unpin")}</button>
-                                        })}
-                                    }.into_any()
-                                }
-                                None => {
-                                    let latest = pts.last().cloned();
-                                    view! {
-                                        <span class="pc-muted">
-                                            {latest.map_or_else(
-                                                || tr(loc, "chart.hover_hint").to_owned(),
-                                                |l| format!("{} ({}) · CTL {:.1} · ATL {:.1} · TSB {:+.1}", tr(loc, "chart.latest"), l.day, l.ctl, l.atl, l.tsb)
-                                            )}
+                            {if let Some(st) = range_stats {
+                                view! {
+                                    <div class="pc-row" style="flex-wrap: wrap;">
+                                        <span class="pc-pill pc-pill-green">
+                                            {format!("{} → {} ({} {})", st.start_day, st.end_day, st.days, tr(loc, "trends.day_suffix"))}
                                         </span>
-                                    }.into_any()
+                                        <span class="pc-pill">{format!("Total {:.0} TSS ({:.1}/{})", st.total_tss, st.avg_tss, tr(loc, "trends.day_suffix"))}</span>
+                                        <span>{format!("CTL {:.1} → {:.1} ({:+.1})", st.start_ctl, st.end_ctl, st.delta_ctl)}</span>
+                                        <span class="pc-muted">{format!("{} {:+.1}/{}", tr(loc, "chart.ramp"), st.ramp_per_wk, tr(loc, "chart.week_short"))}</span>
+                                        <span class="pc-muted">{format!("ATL {:.1} (max {:.1})", st.avg_atl, st.max_atl)}</span>
+                                        <span class="pc-muted">{format!("TSB {:.1}..{:.1}", st.min_tsb, st.max_tsb)}</span>
+                                    </div>
+                                    <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| range_sel.set(None)>{tr(loc, "common.clear")}</button>
+                                }.into_any()
+                            } else {
+                                match sel_pt {
+                                    Some(p) => {
+                                        let (form_lbl, form_cls) = tsb_form_label(p.tsb, loc);
+                                        view! {
+                                            <div class="pc-row">
+                                                <strong>{p.day}</strong>
+                                                <span class="pc-pill">{format!("TSS {:.0}", p.total_tss)}</span>
+                                                <span>{format!("CTL {:.1}", p.ctl)}</span>
+                                                <span>{format!("ATL {:.1}", p.atl)}</span>
+                                                <span>{format!("TSB {:+.1}", p.tsb)}</span>
+                                                <span class=form_cls>{form_lbl}</span>
+                                                <span class="pc-muted">{format!("{} {:+.1}", tr(loc, "chart.ramp"), p.ramp_rate_7d)}</span>
+                                            </div>
+                                            {pinned_idx.get().map(|_| view! {
+                                                <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| pinned_idx.set(None)>{tr(loc, "chart.unpin")}</button>
+                                            })}
+                                        }.into_any()
+                                    }
+                                    None => {
+                                        let latest = pts.last().cloned();
+                                        view! {
+                                            <span class="pc-muted">
+                                                {latest.map_or_else(
+                                                    || tr(loc, "chart.range_hint").to_owned(),
+                                                    |l| format!("{} ({}) · CTL {:.1} · ATL {:.1} · TSB {:+.1}", tr(loc, "chart.latest"), l.day, l.ctl, l.atl, l.tsb)
+                                                )}
+                                            </span>
+                                        }.into_any()
+                                    }
                                 }
                             }}
                         </div>
@@ -242,7 +338,19 @@ pub fn MmpChart(
 ) -> impl IntoView {
     let hover_idx = RwSignal::new(Option::<usize>::None);
     let pinned_idx = RwSignal::new(Option::<usize>::None);
+    let drag_start = RwSignal::new(Option::<usize>::None);
+    let drag_cur = RwSignal::new(Option::<usize>::None);
+    let range_sel = RwSignal::new(Option::<(usize, usize)>::None);
+
     let active_idx = Signal::derive(move || hover_idx.get().or_else(|| pinned_idx.get()));
+    let active_range = Signal::derive(move || {
+        drag_start
+            .get()
+            .zip(drag_cur.get())
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .filter(|(a, b)| a != b)
+            .or_else(|| range_sel.get())
+    });
 
     view! {
         <div
@@ -252,12 +360,15 @@ pub fn MmpChart(
                 if ev.key() == "Escape" {
                     hover_idx.set(None);
                     pinned_idx.set(None);
+                    drag_start.set(None);
+                    drag_cur.set(None);
+                    range_sel.set(None);
                 }
             }
         >
             {move || {
-                let p42 = mmp_42d.get();
-                let p90 = mmp_90d.get();
+                let p42: Vec<MmpRow> = mmp_42d.get().into_iter().filter(|m| m.watts > 0.0).collect();
+                let p90: Vec<MmpRow> = mmp_90d.get().into_iter().filter(|m| m.watts > 0.0).collect();
                 let loc = locale.get();
                 if p42.is_empty() && p90.is_empty() {
                     return view! {
@@ -279,12 +390,15 @@ pub fn MmpChart(
                         })
                         .collect()
                 };
-                let c42 = build_mmp_svg_path(&to_inputs(&p42), max_w);
-                let c90 = build_mmp_svg_path(&to_inputs(&p90), max_w);
+                let in_42 = to_inputs(&p42);
+                let in_90 = to_inputs(&p90);
+                let c42 = build_mmp_svg_path(&in_42, max_w);
+                let c90 = build_mmp_svg_path(&in_90, max_w);
                 let ref_coords = if !c42.is_empty() { c42.clone() } else { c90.clone() };
                 let xs: Vec<f64> = ref_coords.iter().map(|c| c.0).collect();
+                let xs_down = xs.clone();
                 let xs_move = xs.clone();
-                let xs_click = xs;
+                let xs_up = xs;
 
                 let to_path = |coords: &[(f64, f64, MmpInputPoint)]| -> String {
                     coords
@@ -297,7 +411,24 @@ pub fn MmpChart(
 
                 let path_42 = to_path(&c42);
                 let path_90 = to_path(&c90);
-                let sel_idx = active_idx.get().filter(|&i| i < ref_coords.len());
+
+                let valid_range = active_range.get().filter(|&(a, b)| a < b && b < ref_coords.len());
+                let range_stats = valid_range.and_then(|(lo, hi)| {
+                    let d0 = ref_coords.get(lo)?.2.duration_s;
+                    let d1 = ref_coords.get(hi)?.2.duration_s;
+                    compute_mmp_range_stats(&in_42, &in_90, d0, d1)
+                });
+                let range_rect = valid_range.and_then(|(lo, hi)| {
+                    let x0 = ref_coords.get(lo)?.0;
+                    let x1 = ref_coords.get(hi)?.0;
+                    Some((x0.min(x1), (x1 - x0).abs().max(2.0)))
+                });
+
+                let sel_idx = if valid_range.is_none() {
+                    active_idx.get().filter(|&i| i < ref_coords.len())
+                } else {
+                    None
+                };
                 let sel_x = sel_idx.and_then(|i| ref_coords.get(i).map(|c| c.0));
                 let sel_dur = sel_idx.and_then(|i| ref_coords.get(i).map(|c| c.2.duration_s));
                 let pt42 = sel_dur.and_then(|d| c42.iter().find(|c| c.2.duration_s == d).cloned());
@@ -317,19 +448,51 @@ pub fn MmpChart(
                             class="pc-svg-responsive"
                             role="img"
                             aria-label="MMP Curve"
-                            style="cursor: crosshair;"
-                            on:mousemove=move |ev| {
-                                if let Some(px) = svg_pointer_x(&ev, 560.0) {
-                                    hover_idx.set(find_nearest_x_index(&xs_move, px));
+                            style="cursor: crosshair; user-select: none; -webkit-user-select: none;"
+                            on:mousedown=move |ev| {
+                                if ev.button() == 0 && let Some(px) = svg_pointer_x(&ev, 560.0) {
+                                    let idx = find_nearest_x_index(&xs_down, px);
+                                    drag_start.set(idx);
+                                    drag_cur.set(idx);
                                 }
                             }
-                            on:mouseleave=move |_| hover_idx.set(None)
-                            on:click=move |ev| {
+                            on:mousemove=move |ev| {
                                 if let Some(px) = svg_pointer_x(&ev, 560.0) {
-                                    let next = find_nearest_x_index(&xs_click, px);
-                                    pinned_idx.update(|cur| {
-                                        *cur = if *cur == next { None } else { next };
-                                    });
+                                    let idx = find_nearest_x_index(&xs_move, px);
+                                    hover_idx.set(idx);
+                                    if drag_start.get_untracked().is_some() {
+                                        drag_cur.set(idx);
+                                    }
+                                }
+                            }
+                            on:mouseup=move |ev| {
+                                if let Some(a) = drag_start.get_untracked() {
+                                    let b = svg_pointer_x(&ev, 560.0)
+                                        .and_then(|px| find_nearest_x_index(&xs_up, px))
+                                        .or_else(|| drag_cur.get_untracked())
+                                        .unwrap_or(a);
+                                    drag_start.set(None);
+                                    drag_cur.set(None);
+                                    if a != b {
+                                        pinned_idx.set(None);
+                                        range_sel.set(Some((a.min(b), a.max(b))));
+                                    } else {
+                                        range_sel.set(None);
+                                        pinned_idx.update(|cur| {
+                                            *cur = if *cur == Some(a) { None } else { Some(a) };
+                                        });
+                                    }
+                                }
+                            }
+                            on:mouseleave=move |_| {
+                                hover_idx.set(None);
+                                if let (Some(a), Some(b)) = (drag_start.get_untracked(), drag_cur.get_untracked()) {
+                                    drag_start.set(None);
+                                    drag_cur.set(None);
+                                    if a != b {
+                                        pinned_idx.set(None);
+                                        range_sel.set(Some((a.min(b), a.max(b))));
+                                    }
                                 }
                             }
                         >
@@ -338,6 +501,22 @@ pub fn MmpChart(
                             <line x1="38" y1="178" x2="544" y2="178" stroke="var(--pc-chart-zero)" stroke-width="1" />
                             <text x="4" y="18" font-size="10" fill="var(--pc-chart-axis)">{format!("{}W", js_round(max_w) as u32)}</text>
                             <text x="4" y="100" font-size="10" fill="var(--pc-chart-axis)">{format!("{}W", js_round(max_w * 0.5) as u32)}</text>
+
+                            {range_rect.map(|(rx, rw)| view! {
+                                <>
+                                    <rect
+                                        x=format!("{rx:.1}")
+                                        y="14"
+                                        width=format!("{rw:.1}")
+                                        height="164"
+                                        fill="rgba(45, 106, 79, 0.14)"
+                                        stroke="rgba(45, 106, 79, 0.45)"
+                                        stroke-width="1"
+                                    />
+                                    <line x1=format!("{rx:.1}") y1="14" x2=format!("{rx:.1}") y2="178" stroke="var(--pc-accent)" stroke-width="1.5" />
+                                    <line x1=format!("{:.1}", rx + rw) y1="14" x2=format!("{:.1}", rx + rw) y2="178" stroke="var(--pc-accent)" stroke-width="1.5" />
+                                </>
+                            })}
 
                             {(!path_90.is_empty()).then(|| view! {
                                 <path d=path_90 fill="none" stroke="#8c8273" stroke-width="1.8" stroke-dasharray="4 3" />
@@ -378,26 +557,51 @@ pub fn MmpChart(
                         </svg>
 
                         <div class="pc-hover-bar">
-                            {match sel_dur {
-                                Some(d) => {
-                                    let p42_txt = pt42.as_ref().map_or_else(|| "--".to_owned(), |(_, _, p)| {
-                                        p.w_per_kg.map_or_else(|| format!("{} W", p.watts), |wk| format!("{} W ({wk:.2} W/kg)", p.watts))
-                                    });
-                                    let p90_txt = pt90.as_ref().map_or_else(|| "--".to_owned(), |(_, _, p)| {
-                                        p.w_per_kg.map_or_else(|| format!("{} W", p.watts), |wk| format!("{} W ({wk:.2} W/kg)", p.watts))
-                                    });
-                                    view! {
-                                        <div class="pc-row">
-                                            <strong>{format_mmp_duration(d)}</strong>
-                                            <span class="pc-pill pc-pill-green">{format!("42 j: {p42_txt}")}</span>
-                                            <span class="pc-pill">{format!("90 j: {p90_txt}")}</span>
-                                        </div>
-                                        {pinned_idx.get().map(|_| view! {
-                                            <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| pinned_idx.set(None)>{tr(loc, "chart.unpin")}</button>
+                            {if let Some(st) = range_stats {
+                                view! {
+                                    <div class="pc-row" style="flex-wrap: wrap;">
+                                        <span class="pc-pill pc-pill-green">
+                                            {format!("{} – {}", format_mmp_duration(st.start_dur_s), format_mmp_duration(st.end_dur_s))}
+                                        </span>
+                                        {st.peak_42_w.zip(st.min_42_w).map(|(hi, lo)| view! {
+                                            <span>{format!("{} {}–{} W", tr(loc, "chart.mmp_42_short"), lo, hi)}</span>
                                         })}
-                                    }.into_any()
+                                        {st.peak_90_w.map(|w| view! {
+                                            <span class="pc-muted">{format!("{} max {w} W", tr(loc, "chart.mmp_90_short"))}</span>
+                                        })}
+                                        {st.best_delta_w.map(|d| {
+                                            let cls = if d >= 0 { "pc-pill pc-pill-green" } else { "pc-pill pc-pill-amber" };
+                                            view! {
+                                                <span class=cls>
+                                                    {format!("Δ {d:+} W")}
+                                                </span>
+                                            }
+                                        })}
+                                    </div>
+                                    <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| range_sel.set(None)>{tr(loc, "common.clear")}</button>
+                                }.into_any()
+                            } else {
+                                match sel_dur {
+                                    Some(d) => {
+                                        let p42_txt = pt42.as_ref().map_or_else(|| "--".to_owned(), |(_, _, p)| {
+                                            p.w_per_kg.map_or_else(|| format!("{} W", p.watts), |wk| format!("{} W ({wk:.2} W/kg)", p.watts))
+                                        });
+                                        let p90_txt = pt90.as_ref().map_or_else(|| "--".to_owned(), |(_, _, p)| {
+                                            p.w_per_kg.map_or_else(|| format!("{} W", p.watts), |wk| format!("{} W ({wk:.2} W/kg)", p.watts))
+                                        });
+                                        view! {
+                                            <div class="pc-row">
+                                                <strong>{format_mmp_duration(d)}</strong>
+                                                <span class="pc-pill pc-pill-green">{format!("{}: {p42_txt}", tr(loc, "chart.mmp_42_short"))}</span>
+                                                <span class="pc-pill">{format!("{}: {p90_txt}", tr(loc, "chart.mmp_90_short"))}</span>
+                                            </div>
+                                            {pinned_idx.get().map(|_| view! {
+                                                <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| pinned_idx.set(None)>{tr(loc, "chart.unpin")}</button>
+                                            })}
+                                        }.into_any()
+                                    }
+                                    None => view! { <span class="pc-muted">{tr(loc, "chart.range_hint")}</span> }.into_any(),
                                 }
-                                None => view! { <span class="pc-muted">{tr(loc, "chart.hover_hint")}</span> }.into_any(),
                             }}
                         </div>
                     </>
@@ -530,6 +734,7 @@ pub fn WeeklyLoadBars(
 #[component]
 pub fn RideTimeseriesChart(
     #[prop(into)] points: Signal<Vec<RideTimeseriesPoint>>,
+    #[prop(default = None)] on_hover_point: Option<Callback<Option<(f64, f64)>>>,
     #[prop(into, default = Signal::derive(|| Locale::FrCa))] locale: Signal<Locale>,
 ) -> impl IntoView {
     let show_power = RwSignal::new(true);
@@ -538,7 +743,44 @@ pub fn RideTimeseriesChart(
     let show_speed = RwSignal::new(true);
     let hover_idx = RwSignal::new(Option::<usize>::None);
     let pinned_idx = RwSignal::new(Option::<usize>::None);
+    let drag_start = RwSignal::new(Option::<usize>::None);
+    let drag_cur = RwSignal::new(Option::<usize>::None);
+    let range_sel = RwSignal::new(Option::<(usize, usize)>::None);
+
     let active_idx = Signal::derive(move || hover_idx.get().or_else(|| pinned_idx.get()));
+    let active_range = Signal::derive(move || {
+        drag_start
+            .get()
+            .zip(drag_cur.get())
+            .map(|(a, b)| (a.min(b), a.max(b)))
+            .filter(|(a, b)| a != b)
+            .or_else(|| range_sel.get())
+    });
+
+    if let Some(cb) = on_hover_point {
+        Effect::new(move |_| {
+            let pts = points.get();
+            let valid_range = active_range.get().filter(|&(a, b)| a < b && b < pts.len());
+            let pos = if valid_range.is_none() {
+                active_idx.get().and_then(|idx| {
+                    let pt = pts.get(idx)?;
+                    match (pt.lon_deg, pt.lat_deg) {
+                        (Some(lon), Some(lat))
+                            if lon.is_finite()
+                                && lat.is_finite()
+                                && !(lon == 0.0 && lat == 0.0) =>
+                        {
+                            Some((lon, lat))
+                        }
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
+            cb.run(pos);
+        });
+    }
 
     view! {
         <div
@@ -548,6 +790,9 @@ pub fn RideTimeseriesChart(
                 if ev.key() == "Escape" {
                     hover_idx.set(None);
                     pinned_idx.set(None);
+                    drag_start.set(None);
+                    drag_cur.set(None);
+                    range_sel.set(None);
                 }
             }
         >
@@ -609,9 +854,24 @@ pub fn RideTimeseriesChart(
                     }
                 }
 
+                let xs_down = xs.clone();
                 let xs_move = xs.clone();
-                let xs_click = xs;
-                let sel_idx = active_idx.get().filter(|&i| i < pts.len());
+                let xs_up = xs;
+
+                let valid_range = active_range.get().filter(|&(a, b)| a < b && b < pts.len());
+                let range_stats = valid_range
+                    .and_then(|(lo, hi)| compute_timeseries_range_stats(&pts, lo, hi));
+                let range_rect = valid_range.and_then(|(lo, hi)| {
+                    let x0 = x_of(pts.get(lo)?.t_s);
+                    let x1 = x_of(pts.get(hi)?.t_s);
+                    Some((x0.min(x1), (x1 - x0).abs().max(2.0)))
+                });
+
+                let sel_idx = if valid_range.is_none() {
+                    active_idx.get().filter(|&i| i < pts.len())
+                } else {
+                    None
+                };
                 let sel_pt = sel_idx.and_then(|i| pts.get(i).cloned());
                 let sel_x = sel_pt.as_ref().map(|p| x_of(p.t_s));
                 let mid_t = (max_t * 0.5).round() as u32;
@@ -619,7 +879,7 @@ pub fn RideTimeseriesChart(
 
                 view! {
                     <>
-                        <div class="pc-between" style="margin-bottom: 0.35rem; font-size: 0.78rem;">
+                        <div class="pc-between" style="margin-bottom: 0.35rem; font-size: 0.78rem; flex-wrap: wrap; gap: 0.35rem;">
                             <div class="pc-row">
                                 {has_w.then(|| view! {
                                     <button
@@ -654,26 +914,58 @@ pub fn RideTimeseriesChart(
                                     >{tr(loc, "common.speed")}</button>
                                 })}
                             </div>
-                            <span class="pc-muted" style="font-size: 0.74rem;">{tr(loc, "chart.hover_hint")}</span>
+                            <span class="pc-muted" style="font-size: 0.74rem;">{tr(loc, "chart.range_hint")}</span>
                         </div>
                         <svg
                             viewBox="0 0 760 190"
                             class="pc-svg-responsive"
                             role="img"
                             aria-label="Activity Timeseries"
-                            style="cursor: crosshair;"
-                            on:mousemove=move |ev| {
-                                if let Some(px) = svg_pointer_x(&ev, 760.0) {
-                                    hover_idx.set(find_nearest_x_index(&xs_move, px));
+                            style="cursor: crosshair; user-select: none; -webkit-user-select: none;"
+                            on:mousedown=move |ev| {
+                                if ev.button() == 0 && let Some(px) = svg_pointer_x(&ev, 760.0) {
+                                    let idx = find_nearest_x_index(&xs_down, px);
+                                    drag_start.set(idx);
+                                    drag_cur.set(idx);
                                 }
                             }
-                            on:mouseleave=move |_| hover_idx.set(None)
-                            on:click=move |ev| {
+                            on:mousemove=move |ev| {
                                 if let Some(px) = svg_pointer_x(&ev, 760.0) {
-                                    let next = find_nearest_x_index(&xs_click, px);
-                                    pinned_idx.update(|cur| {
-                                        *cur = if *cur == next { None } else { next };
-                                    });
+                                    let idx = find_nearest_x_index(&xs_move, px);
+                                    hover_idx.set(idx);
+                                    if drag_start.get_untracked().is_some() {
+                                        drag_cur.set(idx);
+                                    }
+                                }
+                            }
+                            on:mouseup=move |ev| {
+                                if let Some(a) = drag_start.get_untracked() {
+                                    let b = svg_pointer_x(&ev, 760.0)
+                                        .and_then(|px| find_nearest_x_index(&xs_up, px))
+                                        .or_else(|| drag_cur.get_untracked())
+                                        .unwrap_or(a);
+                                    drag_start.set(None);
+                                    drag_cur.set(None);
+                                    if a != b {
+                                        pinned_idx.set(None);
+                                        range_sel.set(Some((a.min(b), a.max(b))));
+                                    } else {
+                                        range_sel.set(None);
+                                        pinned_idx.update(|cur| {
+                                            *cur = if *cur == Some(a) { None } else { Some(a) };
+                                        });
+                                    }
+                                }
+                            }
+                            on:mouseleave=move |_| {
+                                hover_idx.set(None);
+                                if let (Some(a), Some(b)) = (drag_start.get_untracked(), drag_cur.get_untracked()) {
+                                    drag_start.set(None);
+                                    drag_cur.set(None);
+                                    if a != b {
+                                        pinned_idx.set(None);
+                                        range_sel.set(Some((a.min(b), a.max(b))));
+                                    }
                                 }
                             }
                         >
@@ -685,6 +977,22 @@ pub fn RideTimeseriesChart(
                             <text x="26" y="182" font-size="9.5" fill="var(--pc-chart-axis)">"0:00"</text>
                             <text x="368" y="182" font-size="9.5" fill="var(--pc-chart-axis)">{format_duration_clock(mid_t)}</text>
                             <text x="708" y="182" font-size="9.5" fill="var(--pc-chart-axis)">{format_duration_clock(end_t)}</text>
+
+                            {range_rect.map(|(rx, rw)| view! {
+                                <>
+                                    <rect
+                                        x=format!("{rx:.1}")
+                                        y="18"
+                                        width=format!("{rw:.1}")
+                                        height="147"
+                                        fill="rgba(45, 106, 79, 0.14)"
+                                        stroke="rgba(45, 106, 79, 0.45)"
+                                        stroke-width="1"
+                                    />
+                                    <line x1=format!("{rx:.1}") y1="18" x2=format!("{rx:.1}") y2="165" stroke="var(--pc-accent)" stroke-width="1.5" />
+                                    <line x1=format!("{:.1}", rx + rw) y1="18" x2=format!("{:.1}", rx + rw) y2="165" stroke="var(--pc-accent)" stroke-width="1.5" />
+                                </>
+                            })}
 
                             {(show_speed.get() && !spd_path.is_empty()).then(|| view! {
                                 <path d=spd_path fill="none" stroke="var(--pc-river)" stroke-width="1.6" stroke-opacity="0.8" />
@@ -726,20 +1034,53 @@ pub fn RideTimeseriesChart(
                             })}
                         </svg>
                         <div class="pc-hover-bar">
-                            {match sel_pt {
-                                Some(p) => view! {
-                                    <div class="pc-row">
-                                        <strong>{format_duration_clock(p.t_s)}</strong>
-                                        {p.watts.map(|w| view! { <span class="pc-pill pc-pill-green">{format!("{:.0} W", w)}</span> })}
-                                        {p.hr_bpm.map(|hr| view! { <span class="pc-pill pc-pill-red">{format!("{:.0} bpm", hr)}</span> })}
-                                        {p.cadence_rpm.map(|c| view! { <span class="pc-pill pc-pill-amber">{format!("{:.0} rpm", c)}</span> })}
-                                        {p.speed_kph.map(|s| view! { <span class="pc-pill pc-pill-blue">{format!("{s:.1} km/h")}</span> })}
+                            {if let Some(st) = range_stats {
+                                view! {
+                                    <div class="pc-row" style="flex-wrap: wrap;">
+                                        <span class="pc-pill pc-pill-green">
+                                            {format!("{} – {} ({})", format_duration_clock(st.start_s), format_duration_clock(st.end_s), format_duration_clock(st.duration_s))}
+                                        </span>
+                                        {st.avg_watts.map(|aw| view! {
+                                            <span class="pc-pill">
+                                                {format!(
+                                                    "{} {:.0} W{}{}",
+                                                    tr(loc, "chart.avg_short"),
+                                                    aw,
+                                                    st.np_watts.map_or_else(String::new, |np| format!(" · NP {np:.0} W")),
+                                                    st.max_watts.map_or_else(String::new, |mx| format!(" · max {mx:.0} W")),
+                                                )}
+                                            </span>
+                                        })}
+                                        {st.work_kj.map(|kj| view! { <span class="pc-muted">{format!("{kj:.0} kJ")}</span> })}
+                                        {st.avg_hr.map(|hr| view! {
+                                            <span class="pc-pill pc-pill-red">
+                                                {format!("{hr:.0}{} bpm", st.max_hr.map_or_else(String::new, |mx| format!(" / {mx:.0}")))}
+                                            </span>
+                                        })}
+                                        {st.avg_cadence.map(|c| view! { <span class="pc-pill pc-pill-amber">{format!("{c:.0} rpm")}</span> })}
+                                        {st.avg_speed_kph.map(|s| view! { <span class="pc-pill pc-pill-blue">{format!("{s:.1} km/h")}</span> })}
+                                        {st.distance_m.filter(|d| *d > 10.0).map(|d| view! { <span class="pc-muted">{format!("{:.2} km", d / 1000.0)}</span> })}
+                                        {st.elevation_gain_m.filter(|e| *e >= 1.0).map(|e| view! { <span class="pc-muted">{format!("+{e:.0} m")}</span> })}
+                                        {st.ef.map(|ef| view! { <span class="pc-muted">{format!("EF {ef:.2}")}</span> })}
                                     </div>
-                                    {pinned_idx.get().map(|_| view! {
-                                        <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| pinned_idx.set(None)>{tr(loc, "chart.unpin")}</button>
-                                    })}
-                                }.into_any(),
-                                None => view! { <span class="pc-muted">{tr(loc, "chart.hover_hint")}</span> }.into_any(),
+                                    <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| range_sel.set(None)>{tr(loc, "common.clear")}</button>
+                                }.into_any()
+                            } else {
+                                match sel_pt {
+                                    Some(p) => view! {
+                                        <div class="pc-row">
+                                            <strong>{format_duration_clock(p.t_s)}</strong>
+                                            {p.watts.map(|w| view! { <span class="pc-pill pc-pill-green">{format!("{:.0} W", w)}</span> })}
+                                            {p.hr_bpm.map(|hr| view! { <span class="pc-pill pc-pill-red">{format!("{:.0} bpm", hr)}</span> })}
+                                            {p.cadence_rpm.map(|c| view! { <span class="pc-pill pc-pill-amber">{format!("{:.0} rpm", c)}</span> })}
+                                            {p.speed_kph.map(|s| view! { <span class="pc-pill pc-pill-blue">{format!("{s:.1} km/h")}</span> })}
+                                        </div>
+                                        {pinned_idx.get().map(|_| view! {
+                                            <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| pinned_idx.set(None)>{tr(loc, "chart.unpin")}</button>
+                                        })}
+                                    }.into_any(),
+                                    None => view! { <span class="pc-muted">{tr(loc, "chart.range_hint")}</span> }.into_any(),
+                                }
                             }}
                         </div>
                     </>

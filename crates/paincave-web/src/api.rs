@@ -423,6 +423,7 @@ pub struct RideRecord {
     pub feel: Option<u8>,
     pub notes: String,
     pub strava_upload_status: String,
+    pub strava_error: Option<String>,
 }
 
 impl RideRecord {
@@ -610,7 +611,24 @@ pub struct RouteRecord {
     pub point_count: usize,
     pub loop_route: bool,
     pub is_preset: bool,
+    pub is_default: bool,
     pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateRoutePayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trim_start_idx: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trim_end_idx: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save_as_copy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_default: Option<bool>,
 }
 
 impl RouteRecord {
@@ -762,14 +780,14 @@ pub mod client {
     use super::*;
     use js_sys::{Array, Uint8Array};
     use serde::de::DeserializeOwned;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
-        Blob, BlobPropertyBag, FormData, Headers, HtmlAnchorElement, Request, RequestCredentials,
-        RequestInit, Response, Url,
+        Blob, BlobPropertyBag, FormData, Headers, HtmlAnchorElement, Request, RequestCache,
+        RequestCredentials, RequestInit, Response, Url,
     };
 
     const API_GET_CACHE_TTL_MS: f64 = 15_000.0;
@@ -777,15 +795,19 @@ pub mod client {
     thread_local! {
         static API_GET_CACHE: RefCell<HashMap<String, (f64, String)>> =
             RefCell::new(HashMap::new());
+        static API_CACHE_EPOCH: Cell<u64> = const { Cell::new(0) };
     }
 
     fn cacheable_api_get(url: &str) -> bool {
         url.starts_with("/api/fitness/")
             || url.starts_with("/api/rides")
             || url.starts_with("/api/workouts")
-            || url.starts_with("/api/calendar")
             || url.starts_with("/api/athlete/")
             || url.starts_with("/api/routes")
+    }
+
+    fn api_cache_epoch() -> u64 {
+        API_CACHE_EPOCH.with(Cell::get)
     }
 
     fn get_cached_api_text(url: &str) -> Option<String> {
@@ -810,7 +832,8 @@ pub mod client {
         });
     }
 
-    fn clear_api_get_cache() {
+    pub fn clear_api_get_cache() {
+        API_CACHE_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
         API_GET_CACHE.with(|cache| cache.borrow_mut().clear());
     }
 
@@ -869,10 +892,15 @@ pub mod client {
         json_body: Option<&str>,
         form_body: Option<&FormData>,
     ) -> Result<(u16, String, String), String> {
+        if method != "GET" {
+            clear_api_get_cache();
+        }
+
         let win = web_sys::window().ok_or_else(|| "Browser window unavailable".to_owned())?;
         let init = RequestInit::new();
         init.set_method(method);
         init.set_credentials(RequestCredentials::SameOrigin);
+        init.set_cache(RequestCache::NoStore);
 
         if let Some(body) = json_body {
             let headers = Headers::new().map_err(|_| "Headers error".to_owned())?;
@@ -885,12 +913,12 @@ pub mod client {
             init.set_body(form.as_ref());
         }
 
-        let request = Request::new_with_str_and_init(url, &init)
-            .map_err(|e| format!("Failed to construct request: {e:?}"))?;
         let mut fetch_error = None;
         let mut resp_val = None;
-        let attempts = if method == "GET" { 3 } else { 1 };
+        let attempts = if method == "GET" { 2 } else { 1 };
         for attempt in 0..attempts {
+            let request = Request::new_with_str_and_init(url, &init)
+                .map_err(|e| format!("Failed to construct request: {e:?}"))?;
             match JsFuture::from(win.fetch_with_request(&request)).await {
                 Ok(value) => {
                     resp_val = Some(value);
@@ -937,12 +965,13 @@ pub mod client {
             return Ok(parsed);
         }
 
+        let start_epoch = api_cache_epoch();
         let (status, status_text, text) =
             fetch_raw(url, method, json_body.as_deref(), None).await?;
         if !(200..300).contains(&status) {
             return Err(extract_api_error(&text, &status_text, status));
         }
-        if method == "GET" && cacheable_api_get(url) {
+        if method == "GET" && cacheable_api_get(url) && api_cache_epoch() == start_epoch {
             set_cached_api_text(url, &text);
         }
         serde_json::from_str::<T>(&text).map_err(|e| format!("Invalid JSON from {url}: {e}"))
@@ -1230,9 +1259,28 @@ pub mod client {
         Ok(res.routes)
     }
 
+    pub async fn get_default_route() -> Result<RouteDetailResponse, String> {
+        request_json("/api/routes/default", "GET", None).await
+    }
+
     pub async fn get_route(id: &str) -> Result<RouteDetailResponse, String> {
         let url = format!("/api/routes/{}", url_encode_component(id));
         request_json(&url, "GET", None).await
+    }
+
+    pub async fn update_route(
+        id: &str,
+        payload: &UpdateRoutePayload,
+    ) -> Result<RouteDetailResponse, String> {
+        let url = format!("/api/routes/{}", url_encode_component(id));
+        let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        request_json(&url, "PATCH", Some(body)).await
+    }
+
+    pub async fn set_default_route(id: &str) -> Result<(), String> {
+        let url = format!("/api/routes/{}/default", url_encode_component(id));
+        let _: OkResponse = request_json(&url, "POST", None).await?;
+        Ok(())
     }
 
     pub async fn upload_gpx_route(

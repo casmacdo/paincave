@@ -3,8 +3,9 @@ use std::time::Duration;
 
 use chrono::Utc;
 use reqwest::multipart::{Form, Part};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast};
 
+use crate::protocol::{BridgeEvent, UploadStatus};
 use crate::storage::sqlite::SqliteStore;
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,7 @@ pub async fn process_pending_uploads_once(
     client: &reqwest::Client,
     store: &SqliteStore,
     config: &UploaderConfig,
+    event_tx: Option<&broadcast::Sender<BridgeEvent>>,
 ) -> anyhow::Result<usize> {
     if config.api_base_url.trim().is_empty() || config.bridge_token.trim().is_empty() {
         return Ok(0);
@@ -49,9 +51,28 @@ pub async fn process_pending_uploads_once(
 
         match result {
             Ok(resp) if resp.status().is_success() => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                let strava_upload_status = serde_json::from_str::<serde_json::Value>(&body)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("strava_upload_status")
+                            .and_then(|s| s.as_str())
+                            .map(ToOwned::to_owned)
+                    });
                 store.mark_uploaded(&row.ride_uuid)?;
                 uploaded += 1;
-                tracing::info!(ride_uuid = %row.ride_uuid, status = %resp.status(), "Uploaded ride to Cloudflare");
+                let pending_uploads = store.pending_upload_count().unwrap_or(0);
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(BridgeEvent::UploadStatusUpdate {
+                        ride_uuid: row.ride_uuid.clone(),
+                        upload_status: UploadStatus::Uploaded,
+                        error: None,
+                        strava_upload_status,
+                        pending_uploads,
+                    });
+                }
+                tracing::info!(ride_uuid = %row.ride_uuid, status = %status, "Uploaded ride to Cloudflare");
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -61,6 +82,16 @@ pub async fn process_pending_uploads_once(
                 let next_retry = now_unix + (backoff as i64);
                 let msg = format!("HTTP {status}: {body}");
                 store.mark_upload_retry(&row.ride_uuid, next_retry, &msg)?;
+                let pending_uploads = store.pending_upload_count().unwrap_or(1);
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(BridgeEvent::UploadStatusUpdate {
+                        ride_uuid: row.ride_uuid.clone(),
+                        upload_status: UploadStatus::Failed,
+                        error: Some(msg.clone()),
+                        strava_upload_status: None,
+                        pending_uploads,
+                    });
+                }
                 tracing::warn!(ride_uuid = %row.ride_uuid, backoff_s = backoff, error = %msg, "Upload failed, scheduled retry");
                 break;
             }
@@ -70,6 +101,16 @@ pub async fn process_pending_uploads_once(
                 let next_retry = now_unix + (backoff as i64);
                 let msg = err.to_string();
                 store.mark_upload_retry(&row.ride_uuid, next_retry, &msg)?;
+                let pending_uploads = store.pending_upload_count().unwrap_or(1);
+                if let Some(tx) = event_tx {
+                    let _ = tx.send(BridgeEvent::UploadStatusUpdate {
+                        ride_uuid: row.ride_uuid.clone(),
+                        upload_status: UploadStatus::Failed,
+                        error: Some(msg.clone()),
+                        strava_upload_status: None,
+                        pending_uploads,
+                    });
+                }
                 tracing::warn!(ride_uuid = %row.ride_uuid, backoff_s = backoff, error = %msg, "Upload network error, scheduled retry");
                 break;
             }
@@ -79,7 +120,12 @@ pub async fn process_pending_uploads_once(
     Ok(uploaded)
 }
 
-pub async fn run_uploader_loop(store: SqliteStore, config: UploaderConfig, notify: Arc<Notify>) {
+pub async fn run_uploader_loop(
+    store: SqliteStore,
+    config: UploaderConfig,
+    notify: Arc<Notify>,
+    event_tx: broadcast::Sender<BridgeEvent>,
+) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -92,7 +138,9 @@ pub async fn run_uploader_loop(store: SqliteStore, config: UploaderConfig, notif
     };
 
     loop {
-        if let Err(err) = process_pending_uploads_once(&client, &store, &config).await {
+        if let Err(err) =
+            process_pending_uploads_once(&client, &store, &config, Some(&event_tx)).await
+        {
             tracing::error!(error = %err, "Uploader pass error");
         }
         tokio::select! {

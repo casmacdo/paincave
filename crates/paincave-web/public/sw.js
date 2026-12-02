@@ -1,4 +1,4 @@
-const CACHE_NAME = "paincave-shell-v3";
+const CACHE_NAME = "paincave-shell-v4";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -19,6 +19,7 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   if (
+    url.origin !== self.location.origin ||
     event.request.method !== "GET" ||
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/mcp") ||

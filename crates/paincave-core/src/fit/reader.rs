@@ -529,6 +529,21 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
     })
 }
 
+fn valid_gps_coords(lat_opt: Option<f64>, lon_opt: Option<f64>) -> Option<(f64, f64)> {
+    let (Some(lat), Some(lon)) = (lat_opt, lon_opt) else {
+        return None;
+    };
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat == 0.0 && lon == 0.0)
+    {
+        return None;
+    }
+    Some((lat, lon))
+}
+
 pub fn downsample_records(
     samples: &[TelemetrySample],
     bucket_seconds: u32,
@@ -540,15 +555,18 @@ pub fn downsample_records(
     if bucket == 1 {
         return samples
             .iter()
-            .map(|s| DownsampledPoint {
-                t_s: s.t_s,
-                watts: s.watts,
-                hr_bpm: s.hr_bpm.map(u16::from),
-                cadence_rpm: s.cadence_rpm.map(u16::from),
-                speed_kph: s.speed_kph,
-                lat_deg: s.lat_deg,
-                lon_deg: s.lon_deg,
-                elevation_m: s.elevation_m,
+            .map(|s| {
+                let coords = valid_gps_coords(s.lat_deg, s.lon_deg);
+                DownsampledPoint {
+                    t_s: s.t_s,
+                    watts: s.watts,
+                    hr_bpm: s.hr_bpm.map(u16::from),
+                    cadence_rpm: s.cadence_rpm.map(u16::from),
+                    speed_kph: s.speed_kph,
+                    lat_deg: coords.map(|(lat, _)| lat),
+                    lon_deg: coords.map(|(_, lon)| lon),
+                    elevation_m: s.elevation_m.filter(|e| e.is_finite()),
+                }
             })
             .collect();
     }
@@ -591,13 +609,11 @@ pub fn downsample_records(
                     spd_sum += spd;
                     spd_cnt += 1;
                 }
-                if let Some(lat) = s.lat_deg {
+                if let Some((lat, lon)) = valid_gps_coords(s.lat_deg, s.lon_deg) {
                     lat_deg = Some(lat);
-                }
-                if let Some(lon) = s.lon_deg {
                     lon_deg = Some(lon);
                 }
-                if let Some(elevation) = s.elevation_m {
+                if let Some(elevation) = s.elevation_m.filter(|e| e.is_finite()) {
                     elevation_m = Some(elevation);
                 }
             }
@@ -630,4 +646,43 @@ pub fn downsample_records(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downsample_ignores_null_island_and_partial_gps_pairs() {
+        let mk = |t_s: u32, lat_deg: Option<f64>, lon_deg: Option<f64>| TelemetrySample {
+            t_s,
+            watts: Some(200),
+            hr_bpm: Some(140),
+            cadence_rpm: Some(90),
+            speed_kph: Some(30.0),
+            target_watts: None,
+            step_index: None,
+            erg_bias_pct: None,
+            synthetic_route: false,
+            lat_deg,
+            lon_deg,
+            elevation_m: Some(100.0),
+            distance_m: None,
+            grade_pct: None,
+        };
+        let samples = vec![
+            mk(0, Some(45.5), Some(-73.5)),
+            mk(1, Some(0.0), Some(0.0)),
+            mk(2, Some(45.6), None),
+        ];
+        let one_sec = downsample_records(&samples, 1);
+        assert_eq!(one_sec[0].lat_deg, Some(45.5));
+        assert_eq!(one_sec[1].lat_deg, None);
+        assert_eq!(one_sec[2].lat_deg, None);
+
+        let grouped = downsample_records(&samples, 5);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].lat_deg, Some(45.5));
+        assert_eq!(grouped[0].lon_deg, Some(-73.5));
+    }
 }

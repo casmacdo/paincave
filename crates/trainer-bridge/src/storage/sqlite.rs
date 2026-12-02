@@ -261,6 +261,25 @@ impl SqliteStore {
         )?;
         Ok(())
     }
+
+    pub fn reset_retry_timers(&self) -> anyhow::Result<usize> {
+        let conn = self.lock_conn()?;
+        let changed = conn.execute("UPDATE pending_uploads SET next_retry_at = 0", [])?;
+        Ok(changed)
+    }
+
+    pub fn latest_upload_error(&self) -> anyhow::Result<Option<String>> {
+        let conn = self.lock_conn()?;
+        conn.query_row(
+            "SELECT last_error FROM pending_uploads
+             WHERE last_error IS NOT NULL AND trim(last_error) != ''
+             ORDER BY created_at DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("loading latest upload error")
+    }
 }
 
 #[cfg(test)]

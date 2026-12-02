@@ -61,6 +61,7 @@ web-sys = { version = "0.3", features = [
   "OscillatorNode",
   "OscillatorType",
   "Request",
+  "RequestCache",
   "RequestCredentials",
   "RequestInit",
   "Response",

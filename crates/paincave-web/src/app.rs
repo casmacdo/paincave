@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::client::{get_me, get_profile};
+use crate::api::client::{clear_api_get_cache, get_me, get_profile};
 use crate::api::{AthleteThreshold, AuthState, ProfileResponse};
 use crate::auto_update::start_version_auto_reloader;
 use crate::bridge_client::wasm::BridgeHandle;
@@ -60,6 +60,7 @@ pub fn App() -> impl IntoView {
 
     let load_session = move || {
         spawn_local(async move {
+            clear_api_get_cache();
             match get_me().await {
                 Ok(st) => {
                     let authed = st.authenticated;
@@ -95,6 +96,7 @@ pub fn App() -> impl IntoView {
     });
 
     let handle_signed_out = Callback::new(move |_| {
+        clear_api_get_cache();
         auth_state.set(Some(AuthState::default()));
         profile_data.set(None);
     });
@@ -109,30 +111,29 @@ pub fn App() -> impl IntoView {
     let latest_thresholds: Signal<Option<AthleteThreshold>> =
         Signal::derive(move || profile_data.get().and_then(|p| p.latest_thresholds));
 
+    let auth_gate = Memo::new(move |_| {
+        (
+            auth_loaded.get(),
+            auth_state.get().is_some_and(|s| s.authenticated),
+        )
+    });
+
     view! {
         {move || {
-            let loc = locale.get();
-            if !auth_loaded.get() {
+            let (loaded, is_authed) = auth_gate.get();
+            if !loaded {
                 return view! {
                     <div class="pc-auth-center">
-                        <div class="pc-card">{tr(loc, "common.loading")}</div>
+                        <div class="pc-card">{move || tr(locale.get(), "common.loading")}</div>
                     </div>
                 }.into_any();
             }
 
-            let is_authed = auth_state.get().is_some_and(|s| s.authenticated);
             if !is_authed {
                 return view! {
                     <AuthScreen auth_state=auth_state.read_only() locale=locale />
                 }.into_any();
             }
-
-            let display_name = profile_data
-                .get()
-                .map(|p| p.profile.display_name)
-                .filter(|s| !s.is_empty())
-                .or_else(|| auth_state.get().and_then(|s| s.user).map(|u| u.name))
-                .unwrap_or_else(|| tr(loc, "common.athlete").to_owned());
 
             view! {
                 <div class="pc-shell">
@@ -187,7 +188,17 @@ pub fn App() -> impl IntoView {
                                         persist_locale(Locale::En);
                                     }
                                 >"EN"</button>
-                                <span class="pc-pill">{display_name}</span>
+                                <span class="pc-pill">
+                                    {move || {
+                                        let loc = locale.get();
+                                        profile_data
+                                            .get()
+                                            .map(|p| p.profile.display_name)
+                                            .filter(|s| !s.is_empty())
+                                            .or_else(|| auth_state.get().and_then(|s| s.user).map(|u| u.name))
+                                            .unwrap_or_else(|| tr(loc, "common.athlete").to_owned())
+                                    }}
+                                </span>
                             </div>
                         </div>
                     </header>
@@ -207,6 +218,7 @@ pub fn App() -> impl IntoView {
                                 <CalendarPage
                                     locale=locale
                                     indoor_trainer_enabled=indoor_trainer_enabled
+                                    latest_thresholds=latest_thresholds
                                     bridge=bridge
                                     on_navigate=navigate
                                 />

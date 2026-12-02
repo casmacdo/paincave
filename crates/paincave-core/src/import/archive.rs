@@ -519,6 +519,9 @@ pub fn build_archive_activity_item(
             }
             _ => 0.0,
         },
+        distance_m: None,
+        elevation_gain_m: None,
+        elevation_loss_m: None,
         avg_power: params.avg_power,
         np_watts: None,
         intensity_factor: None,
@@ -547,6 +550,7 @@ pub fn build_archive_activity_item(
             .chars()
             .take(2000)
             .collect(),
+        upload_strava: None,
         intervals: Vec::new(),
         peaks: Vec::new(),
     };

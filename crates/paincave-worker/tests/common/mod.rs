@@ -42,7 +42,7 @@ pub struct TestRuntime {
 }
 
 impl TestRuntime {
-    /// Construct a fresh test database with migrations `0001..0005` applied and test env defaults.
+    /// Construct a fresh test database with migrations `0001..0006` applied and test env defaults.
     pub fn new() -> Result<Rc<Self>, String> {
         let conn = Connection::open_in_memory().map_err(|e| format!("open_in_memory: {e}"))?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
@@ -58,6 +58,14 @@ impl TestRuntime {
             (
                 "0005",
                 include_str!("../../migrations/0005_multi_user_health.sql"),
+            ),
+            (
+                "0006",
+                include_str!("../../migrations/0006_query_performance_indexes.sql"),
+            ),
+            (
+                "0007",
+                include_str!("../../migrations/0007_routes_default_and_loop.sql"),
             ),
         ] {
             conn.execute_batch(sql)
