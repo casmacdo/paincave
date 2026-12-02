@@ -155,6 +155,8 @@ pub fn CalendarPage(
                 }
                 Err(e) => error_msg.set(Some(e)),
             }
+        });
+        spawn_local(async move {
             if let Ok(wkts) = get_workouts().await {
                 workouts.set(wkts);
             }

@@ -440,6 +440,10 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "chart.ramp" => ("Progression", "Ramp"),
         "chart.latest" => ("Dernier", "Latest"),
         "chart.no_mmp" => ("Aucune courbe MMP encore.", "No MMP curve points yet."),
+        "chart.no_biometrics" => (
+            "Aucune donnée biométrique disponible.",
+            "No biometrics available yet.",
+        ),
         "chart.mmp_42d" => ("Pointe 42 j", "42d Peak Power"),
         "chart.mmp_90d" => ("Meilleur 90 j", "90d Best"),
         "chart.peak" => ("Sommet :", "Peak:"),

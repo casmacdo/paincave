@@ -30,16 +30,30 @@ pub fn AnalyticsPage(
     let status_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
     let refresh_tick = RwSignal::new(0_u32);
+    let fitness_loading = RwSignal::new(true);
+    let biometrics_loading = RwSignal::new(true);
+    let rides_loading = RwSignal::new(true);
 
     Effect::new(move |_| {
         let d = days.get();
         let _tick = refresh_tick.get();
         spawn_local(async move {
             match get_fitness_overview(d).await {
-                Ok(ov) => fitness.set(Some(ov)),
-                Err(e) => error_msg.set(Some(e)),
+                Ok(ov) => {
+                    fitness.set(Some(ov));
+                    fitness_loading.set(false);
+                }
+                Err(e) => {
+                    fitness_loading.set(false);
+                    error_msg.set(Some(format!("Trends data: {e}")));
+                }
             }
+        });
+        spawn_local(async move {
             biometrics.set(get_biometrics(d).await);
+            biometrics_loading.set(false);
+        });
+        spawn_local(async move {
             if let Ok(r) = get_rides(60).await {
                 if selected_uuid.get_untracked().is_none()
                     && let Some(first) = r.first()
@@ -48,6 +62,7 @@ pub fn AnalyticsPage(
                 }
                 rides.set(r);
             }
+            rides_loading.set(false);
         });
     });
 
@@ -121,6 +136,9 @@ pub fn AnalyticsPage(
 
         <div class="pc-card pc-sec">
             <h2 class="pc-h2">{move || tr(locale.get(), "trends.pmc_title")}</h2>
+            <Show when=move || fitness_loading.get()>
+                <p class="pc-muted" style="margin: 0.5rem;">{move || tr(locale.get(), "common.loading")}</p>
+            </Show>
             <PmcChart points=pmc_sig locale=loc_sig />
         </div>
 
@@ -144,21 +162,38 @@ pub fn AnalyticsPage(
 
         {move || {
             let loc = locale.get();
-            biometrics.get().map(|b| view! {
-                <div class="pc-card pc-sec">
-                    <div class="pc-row">
-                        <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.hrv_7d"), b.summary.hrv_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} ms")))}</span>
-                        <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.rhr_7d"), b.summary.resting_hr_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} bpm")))}</span>
-                        <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.sleep_7d"), b.summary.sleep_hours_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.1} h")))}</span>
+            if biometrics_loading.get() {
+                return view! {
+                    <div class="pc-card pc-sec">
+                        <p class="pc-muted" style="margin: 0;">{tr(loc, "common.loading")}</p>
                     </div>
-                </div>
-            })
+                }.into_any();
+            }
+            match biometrics.get() {
+                Some(b) => view! {
+                    <div class="pc-card pc-sec">
+                        <div class="pc-row">
+                            <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.hrv_7d"), b.summary.hrv_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} ms")))}</span>
+                            <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.rhr_7d"), b.summary.resting_hr_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} bpm")))}</span>
+                            <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.sleep_7d"), b.summary.sleep_hours_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.1} h")))}</span>
+                        </div>
+                    </div>
+                }.into_any(),
+                None => view! {
+                    <div class="pc-card pc-sec">
+                        <p class="pc-muted" style="margin: 0;">{tr(loc, "chart.no_biometrics")}</p>
+                    </div>
+                }.into_any(),
+            }
         }}
 
         <div class="pc-grid" style="grid-template-columns: minmax(270px, 1fr) 2fr; align-items: start;">
             // Filterable Recent Completed Activities selector
             <div class="pc-card pc-stack">
                 <h2 class="pc-h2" style="margin: 0;">{move || tr(locale.get(), "trends.recent_activities")}</h2>
+                <Show when=move || rides_loading.get()>
+                    <p class="pc-muted" style="margin: 0;">{move || tr(locale.get(), "common.loading")}</p>
+                </Show>
                 <div class="pc-row">
                     {[
                         ("all", "sport.all"),

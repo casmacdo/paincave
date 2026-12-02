@@ -119,14 +119,22 @@ pub fn SettingsPage(
                     }
                 }
             }
+        });
+        spawn_local(async move {
             if let Ok(list) = get_thresholds().await {
                 thresholds.set(list);
             }
+        });
+        spawn_local(async move {
             if let Ok(bs) = get_blocks().await {
                 blocks.set(bs);
             }
+        });
+        spawn_local(async move {
             strava.set(get_strava_status().await);
             garmin.set(get_garmin_status().await);
+        });
+        spawn_local(async move {
             if let Ok(tks) = crate::api::client::list_device_tokens().await {
                 tokens.set(tks);
             }
