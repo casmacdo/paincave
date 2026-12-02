@@ -69,10 +69,11 @@ pub fn AnalyticsPage(
             .await
             {
                 rides_total.set(res.total);
-                if selected_uuid.get_untracked().is_none()
-                    && let Some(first) = res.rides.first()
-                {
-                    selected_uuid.set(Some(first.ride_uuid.clone()));
+                let selected_is_visible = selected_uuid.get_untracked().is_some_and(|selected| {
+                    res.rides.iter().any(|ride| ride.ride_uuid == selected)
+                });
+                if !selected_is_visible {
+                    selected_uuid.set(res.rides.first().map(|ride| ride.ride_uuid.clone()));
                 }
                 rides.set(res.rides);
             }
