@@ -436,6 +436,9 @@ impl RideRecord {
 #[serde(default)]
 pub struct RidesResponse {
     pub rides: Vec<RideRecord>,
+    pub total: usize,
+    pub limit: i64,
+    pub offset: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -1040,6 +1043,24 @@ pub mod client {
         let res: RidesResponse =
             request_json(&format!("/api/rides?limit={limit}"), "GET", None).await?;
         Ok(res.rides)
+    }
+
+    pub async fn get_rides_page(
+        limit: usize,
+        offset: usize,
+        sport: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<RidesResponse, String> {
+        let mut url = format!("/api/rides?limit={limit}&offset={offset}");
+        if let Some(sport) = sport.filter(|s| !s.is_empty() && *s != "all") {
+            url.push_str("&sport=");
+            url.push_str(&url_encode_component(sport));
+        }
+        if let Some(query) = query.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&q=");
+            url.push_str(&url_encode_component(query));
+        }
+        request_json(&url, "GET", None).await
     }
 
     pub async fn delete_ride(uuid: &str) -> Result<(), String> {
