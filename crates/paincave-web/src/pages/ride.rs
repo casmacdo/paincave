@@ -248,7 +248,6 @@ pub fn RidePage(
                     && auto_prompted_uuid.get_untracked().as_deref() != Some(uuid.as_str())
                 {
                     auto_prompted_uuid.set(Some(uuid.clone()));
-                    bridge.send(BridgeCommand::RequestRideSummary);
                     show_finish_modal.set(true);
                 }
             }
@@ -327,7 +326,6 @@ pub fn RidePage(
         if tel.state == WorkoutExecutionState::Running {
             bridge.send(BridgeCommand::Pause);
         }
-        bridge.send(BridgeCommand::RequestRideSummary);
         confirm_hud_discard.set(false);
         show_finish_modal.set(true);
     };
