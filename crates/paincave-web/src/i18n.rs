@@ -407,6 +407,10 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Votre fichier .FIT et vos métriques sont enregistrés localement et envoyés au nuage.",
             "Saving your .FIT file locally and uploading to PainCave Cloud.",
         ),
+        "finish.save_timeout" => (
+            "La passerelle locale n'a pas confirme l'enregistrement. Verifiez l'etat de la passerelle, puis reessayez.",
+            "The local trainer bridge did not confirm the save. Check the bridge status, then try again.",
+        ),
         "finish.uploaded_title" => (
             "Séance enregistrée et téléversée!",
             "Ride saved and uploaded!",

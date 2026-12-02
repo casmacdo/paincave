@@ -70,6 +70,7 @@ pub fn RidePage(
     let manual_res = RwSignal::new(25.0_f64);
     let sim_difficulty = RwSignal::new(100_u8);
     let ws_input = RwSignal::new(bridge.url());
+    let mode_override = RwSignal::new(Option::<WorkoutStepMode>::None);
 
     let show_finish_modal = RwSignal::new(false);
     let auto_prompted_uuid = RwSignal::new(Option::<String>::None);
@@ -83,6 +84,14 @@ pub fn RidePage(
     let avail_routes = RwSignal::new(Vec::<RouteRecord>::new());
     let quick_workout_id = RwSignal::new(String::new());
     let quick_route_id = RwSignal::new(String::new());
+
+    Effect::new(move |_| {
+        let desired = mode_override.get();
+        let applied = bridge.snapshot.get().telemetry.as_ref().map(|t| t.mode);
+        if desired.is_some() && desired == applied {
+            mode_override.set(None);
+        }
+    });
     let quick_error = RwSignal::new(Option::<String>::None);
     let routes_req_seq = RwSignal::new(0_u64);
 
@@ -1105,7 +1114,9 @@ pub fn RidePage(
                     let loc = locale.get();
                     let snap = bridge.snapshot.get();
                     let st = snap.telemetry.as_ref().map(|t| t.state);
-                    let active_mode = snap.telemetry.as_ref().map(|t| t.mode);
+                    let active_mode = mode_override
+                        .get()
+                        .or_else(|| snap.telemetry.as_ref().map(|t| t.mode));
                     let route_loaded = snap.loaded_route.is_some();
                     let has_ride = snap
                         .telemetry
@@ -1145,9 +1156,22 @@ pub fn RidePage(
                                         type="button"
                                         class=if active_mode == Some(WorkoutStepMode::Erg) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
                                         on:click=move |_| {
+                                            mode_override.set(Some(WorkoutStepMode::Erg));
                                             bridge.send(BridgeCommand::SetRouteMode {
                                                 sim_mode: false,
                                                 trainer_difficulty_pct: None,
+                                            });
+                                            let erg_target = bridge
+                                                .snapshot
+                                                .get_untracked()
+                                                .telemetry
+                                                .and_then(|t| t.target_watts)
+                                                .unwrap_or_else(|| (u32::from(ftp_sig.get()) * 65 / 100).clamp(50, 2000) as u16);
+                                            bridge.send(BridgeCommand::SetManualTarget {
+                                                mode: WorkoutStepMode::Erg,
+                                                watts: Some(erg_target),
+                                                grade_pct: None,
+                                                resistance_pct: None,
                                             });
                                         }
                                     >{tr(loc, "ride.mode_erg")}</button>
@@ -1156,6 +1180,7 @@ pub fn RidePage(
                                         class=if active_mode == Some(WorkoutStepMode::Slope) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
                                         disabled=!route_loaded
                                         on:click=move |_| {
+                                            mode_override.set(Some(WorkoutStepMode::Slope));
                                             bridge.send(BridgeCommand::SetRouteMode {
                                                 sim_mode: true,
                                                 trainer_difficulty_pct: Some(sim_difficulty.get_untracked().clamp(10, 100)),
@@ -1166,6 +1191,7 @@ pub fn RidePage(
                                         type="button"
                                         class=if active_mode == Some(WorkoutStepMode::Resistance) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
                                         on:click=move |_| {
+                                            mode_override.set(Some(WorkoutStepMode::Resistance));
                                             bridge.send(BridgeCommand::SetManualTarget {
                                                 mode: WorkoutStepMode::Resistance,
                                                 watts: None,
@@ -1189,6 +1215,7 @@ pub fn RidePage(
                                                 if let Ok(v) = event_target_value(&ev).parse::<u8>() {
                                                     let clamped = v.clamp(10, 100);
                                                     sim_difficulty.set(clamped);
+                                                    mode_override.set(Some(WorkoutStepMode::Slope));
                                                     bridge.send(BridgeCommand::SetRouteMode {
                                                         sim_mode: true,
                                                         trainer_difficulty_pct: Some(clamped),
@@ -1246,6 +1273,7 @@ pub fn RidePage(
                             if let Ok(v) = event_target_value(&ev).parse::<u16>() { manual_watts.set(v); }
                         } />
                         <button class="pc-btn pc-btn-sm" on:click=move |_| {
+                            mode_override.set(Some(WorkoutStepMode::Erg));
                             bridge.send(BridgeCommand::SetManualTarget {
                                 mode: WorkoutStepMode::Erg,
                                 watts: Some(manual_watts.get()),
@@ -1259,6 +1287,7 @@ pub fn RidePage(
                             if let Ok(v) = event_target_value(&ev).parse::<f64>() { manual_grade.set(v); }
                         } />
                         <button class="pc-btn pc-btn-sm" on:click=move |_| {
+                            mode_override.set(Some(WorkoutStepMode::Slope));
                             bridge.send(BridgeCommand::SetManualTarget {
                                 mode: WorkoutStepMode::Slope,
                                 watts: None,
@@ -1272,6 +1301,7 @@ pub fn RidePage(
                             if let Ok(v) = event_target_value(&ev).parse::<f64>() { manual_res.set(v); }
                         } />
                         <button class="pc-btn pc-btn-sm" on:click=move |_| {
+                            mode_override.set(Some(WorkoutStepMode::Resistance));
                             bridge.send(BridgeCommand::SetManualTarget {
                                 mode: WorkoutStepMode::Resistance,
                                 watts: None,
@@ -1284,7 +1314,10 @@ pub fn RidePage(
                         <button
                             type="button"
                             class="pc-btn pc-btn-sm"
-                            on:click=move |_| { bridge.send(BridgeCommand::ClearManualTarget); }
+                            on:click=move |_| {
+                                mode_override.set(None);
+                                bridge.send(BridgeCommand::ClearManualTarget);
+                            }
                         >{move || tr(locale.get(), "ride.return_auto")}</button>
                     </div>
                 </div>
