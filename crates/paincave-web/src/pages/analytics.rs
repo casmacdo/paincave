@@ -6,7 +6,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
-use crate::api::client::{get_biometrics, get_fitness_overview, get_rides};
+use crate::api::client::{get_biometrics, get_fitness_overview, get_rides_page};
 use crate::api::{AthleteThreshold, BiometricsResponse, FitnessOverviewResponse, RideRecord};
 use crate::components::activity_detail_modal::ActivityDetailPanel;
 use crate::components::analytics_charts::{MmpChart, PmcChart, WeeklyLoadBars};
@@ -27,6 +27,8 @@ pub fn AnalyticsPage(
     let selected_uuid = RwSignal::new(Option::<String>::None);
     let sport_filter = RwSignal::new("all".to_owned());
     let search_q = RwSignal::new(String::new());
+    let rides_page = RwSignal::new(0_u32);
+    let rides_total = RwSignal::new(0_usize);
     let status_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
     let refresh_tick = RwSignal::new(0_u32);
@@ -37,6 +39,9 @@ pub fn AnalyticsPage(
     Effect::new(move |_| {
         let d = days.get();
         let _tick = refresh_tick.get();
+        let page = rides_page.get();
+        let sport = sport_filter.get();
+        let query = search_q.get();
         spawn_local(async move {
             match get_fitness_overview(d).await {
                 Ok(ov) => {
@@ -54,13 +59,22 @@ pub fn AnalyticsPage(
             biometrics_loading.set(false);
         });
         spawn_local(async move {
-            if let Ok(r) = get_rides(60).await {
+            let offset = page as usize * 10;
+            if let Ok(res) = get_rides_page(
+                10,
+                offset,
+                (sport != "all").then_some(sport.as_str()),
+                (!query.trim().is_empty()).then_some(query.as_str()),
+            )
+            .await
+            {
+                rides_total.set(res.total);
                 if selected_uuid.get_untracked().is_none()
-                    && let Some(first) = r.first()
+                    && let Some(first) = res.rides.first()
                 {
                     selected_uuid.set(Some(first.ride_uuid.clone()));
                 }
-                rides.set(r);
+                rides.set(res.rides);
             }
             rides_loading.set(false);
         });
@@ -206,7 +220,10 @@ pub fn AnalyticsPage(
                         view! {
                             <button
                                 class=move || if sport_filter.get() == v_cmp { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
-                                on:click=move |_| sport_filter.set(v_str.clone())
+                                on:click=move |_| {
+                                    rides_page.set(0);
+                                    sport_filter.set(v_str.clone());
+                                }
                             >{move || tr(locale.get(), key)}</button>
                         }
                     }).collect_view()}
@@ -216,7 +233,10 @@ pub fn AnalyticsPage(
                     class="pc-input"
                     placeholder=move || tr(locale.get(), "trends.filter_activities")
                     prop:value=move || search_q.get()
-                    on:input=move |ev| search_q.set(event_target_value(&ev))
+                    on:input=move |ev| {
+                        rides_page.set(0);
+                        search_q.set(event_target_value(&ev));
+                    }
                 />
                 <div class="pc-stack">
                     {move || {
@@ -256,6 +276,30 @@ pub fn AnalyticsPage(
                                 }
                             }).collect_view()
                     }}
+                </div>
+                <div class="pc-between" style="font-size: 0.78rem;">
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm"
+                        disabled=move || rides_page.get() == 0
+                        on:click=move |_| {
+                            rides_page.update(|page| *page = page.saturating_sub(1));
+                        }
+                    >"←"</button>
+                    {move || {
+                        let page = rides_page.get();
+                        let pages = (rides_total.get().saturating_add(9) / 10).max(1);
+                        view! { <span class="pc-muted">{format!("{} / {}", page + 1, pages)}</span> }.into_any()
+                    }}
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm"
+                        disabled=move || {
+                            let page = rides_page.get();
+                            (page as usize + 1) * 10 >= rides_total.get()
+                        }
+                        on:click=move |_| rides_page.update(|page| *page = page.saturating_add(1))
+                    >"→"</button>
                 </div>
             </div>
 

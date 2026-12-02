@@ -158,26 +158,63 @@ async fn list_rides(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(25)
         .clamp(1, 100);
+    let offset = req
+        .query_param("offset")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(0, 100_000);
     let source = req.query_param("source").filter(|s| !s.trim().is_empty());
     let sport = req.query_param("sport").filter(|s| !s.trim().is_empty());
+    let q = req.query_param("q").filter(|s| !s.trim().is_empty());
 
     let mut sql = "SELECT * FROM rides WHERE user_id = ?".to_owned();
+    let mut count_sql = "SELECT COUNT(*) AS count FROM rides WHERE user_id = ?".to_owned();
     let mut params = vec![SqlVal::from(auth.user_id.as_str())];
+    let mut count_params = vec![SqlVal::from(auth.user_id.as_str())];
     if let Some(ref src) = source {
         sql.push_str(" AND source = ?");
         params.push(SqlVal::from(src.as_str()));
+        count_sql.push_str(" AND source = ?");
+        count_params.push(SqlVal::from(src.as_str()));
     }
     if let Some(ref sp) = sport {
         sql.push_str(" AND sport = ?");
         params.push(SqlVal::from(sp.as_str()));
+        count_sql.push_str(" AND sport = ?");
+        count_params.push(SqlVal::from(sp.as_str()));
+    }
+    if let Some(ref query) = q {
+        let pat = format!("%{}%", query.trim().to_ascii_lowercase());
+        sql.push_str(" AND (lower(name) LIKE ? OR lower(ride_day) LIKE ?)");
+        params.push(SqlVal::from(pat.clone()));
+        params.push(SqlVal::from(pat.clone()));
+        count_sql.push_str(" AND (lower(name) LIKE ? OR lower(ride_day) LIKE ?)");
+        count_params.push(SqlVal::from(pat.clone()));
+        count_params.push(SqlVal::from(pat));
     }
     sql.push_str(" ORDER BY started_at DESC LIMIT ?");
     params.push(SqlVal::from(limit));
+    sql.push_str(" OFFSET ?");
+    params.push(SqlVal::from(offset));
+
+    let total = match rt.db_first(&count_sql, &count_params).await {
+        Ok(Some(row)) => row_i64(&row, "count").max(0) as usize,
+        Ok(None) => 0,
+        Err(e) => return AppResponse::error(500, e),
+    };
 
     match rt.db_all(&sql, &params).await {
         Ok(rows) => {
             let rides: Vec<Value> = rows.iter().map(format_ride_row).collect();
-            AppResponse::json(200, &json!({ "rides": rides }))
+            AppResponse::json(
+                200,
+                &json!({
+                    "rides": rides,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )
         }
         Err(e) => AppResponse::error(500, e),
     }

@@ -534,8 +534,8 @@ pub fn RideTimeseriesChart(
 ) -> impl IntoView {
     let show_power = RwSignal::new(true);
     let show_hr = RwSignal::new(true);
-    let show_cadence = RwSignal::new(false);
-    let show_speed = RwSignal::new(false);
+    let show_cadence = RwSignal::new(true);
+    let show_speed = RwSignal::new(true);
     let hover_idx = RwSignal::new(Option::<usize>::None);
     let pinned_idx = RwSignal::new(Option::<usize>::None);
     let active_idx = Signal::derive(move || hover_idx.get().or_else(|| pinned_idx.get()));
