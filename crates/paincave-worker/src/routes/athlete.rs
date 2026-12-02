@@ -70,6 +70,10 @@ pub async fn handle_athlete_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRes
         (HttpMethod::Put, "/api/athlete/profile") => put_profile(rt, uid, req).await,
         (HttpMethod::Get, "/api/athlete/thresholds") => list_thresholds(rt, uid).await,
         (HttpMethod::Post, "/api/athlete/thresholds") => create_threshold(rt, uid, req).await,
+        (HttpMethod::Delete, p) if p.starts_with("/api/athlete/thresholds/") => {
+            let id = p.strip_prefix("/api/athlete/thresholds/").unwrap_or("");
+            delete_threshold(rt, uid, &pct_decode(id)).await
+        }
         (HttpMethod::Get, "/api/athlete/blocks") => list_blocks(rt, uid).await,
         (HttpMethod::Post, "/api/athlete/blocks") => create_block(rt, uid, req).await,
         (HttpMethod::Put, p) if p.starts_with("/api/athlete/blocks/") => {
@@ -274,6 +278,23 @@ async fn create_threshold(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
         Err(e) => return AppResponse::error(500, e),
     };
     AppResponse::json(201, &json!({ "threshold": row }))
+}
+
+async fn delete_threshold(rt: &dyn Runtime, user_id: &str, threshold_id: &str) -> AppResponse {
+    if threshold_id.trim().is_empty() {
+        return AppResponse::error(400, "Threshold id is required");
+    }
+    match rt
+        .db_run(
+            "DELETE FROM athlete_thresholds WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(threshold_id), SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(meta) if meta.changes > 0 => AppResponse::json(200, &json!({ "ok": true })),
+        Ok(_) => AppResponse::error(404, "Threshold not found"),
+        Err(e) => AppResponse::error(500, e),
+    }
 }
 
 async fn list_blocks(rt: &dyn Runtime, user_id: &str) -> AppResponse {

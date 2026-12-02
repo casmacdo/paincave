@@ -93,6 +93,37 @@ fn session_login_athlete_crud_and_logout_revocation() {
             )
             .await;
         assert_eq!(t1.status, 201);
+        let threshold_id = resp_val(&t1)["threshold"]["id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        assert!(!threshold_id.is_empty());
+
+        let deleted = rt
+            .req(
+                HttpMethod::Delete,
+                &format!("https://paincave.test/api/athlete/thresholds/{threshold_id}"),
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(deleted.status, 200);
+        assert_eq!(resp_val(&deleted)["ok"], json!(true));
+
+        let thresholds = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/athlete/thresholds",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(thresholds.status, 200);
+        assert!(
+            resp_val(&thresholds)["thresholds"]
+                .as_array()
+                .is_some_and(|rows| rows.is_empty())
+        );
 
         let blk = rt
             .json_req(

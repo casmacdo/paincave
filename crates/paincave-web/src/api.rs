@@ -931,6 +931,12 @@ pub mod client {
         Ok(res.threshold)
     }
 
+    pub async fn delete_threshold(id: &str) -> Result<(), String> {
+        let url = format!("/api/athlete/thresholds/{}", url_encode_component(id));
+        let _: OkResponse = request_json(&url, "DELETE", None).await?;
+        Ok(())
+    }
+
     pub async fn list_device_tokens() -> Result<Vec<DeviceTokenRecord>, String> {
         let res: DeviceTokensResponse = request_json("/api/auth/tokens", "GET", None).await?;
         Ok(res.tokens)
