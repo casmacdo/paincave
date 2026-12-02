@@ -164,6 +164,7 @@ pub fn FinishRideModal(
     let expected_ride_uuid = RwSignal::new(initial_snap.telemetry.and_then(|t| t.ride_uuid));
     let pending_saved_uuid = RwSignal::new(Option::<String>::None);
     let error_baseline = RwSignal::new(initial_snap.last_error);
+    let save_attempt = RwSignal::new(0_u64);
 
     let dismiss_modal = move || match phase.get_untracked() {
         FinishPhase::Review => {
@@ -303,6 +304,25 @@ pub fn FinishRideModal(
             expected_ride_uuid.set(Some(uid));
         }
         phase.set(FinishPhase::Saving);
+        let attempt = save_attempt.get_untracked().saturating_add(1);
+        save_attempt.set(attempt);
+
+        spawn_local(async move {
+            sleep_ms_local(15000).await;
+            if save_attempt.try_get_untracked() == Some(attempt)
+                && matches!(phase.try_get_untracked(), Some(FinishPhase::Saving))
+                && pending_saved_uuid.try_get_untracked().flatten().is_none()
+            {
+                error_msg.set(Some(
+                    tr(
+                        locale.try_get_untracked().unwrap_or(Locale::En),
+                        "finish.save_timeout",
+                    )
+                    .to_owned(),
+                ));
+                let _ = phase.try_set(FinishPhase::Review);
+            }
+        });
 
         let clean_name = title_input.get_untracked().trim().to_owned();
         let upload_strava = if strava_connected.get_untracked() {

@@ -87,8 +87,7 @@ impl BleTransport {
         };
 
         let Some((conn, path)) = cp else {
-            tracing::debug!("BLE FTMS control point not connected yet; skipping command write");
-            return Ok(());
+            return Err(anyhow::anyhow!("BLE FTMS control point is not connected"));
         };
 
         if let Err(first_err) = gatt_write_value(&conn, &path, &payload).await {
@@ -879,13 +878,28 @@ fn extract_byte_array(val: &Value<'_>) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
+    use tokio::sync::{Notify, RwLock};
 
     use super::{
-        BleSharedState, CRANK_STALE_AFTER, NotifyKind, apply_notify_bytes_to_state, clear_hr_state,
-        clear_trainer_state, extract_byte_array,
+        BleSharedState, BleTransport, CRANK_STALE_AFTER, NotifyKind, apply_notify_bytes_to_state,
+        clear_hr_state, clear_trainer_state, extract_byte_array,
     };
     use zbus::zvariant::Value;
+
+    #[tokio::test]
+    async fn control_write_is_retryable_when_ftms_control_point_is_missing() {
+        let transport = BleTransport {
+            state: Arc::new(RwLock::new(BleSharedState::default())),
+            scan_notify: Arc::new(Notify::new()),
+        };
+
+        match transport.write_control_point(vec![0x05, 0xc8, 0x00]).await {
+            Ok(()) => panic!("missing FTMS control point unexpectedly wrote successfully"),
+            Err(err) => assert!(err.to_string().contains("control point")),
+        }
+    }
 
     #[test]
     fn extract_byte_array_unwraps_direct_and_variant_arrays() {

@@ -147,7 +147,7 @@ async fn upload_ride(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
         }
     };
 
-    if !res.idempotent && res.strava_upload_status == "pending" {
+    if res.strava_upload_status == "pending" {
         match summary.upload_strava {
             Some(true) if res.fit_bytes > 0 => {
                 match upload_fit_to_strava(rt.as_ref(), &auth.user_id, &res.ride_uuid).await {
