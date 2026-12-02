@@ -909,6 +909,8 @@ pub fn RidePage(
                 let target_cad = t.as_ref().and_then(|v| v.target_cadence_rpm);
                 let speed = t.as_ref().and_then(|v| v.speed_kph);
                 let elapsed = t.as_ref().map_or(0, |v| v.elapsed_s);
+                let open_ended_route =
+                    t.as_ref().is_some_and(|v| v.synthetic_route && v.total_steps <= 1);
                 let rem = t.as_ref().map_or(0, |v| v.step_remaining_s);
                 let bias = t.as_ref().map_or(100, |v| v.erg_bias_pct);
                 let step_lbl = t
@@ -964,7 +966,13 @@ pub fn RidePage(
                         </div>
                         <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{step_lbl}</div>
-                            <div class="pc-hud-value">{format_duration_clock(rem)}</div>
+                            <div class="pc-hud-value">
+                                {if open_ended_route {
+                                    tr(loc, "ride.open_ended").to_owned()
+                                } else {
+                                    format_duration_clock(rem)
+                                }}
+                            </div>
                             <div class="pc-muted" style="font-size: 0.8rem;">{format!("{} {}", tr(loc, "ride.elapsed"), format_duration_clock(elapsed))}</div>
                         </div>
                         <div class="pc-card pc-hud-kpi">
@@ -1004,6 +1012,9 @@ pub fn RidePage(
                         let step_progress = t.as_ref().and_then(|v| {
                             let cur = snap.loaded_steps.get(v.step_index);
                             let total = snap.loaded_steps.len().max(v.total_steps);
+                            if v.synthetic_route && total <= 1 {
+                                return None;
+                            }
                             if total <= 1 && cur.is_none() {
                                 return None;
                             }

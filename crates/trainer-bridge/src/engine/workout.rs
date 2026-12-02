@@ -783,7 +783,7 @@ impl WorkoutEngine {
                         step_index: 0,
                         label: format!("SIM: {}", route.name),
                         start_offset_s: 0,
-                        duration_s: 14_400,
+                        duration_s: u32::MAX,
                         mode: WorkoutStepMode::Slope,
                         watts_start: None,
                         watts_end: None,
@@ -799,7 +799,7 @@ impl WorkoutEngine {
                         step_index: 0,
                         label: format!("Route: {}", route.name),
                         start_offset_s: 0,
-                        duration_s: 14_400,
+                        duration_s: u32::MAX,
                         mode: WorkoutStepMode::Erg,
                         watts_start: Some(endurance_w),
                         watts_end: Some(endurance_w),
@@ -1248,11 +1248,12 @@ impl WorkoutEngine {
                 if let Some(cur) = self.steps.get(self.step_index)
                     && self.step_elapsed_s >= cur.duration_s
                 {
-                    if self.step_index + 1 < self.steps.len() {
+                    let open_ended_route = route_active && cur.duration_s == u32::MAX;
+                    if !open_ended_route && self.step_index + 1 < self.steps.len() {
                         self.step_index += 1;
                         self.step_elapsed_s = 0;
                         self.manual_mode_override = None;
-                    } else {
+                    } else if !open_ended_route {
                         self.state = WorkoutExecutionState::Completed;
                         let cooldown_w = ((u32::from(self.meta.ftp_watts) * 45) / 100) as u16;
                         mode = WorkoutStepMode::Erg;
@@ -1265,8 +1266,13 @@ impl WorkoutEngine {
         }
 
         let cur_step = self.steps.get(self.step_index);
-        let step_remaining =
-            cur_step.map_or(0, |s| s.duration_s.saturating_sub(self.step_elapsed_s));
+        let step_remaining = cur_step.map_or(0, |s| {
+            if s.duration_s == u32::MAX {
+                0
+            } else {
+                s.duration_s.saturating_sub(self.step_elapsed_s)
+            }
+        });
         let pending_uploads = self.store.pending_upload_count().unwrap_or(0);
 
         let telemetry_route = if route_active {
@@ -1750,7 +1756,7 @@ mod tests {
                 route: RoutePayload {
                     name: "Alpine Climb".to_string(),
                     points: climb_points,
-                    loop_route: false,
+                    loop_route: true,
                     sim_mode: true,
                     trainer_difficulty_pct: 50,
                 },
@@ -1762,6 +1768,7 @@ mod tests {
             BridgeEvent::SessionState { route: Some(_), .. }
         ));
         assert_eq!(engine.state(), WorkoutExecutionState::Armed);
+        assert_eq!(engine.steps[0].duration_s, u32::MAX);
 
         engine.handle_command(BridgeCommand::Start).await;
         let ev = engine.tick_one_second().await;
