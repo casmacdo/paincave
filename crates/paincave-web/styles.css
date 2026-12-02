@@ -373,6 +373,18 @@ button {
 .pc-dot-online { background: var(--pc-sage); }
 .pc-dot-offline { background: var(--pc-text-muted); }
 
+.pc-nav-btn.active .pc-dot-online {
+  background: #dff3b5;
+  border: 1.5px solid #173f31;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.72);
+}
+
+.pc-nav-btn.active .pc-dot-offline {
+  background: #d9d3c7;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 0 0 1px rgba(31, 29, 26, 0.32);
+}
+
 .pc-dropdown-wrap {
   position: relative;
 }
