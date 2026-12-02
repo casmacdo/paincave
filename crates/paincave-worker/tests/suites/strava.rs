@@ -175,7 +175,7 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             )
             .await;
         assert_eq!(cb.status, 302);
-        assert_eq!(cb.header("Location"), Some("/?strava=connected"));
+        assert_eq!(cb.header("Location"), Some("/#settings"));
         assert_eq!(token_calls.get(), 1);
 
         let replay = rt
