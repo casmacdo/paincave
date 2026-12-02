@@ -12,6 +12,7 @@ use crate::api::client::get_strava_status;
 use crate::audio_cues::{play_countdown_beep, play_transition_chime};
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::live_workout_chart::LiveWorkoutChart;
+use crate::components::maplibre_map::MapLibreMap;
 use crate::components::post_ride_modal::PostRideModal;
 use crate::components::route_elevation_map::RouteElevationMap;
 use crate::i18n::{Locale, tr};
@@ -127,6 +128,13 @@ pub fn RidePage(
             .loaded_route
             .map(|r| r.points)
             .unwrap_or_default()
+    });
+    let map_points_sig = Signal::derive(move || {
+        route_points_sig
+            .get()
+            .into_iter()
+            .map(|point| (point.lon_deg, point.lat_deg))
+            .collect()
     });
     let rider_dist_sig =
         Signal::derive(move || bridge.snapshot.get().telemetry.and_then(|t| t.distance_m));
@@ -408,6 +416,7 @@ pub fn RidePage(
 
             <Show when=move || !route_points_sig.get().is_empty()>
                 <RouteElevationMap points=route_points_sig rider_distance_m=rider_dist_sig locale=loc_sig />
+                <MapLibreMap points=map_points_sig locale=loc_sig height=300.0 />
             </Show>
 
             // Workout Transport & ERG Bias + Manual Target Controls

@@ -12,6 +12,7 @@ use crate::api::client::{
 };
 use crate::api::{AthleteThreshold, RouteDetailResponse, RouteRecord, WorkoutRecord};
 use crate::bridge_client::wasm::BridgeHandle;
+use crate::components::maplibre_map::MapLibreMap;
 use crate::components::route_elevation_map::RouteElevationMap;
 use crate::i18n::{Locale, tr};
 use crate::pages::shared::read_file_bytes;
@@ -164,6 +165,13 @@ pub fn RoutesPage(
     });
 
     let sel_points = Signal::derive(move || selected.get().map(|d| d.points).unwrap_or_default());
+    let map_points = Signal::derive(move || {
+        sel_points
+            .get()
+            .into_iter()
+            .map(|point| (point.lon_deg, point.lat_deg))
+            .collect()
+    });
     let loc_sig = Signal::derive(move || locale.get());
 
     view! {
@@ -276,6 +284,7 @@ pub fn RoutesPage(
                                     </span>
                                 </div>
                                 <RouteElevationMap points=sel_points locale=loc_sig />
+                                <MapLibreMap points=map_points locale=loc_sig height=300.0 />
                                 <div class="pc-grid pc-grid-2">
                                     <div>
                                         <label class="pc-label">{tr(loc, "routes.trainer_mode")}</label>

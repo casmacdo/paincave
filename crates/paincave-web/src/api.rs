@@ -499,6 +499,9 @@ pub struct RideTimeseriesPoint {
     pub hr_bpm: Option<f64>,
     pub cadence_rpm: Option<f64>,
     pub speed_kph: Option<f64>,
+    pub lat_deg: Option<f64>,
+    pub lon_deg: Option<f64>,
+    pub elevation_m: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

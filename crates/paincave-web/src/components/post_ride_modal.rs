@@ -8,6 +8,7 @@ use crate::api::client::{get_ride_detail, get_ride_timeseries, patch_ride, retry
 use crate::api::{PatchRidePayload, RideDetailResponse, RideRecord, RideTimeseriesPoint};
 use crate::calendar_templates::rpe_descriptor;
 use crate::components::analytics_charts::RideTimeseriesChart;
+use crate::components::maplibre_map::MapLibreMap;
 use crate::i18n::{Locale, tr, tr_status};
 use crate::state_helpers::format_duration_clock;
 
@@ -98,6 +99,16 @@ pub fn PostRideModal(
     };
 
     let ts_sig = Signal::derive(move || ts_points.get());
+    let map_points_sig = Signal::derive(move || {
+        ts_points
+            .get()
+            .into_iter()
+            .filter_map(|point| match (point.lon_deg, point.lat_deg) {
+                (Some(lon), Some(lat)) => Some((lon, lat)),
+                _ => None,
+            })
+            .collect()
+    });
     let loc_sig = Signal::derive(move || locale.get());
 
     view! {
@@ -158,6 +169,7 @@ pub fn PostRideModal(
                 <Show when=move || !ts_points.get().is_empty()>
                     <div class="pc-sec">
                         <RideTimeseriesChart points=ts_sig locale=loc_sig />
+                        <MapLibreMap points=map_points_sig locale=loc_sig height=300.0 />
                     </div>
                 </Show>
 

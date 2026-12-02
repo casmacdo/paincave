@@ -644,6 +644,19 @@ button {
   background: rgba(45, 106, 79, 0.08);
 }
 
+.pc-map-card {
+  min-height: 300px;
+  overflow: hidden;
+  border: 1px solid var(--pc-border);
+  border-radius: 0.65rem;
+  background: var(--pc-inset);
+}
+
+.pc-maplibre {
+  width: 100%;
+  min-height: 300px;
+}
+
 .pc-modal-lg {
   max-width: 960px;
   max-height: 90vh;

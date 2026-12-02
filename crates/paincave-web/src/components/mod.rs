@@ -9,6 +9,8 @@ pub mod auth_screen;
 #[cfg(target_arch = "wasm32")]
 pub mod live_workout_chart;
 #[cfg(target_arch = "wasm32")]
+pub mod maplibre_map;
+#[cfg(target_arch = "wasm32")]
 pub mod post_ride_modal;
 #[cfg(target_arch = "wasm32")]
 pub mod route_elevation_map;
