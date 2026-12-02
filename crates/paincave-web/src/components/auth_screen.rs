@@ -4,8 +4,9 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::AuthState;
-use crate::api::client::{browser_origin, navigate_to, start_google_sign_in};
+use crate::api::client::{navigate_to, start_google_sign_in};
 use crate::i18n::{Locale, persist_locale, tr};
+use crate::state_helpers::sanitize_return_to;
 
 #[component]
 pub fn AuthScreen(
@@ -19,11 +20,23 @@ pub fn AuthScreen(
         busy.set(true);
         error_msg.set(None);
         spawn_local(async move {
-            let origin = browser_origin();
-            let cb = if origin.is_empty() {
-                "/".to_owned()
+            let cb = if let Some(win) = web_sys::window()
+                && let Ok(href) = win.location().href()
+                && let Ok(url) = web_sys::Url::new(&href)
+            {
+                let return_to = url.search_params().get("returnTo");
+                if let Some(raw) = return_to {
+                    sanitize_return_to(Some(raw.as_str()))
+                } else {
+                    let hash = win.location().hash().unwrap_or_default();
+                    if hash.starts_with('#') && hash.len() > 1 {
+                        format!("/{hash}")
+                    } else {
+                        "/".to_owned()
+                    }
+                }
             } else {
-                format!("{origin}/")
+                "/".to_owned()
             };
             match start_google_sign_in(&cb).await {
                 Ok(url) => navigate_to(&url),

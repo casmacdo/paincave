@@ -150,7 +150,7 @@ async fn strava_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
 
     let user_id = row_str(&row, "user_id");
     match exchange_strava_code(rt, &user_id, &code).await {
-        Ok(()) => AppResponse::redirect("/?strava=connected"),
+        Ok(()) => AppResponse::redirect("/#settings"),
         Err(e) => AppResponse::error(502, e),
     }
 }
