@@ -419,6 +419,8 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "activity.work" => ("Travail", "Work"),
         "activity.compliance" => ("Respect", "Compliance"),
         "activity.avg_hr" => ("FC moy.", "Avg HR"),
+        "activity.save_rpe" => ("Enregistrer le RPE", "Save RPE"),
+        "activity.save_rpe_upload" => ("Enregistrer le RPE et envoyer", "Save RPE & Upload"),
         "activity.upload_strava" => ("Envoyer sur Strava", "Upload to Strava"),
         "activity.source_bridge" => ("Base locale", "Indoor Bridge"),
         "activity.source_sync" => ("Synchro externe", "External Sync"),

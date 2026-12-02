@@ -4,11 +4,11 @@ use leptos::prelude::*;
 use paincave_core::physiology::js_round;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::client::{get_ride_detail, get_ride_timeseries, patch_ride, retry_strava_upload};
+use crate::api::client::{get_ride_detail, get_ride_timeseries, patch_ride};
 use crate::api::{PatchRidePayload, RideDetailResponse, RideRecord, RideTimeseriesPoint};
 use crate::calendar_templates::rpe_descriptor;
 use crate::components::analytics_charts::RideTimeseriesChart;
-use crate::i18n::{Locale, tr, tr_status};
+use crate::i18n::{Locale, tr};
 use crate::state_helpers::format_duration_clock;
 
 #[component]
@@ -23,7 +23,6 @@ pub fn PostRideModal(
     let saving = RwSignal::new(false);
     let detail = RwSignal::new(Option::<RideDetailResponse>::None);
     let ts_points = RwSignal::new(Vec::<RideTimeseriesPoint>::new());
-    let status_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
 
     let _esc = window_event_listener(leptos::ev::keydown, move |ev| {
@@ -58,7 +57,6 @@ pub fn PostRideModal(
     });
 
     let ride_uuid_save = ride_uuid.clone();
-    let ride_uuid_strava = ride_uuid.clone();
 
     let on_submit = move |ev: web_sys::SubmitEvent| {
         ev.prevent_default();
@@ -70,6 +68,7 @@ pub fn PostRideModal(
                 rpe: rpe.get(),
                 feel: None,
                 notes: None,
+                upload_strava: strava_connected,
             };
             match patch_ride(&uuid, &payload).await {
                 Ok(updated) => {
@@ -80,19 +79,6 @@ pub fn PostRideModal(
                     saving.set(false);
                     error_msg.set(Some(err));
                 }
-            }
-        });
-    };
-
-    let on_retry_strava = move |_| {
-        let uuid = ride_uuid_strava.clone();
-        let loc_now = locale.get_untracked();
-        spawn_local(async move {
-            match retry_strava_upload(&uuid).await {
-                Ok(res) => {
-                    status_msg.set(Some(format!("Strava: {}", tr_status(loc_now, &res.status))))
-                }
-                Err(err) => error_msg.set(Some(err)),
             }
         });
     };
@@ -114,7 +100,6 @@ pub fn PostRideModal(
                 </div>
 
                 {move || error_msg.get().map(|e| view! { <div class="pc-alert pc-alert-error">{e}</div> })}
-                {move || status_msg.get().map(|m| view! { <div class="pc-alert pc-alert-ok">{m}</div> })}
 
                 {move || detail.get().map(|det| {
                     let loc = locale.get();
@@ -187,20 +172,15 @@ pub fn PostRideModal(
                     </div>
 
                     <div class="pc-between" style="margin-top: 0.4rem;">
-                        <div class="pc-row">
-                            {strava_connected.then(|| view! {
-                                <button type="button" class="pc-btn" on:click=on_retry_strava>
-                                    {move || tr(loc_sig.get(), "activity.upload_strava")}
-                                </button>
-                            })}
-                        </div>
                         <button type="submit" class="pc-btn pc-btn-primary" disabled=move || saving.get()>
                             {move || {
                                 let loc = loc_sig.get();
                                 if saving.get() {
                                     tr(loc, "common.saving")
+                                } else if strava_connected {
+                                    tr(loc, "activity.save_rpe_upload")
                                 } else {
-                                    tr(loc, "activity.save_review")
+                                    tr(loc, "activity.save_rpe")
                                 }
                             }}
                         </button>

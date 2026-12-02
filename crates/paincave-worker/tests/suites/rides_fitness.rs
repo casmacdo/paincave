@@ -199,7 +199,7 @@ fn ingests_fit_and_summary_idempotently_recomputes_pmc_and_deletes_cleanly() {
                 HttpMethod::Patch,
                 &format!("https://paincave.test/api/rides/{ride_uuid}"),
                 vec![("Cookie", &cookie)],
-                &json!({ "rpe": 8, "notes": "Updated RPE" }),
+                &json!({ "rpe": 8, "notes": "Updated RPE", "upload_strava": true }),
             )
             .await;
         assert_eq!(patched.status, 200);

@@ -506,8 +506,14 @@ pub fn RidePage(
                     ride_uuid=uuid
                     locale=locale
                     strava_connected=strava_connected.get()
-                    on_close=Callback::new(move |_| saved_modal_uuid.set(None))
-                    on_saved=Callback::new(move |_| saved_modal_uuid.set(None))
+                    on_close=Callback::new(move |_| {
+                        saved_modal_uuid.set(None);
+                        bridge.clear_saved_ride();
+                    })
+                    on_saved=Callback::new(move |_| {
+                        saved_modal_uuid.set(None);
+                        bridge.clear_saved_ride();
+                    })
                 />
             })}
         </div>
