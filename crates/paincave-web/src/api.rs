@@ -519,6 +519,8 @@ pub struct PatchRidePayload {
     pub feel: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default)]
+    pub upload_strava: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

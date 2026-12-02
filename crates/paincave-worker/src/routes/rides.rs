@@ -26,6 +26,8 @@ struct PatchRideBody {
     rpe: Option<Option<i64>>,
     feel: Option<Option<i64>>,
     notes: Option<String>,
+    #[serde(default)]
+    upload_strava: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,7 +66,7 @@ pub async fn handle_ride_routes(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppRes
             if p.starts_with("/api/rides/") && !p["/api/rides/".len()..].contains('/') =>
         {
             let uuid = &p["/api/rides/".len()..];
-            patch_ride(rt.as_ref(), req, &pct_decode(uuid)).await
+            patch_ride(rt, req, &pct_decode(uuid)).await
         }
         (HttpMethod::Delete, p)
             if p.starts_with("/api/rides/") && !p["/api/rides/".len()..].contains('/') =>
@@ -141,15 +143,6 @@ async fn upload_ride(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
             return AppResponse::error(status, e);
         }
     };
-
-    if !res.idempotent && res.strava_upload_status == "pending" && res.fit_bytes > 0 {
-        let rt_bg = Rc::clone(&rt);
-        let uid = auth.user_id;
-        let uuid = res.ride_uuid.clone();
-        rt.spawn_background(Box::pin(async move {
-            let _ = upload_fit_to_strava(rt_bg.as_ref(), &uid, &uuid).await;
-        }));
-    }
 
     let status = if res.idempotent { 200 } else { 201 };
     AppResponse::json(status, &res)
@@ -273,8 +266,8 @@ async fn get_ride_detail(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
     )
 }
 
-async fn patch_ride(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> AppResponse {
-    let auth = match require_ui_auth(rt, req).await {
+async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> AppResponse {
+    let auth = match require_ui_auth(rt.as_ref(), req).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -320,7 +313,7 @@ async fn patch_ride(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> AppR
         None => row_opt_i64(&existing, "feel"),
     };
     let notes = body.notes.unwrap_or_else(|| row_str(&existing, "notes"));
-    let now = now_iso_utc(rt);
+    let now = now_iso_utc(rt.as_ref());
 
     if let Err(e) = rt
         .db_run(
@@ -339,6 +332,16 @@ async fn patch_ride(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> AppR
         .await
     {
         return AppResponse::error(500, e);
+    }
+
+    if body.upload_strava
+        && let Err(err) = upload_fit_to_strava(rt.as_ref(), &auth.user_id, ride_uuid).await
+    {
+        rt.log_json(
+            "warn",
+            "Strava upload requested after RPE save failed",
+            json!({ "ride_uuid": ride_uuid, "error": err }),
+        );
     }
 
     match rt

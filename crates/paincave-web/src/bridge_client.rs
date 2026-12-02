@@ -135,6 +135,15 @@ impl BridgeStateMachine {
         }
     }
 
+    pub fn clear_saved_ride(&mut self) -> bool {
+        if self.snapshot.last_saved.is_some() {
+            self.snapshot.last_saved = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn apply_event(&mut self, event: BridgeEvent, now_ms: f64) -> bool {
         let mut persist_dirty = false;
         match event {
@@ -627,6 +636,16 @@ pub mod wasm {
             });
         }
 
+        pub fn clear_saved_ride(&self) {
+            self.inner.with_value(|rc| {
+                let mut inner = rc.borrow_mut();
+                if inner.machine.clear_saved_ride() {
+                    let snap = inner.machine.snapshot.clone();
+                    inner.signal.set(snap);
+                }
+            });
+        }
+
         pub fn send(&self, cmd: BridgeCommand) -> bool {
             let now_ms = js_sys::Date::now();
             let (is_open, ws_opt, snap, sig) = self.inner.with_value(|rc| {
@@ -660,6 +679,32 @@ pub mod wasm {
 mod tests {
     use super::*;
     use paincave_core::protocol::SensorConnectionState;
+
+    #[test]
+    fn clearing_saved_ride_prevents_modal_from_reopening() {
+        let mut machine = BridgeStateMachine::new(None);
+        let applied = machine.apply_event(
+            BridgeEvent::RideSaved {
+                ride_uuid: "ride-123".into(),
+                upload_status: UploadStatus::Queued,
+                fit_bytes: 2048,
+            },
+            1000.0,
+        );
+        assert!(applied);
+        assert_eq!(
+            machine
+                .snapshot
+                .last_saved
+                .as_ref()
+                .map(|s| s.ride_uuid.as_str()),
+            Some("ride-123")
+        );
+
+        assert!(machine.clear_saved_ride());
+        assert!(machine.snapshot.last_saved.is_none());
+        assert!(!machine.clear_saved_ride());
+    }
 
     #[test]
     fn offline_load_queues_command_and_resists_stale_idle_for_2500ms() {

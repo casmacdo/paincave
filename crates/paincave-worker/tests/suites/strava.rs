@@ -275,13 +275,35 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             )
             .await,
         );
+        assert_eq!(refresh_calls.get(), 0);
+        assert_eq!(upload_calls.get(), 0);
+        assert_eq!(detail["ride"]["strava_upload_status"], json!("pending"));
+
+        // Save RPE & Upload triggers the explicit outbound action once.
+        let patched = rt
+            .json_req(
+                HttpMethod::Patch,
+                &format!("https://paincave.test/api/rides/{ride_uuid}"),
+                vec![("Cookie", &cookie)],
+                &json!({ "rpe": 7, "upload_strava": true }),
+            )
+            .await;
+        assert_eq!(patched.status, 200);
+        let patched_detail = resp_val(&patched);
+        assert_eq!(patched_detail["ride"]["rpe"], json!(7));
+        assert_eq!(
+            patched_detail["ride"]["strava_upload_status"],
+            json!("uploaded")
+        );
+        assert_eq!(patched_detail["ride"]["strava_upload_id"], json!("424242"));
+        assert_eq!(
+            patched_detail["ride"]["strava_activity_id"],
+            json!("999888")
+        );
         assert_eq!(refresh_calls.get(), 1);
         assert_eq!(upload_calls.get(), 1);
         assert_eq!(last_auth.borrow().as_str(), "Bearer strava-fresh-access-2");
         assert_eq!(last_dtype.borrow().as_str(), "fit");
-        assert_eq!(detail["ride"]["strava_upload_status"], json!("uploaded"));
-        assert_eq!(detail["ride"]["strava_upload_id"], json!("424242"));
-        assert_eq!(detail["ride"]["strava_activity_id"], json!("999888"));
 
         // Duplicate idempotent retry must not re-upload
         let (ct2, b2) = MultipartBuilder::new()

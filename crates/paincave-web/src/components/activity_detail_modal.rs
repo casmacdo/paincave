@@ -539,6 +539,7 @@ pub fn ActivityDetailPanel(
                                                         rpe: Some(n),
                                                         feel: None,
                                                         notes: None,
+                                                        upload_strava: false,
                                                     };
                                                     match patch_ride(&u, &payload).await {
                                                         Ok(updated) => {
