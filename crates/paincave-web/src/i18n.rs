@@ -599,8 +599,10 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "settings.effective_date" => ("Date d'entrée", "Effective Date"),
         "settings.ftp_w" => ("FTP (W)", "FTP (W)"),
         "settings.run_pace" => ("Allure seuil course (s/km)", "Run Pace (s/km)"),
+        "settings.run_pace_imperial" => ("Allure seuil course (s/mi)", "Run Pace (s/mi)"),
         "settings.lthr_hrmax" => ("FC seuil / FC max", "LTHR / HRmax"),
         "settings.weight_kg" => ("Poids (kg)", "Weight (kg)"),
+        "settings.weight_lb" => ("Poids (lb)", "Weight (lb)"),
         "settings.threshold_notes_ph" => (
             "Contexte du test (optionnel)...",
             "Test context (optional)...",

@@ -17,7 +17,10 @@ use crate::api::{
     StravaStatusResponse, TrainingBlockRecord, UpdateProfilePayload, UpsertBlockPayload,
 };
 use crate::i18n::{Locale, tr, tr_phase};
-use crate::state_helpers::{build_date_chunks, format_pace_per_km};
+use crate::state_helpers::{
+    build_date_chunks, display_weight_to_kg, format_pace_for_units, kg_to_display_weight,
+    pace_s_per_display_to_km, pace_s_per_km_to_display,
+};
 
 async fn sleep_ms(ms: i32) {
     let promise = js_sys::Promise::new(&mut |resolve, _| {
@@ -107,7 +110,10 @@ pub fn SettingsPage(
                         th_ftp.set(f.to_string());
                     }
                     if let Some(tp) = lt.threshold_pace_s_per_km {
-                        th_pace.set(format!("{tp:.0}"));
+                        th_pace.set(format!(
+                            "{:.0}",
+                            pace_s_per_km_to_display(tp, units.get().as_str())
+                        ));
                     }
                     if let Some(l) = lt.lthr_bpm {
                         th_lthr.set(l.to_string());
@@ -116,7 +122,10 @@ pub fn SettingsPage(
                         th_hrmax.set(h.to_string());
                     }
                     if let Some(w) = lt.weight_kg {
-                        th_weight.set(format!("{w:.1}"));
+                        th_weight.set(format!(
+                            "{:.1}",
+                            kg_to_display_weight(w, units.get().as_str())
+                        ));
                     }
                 }
             }
@@ -171,10 +180,20 @@ pub fn SettingsPage(
         let payload = CreateThresholdPayload {
             effective_from: th_date.get(),
             ftp_watts: th_ftp.get().trim().parse::<u16>().ok(),
-            threshold_pace_s_per_km: th_pace.get().trim().parse::<f64>().ok(),
+            threshold_pace_s_per_km: th_pace
+                .get()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|pace| pace_s_per_display_to_km(pace, units.get().as_str())),
             lthr_bpm: th_lthr.get().trim().parse::<u16>().ok(),
             hrmax_bpm: th_hrmax.get().trim().parse::<u16>().ok(),
-            weight_kg: th_weight.get().trim().parse::<f64>().ok(),
+            weight_kg: th_weight
+                .get()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|weight| display_weight_to_kg(weight, units.get().as_str())),
             notes: {
                 let n = th_notes.get().trim().to_owned();
                 if n.is_empty() { None } else { Some(n) }
@@ -396,7 +415,27 @@ pub fn SettingsPage(
                         <select
                             class="pc-select"
                             prop:value=move || units.get()
-                            on:change=move |ev| units.set(event_target_value(&ev))
+                            on:change=move |ev| {
+                                let next = event_target_value(&ev);
+                                let previous = units.get();
+                                if previous != next {
+                                    if let Ok(weight) = th_weight.get().trim().parse::<f64>() {
+                                        th_weight.set(format!("{:.1}", if next == "imperial" {
+                                            kg_to_display_weight(weight, "imperial")
+                                        } else {
+                                            display_weight_to_kg(weight, "imperial")
+                                        }));
+                                    }
+                                    if let Ok(pace) = th_pace.get().trim().parse::<f64>() {
+                                        th_pace.set(format!("{:.0}", if next == "imperial" {
+                                            pace_s_per_km_to_display(pace, "imperial")
+                                        } else {
+                                            pace_s_per_display_to_km(pace, "imperial")
+                                        }));
+                                    }
+                                }
+                                units.set(next);
+                            }
                         >
                             <option value="metric">{move || tr(locale.get(), "settings.units_metric")}</option>
                             <option value="imperial">{move || tr(locale.get(), "settings.units_imperial")}</option>
@@ -443,11 +482,11 @@ pub fn SettingsPage(
                 </div>
                 <div>
                     <label class="pc-label">
-                        {move || tr(locale.get(), "settings.run_pace")}
+                        {move || tr(locale.get(), if units.get() == "imperial" { "settings.run_pace_imperial" } else { "settings.run_pace" })}
                         {move || {
                             th_pace.get().trim().parse::<f64>().ok().filter(|v| *v > 0.0).map(|p| view! {
                                 <span class="pc-muted" style="margin-left: 0.35rem; font-weight: 400;">
-                                    {format!("({})", format_pace_per_km(p))}
+                                    {format!("({})", format_pace_for_units(pace_s_per_display_to_km(p, units.get().as_str()), units.get().as_str()))}
                                 </span>
                             })
                         }}
@@ -462,7 +501,7 @@ pub fn SettingsPage(
                     </div>
                 </div>
                 <div>
-                    <label class="pc-label">{move || tr(locale.get(), "settings.weight_kg")}</label>
+                    <label class="pc-label">{move || tr(locale.get(), if units.get() == "imperial" { "settings.weight_lb" } else { "settings.weight_kg" })}</label>
                     <input type="number" step="0.1" class="pc-input" prop:value=move || th_weight.get() on:input=move |ev| th_weight.set(event_target_value(&ev)) />
                 </div>
                 <div style="grid-column: 1 / -1;" class="pc-between">
@@ -488,7 +527,7 @@ pub fn SettingsPage(
                             <th>{move || tr(locale.get(), "common.pace")}</th>
                             <th>"LTHR"</th>
                             <th>"FC max"</th>
-                            <th>{move || tr(locale.get(), "common.weight")}</th>
+                            <th>{move || tr(locale.get(), if units.get() == "imperial" { "settings.weight_lb" } else { "settings.weight_kg" })}</th>
                             <th>{move || tr(locale.get(), "common.actions")}</th>
                         </tr>
                     </thead>
@@ -505,10 +544,17 @@ pub fn SettingsPage(
                                 <tr>
                                     <td>{t.effective_from}</td>
                                     <td>{t.ftp_watts.map_or_else(|| "--".to_owned(), |v| format!("{v} W"))}</td>
-                                    <td>{t.threshold_pace_s_per_km.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} s ({})", format_pace_per_km(v)))}</td>
+                                    <td>{t.threshold_pace_s_per_km.map_or_else(|| "--".to_owned(), |v| format_pace_for_units(v, units.get().as_str()))}</td>
                                     <td>{t.lthr_bpm.map_or_else(|| "--".to_owned(), |v| v.to_string())}</td>
                                     <td>{t.hrmax_bpm.map_or_else(|| "--".to_owned(), |v| v.to_string())}</td>
-                                    <td>{t.weight_kg.map_or_else(|| "--".to_owned(), |v| format!("{v:.1} kg"))}</td>
+                                    <td>{t.weight_kg.map_or_else(|| "--".to_owned(), |v| {
+                                        let display = kg_to_display_weight(v, units.get().as_str());
+                                        if units.get() == "imperial" {
+                                            format!("{display:.1} lb")
+                                        } else {
+                                            format!("{display:.1} kg")
+                                        }
+                                    })}</td>
                                     <td>
                                         {if is_confirm {
                                             view! {

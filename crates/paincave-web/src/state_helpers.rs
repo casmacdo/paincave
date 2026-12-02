@@ -101,6 +101,62 @@ pub fn format_duration_clock(secs: u32) -> String {
     }
 }
 
+pub const KG_TO_LB: f64 = 2.2046226218;
+pub const KM_TO_MI: f64 = 0.6213711922;
+
+pub fn is_imperial(units: &str) -> bool {
+    units.trim().eq_ignore_ascii_case("imperial")
+}
+
+pub fn kg_to_display_weight(weight_kg: f64, units: &str) -> f64 {
+    if is_imperial(units) {
+        weight_kg * KG_TO_LB
+    } else {
+        weight_kg
+    }
+}
+
+pub fn display_weight_to_kg(weight: f64, units: &str) -> f64 {
+    if is_imperial(units) {
+        weight / KG_TO_LB
+    } else {
+        weight
+    }
+}
+
+pub fn pace_s_per_km_to_display(pace_s_per_km: f64, units: &str) -> f64 {
+    if is_imperial(units) {
+        pace_s_per_km / KM_TO_MI
+    } else {
+        pace_s_per_km
+    }
+}
+
+pub fn pace_s_per_display_to_km(pace: f64, units: &str) -> f64 {
+    if is_imperial(units) {
+        pace * KM_TO_MI
+    } else {
+        pace
+    }
+}
+
+pub fn format_pace_for_units(sec_per_km: f64, units: &str) -> String {
+    let sec = if is_imperial(units) {
+        sec_per_km / KM_TO_MI
+    } else {
+        sec_per_km
+    };
+    if !sec.is_finite() || sec <= 0.0 {
+        return "--".to_owned();
+    }
+    let rounded = sec.round() as u32;
+    if is_imperial(units) {
+        format!("{}:{:02}/mi", rounded / 60, rounded % 60)
+    } else {
+        format!("{}:{:02}/km", rounded / 60, rounded % 60)
+    }
+}
+
 /// Format pace in seconds/km as `M:SS/km`.
 pub fn format_pace_per_km(sec_per_km: f64) -> String {
     if !sec_per_km.is_finite() || sec_per_km <= 0.0 {
@@ -176,6 +232,19 @@ impl UpdateTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imperial_weight_and_pace_convert_both_ways() {
+        let weight_lb = kg_to_display_weight(72.0, "imperial");
+        assert!((weight_lb - 158.7).abs() < 0.1);
+        assert!((display_weight_to_kg(weight_lb, "imperial") - 72.0).abs() < 0.01);
+
+        let pace_per_mile = pace_s_per_km_to_display(300.0, "imperial");
+        assert!((pace_per_mile - 482.803).abs() < 0.01);
+        assert!((pace_s_per_display_to_km(pace_per_mile, "imperial") - 300.0).abs() < 0.01);
+        assert_eq!(format_pace_for_units(300.0, "imperial"), "8:03/mi");
+        assert_eq!(format_pace_for_units(300.0, "metric"), "5:00/km");
+    }
 
     #[test]
     fn routes_and_chunks_and_update_tracker_work() {
