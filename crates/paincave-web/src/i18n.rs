@@ -154,6 +154,8 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "common.heart_rate" => ("Fréquence cardiaque", "Heart Rate"),
         "common.pace" => ("Allure", "Pace"),
         "common.weight" => ("Poids", "Weight"),
+        "common.actions" => ("Actions", "Actions"),
+        "common.delete" => ("Supprimer", "Delete"),
         "common.date" => ("Date", "Date"),
         "common.name" => ("Nom", "Name"),
         "common.category" => ("Catégorie", "Category"),
@@ -601,6 +603,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         ),
         "settings.effective_col" => ("Entrée", "Effective"),
         "settings.save_thresholds" => ("Enregistrer les seuils", "Save Threshold Snapshot"),
+        "settings.threshold_deleted" => ("Instantané supprimé", "Threshold snapshot deleted"),
         "settings.blocks_title" => (
             "Blocs et objectifs d'entraînement",
             "Training Blocks & Goals",

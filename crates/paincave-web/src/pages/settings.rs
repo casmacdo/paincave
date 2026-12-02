@@ -8,9 +8,9 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::client::{
     browser_origin, connect_garmin, copy_to_clipboard, create_block, create_device_token,
-    create_threshold, delete_device_token, disconnect_garmin, get_blocks, get_garmin_status,
-    get_strava_status, get_thresholds, logout, rebuild_pmc, sync_garmin_now, sync_garmin_range,
-    update_profile,
+    create_threshold, delete_device_token, delete_threshold, disconnect_garmin, get_blocks,
+    get_garmin_status, get_strava_status, get_thresholds, logout, rebuild_pmc, sync_garmin_now,
+    sync_garmin_range, update_profile,
 };
 use crate::api::{
     AthleteThreshold, CreateThresholdPayload, DeviceTokenRecord, GarminStatusResponse,
@@ -63,6 +63,7 @@ pub fn SettingsPage(
     let th_hrmax = RwSignal::new(String::new());
     let th_weight = RwSignal::new(String::new());
     let th_notes = RwSignal::new(String::new());
+    let confirm_delete_threshold_id = RwSignal::new(Option::<String>::None);
 
     // Training blocks
     let blocks = RwSignal::new(Vec::<TrainingBlockRecord>::new());
@@ -488,18 +489,66 @@ pub fn SettingsPage(
                             <th>"LTHR"</th>
                             <th>"FC max"</th>
                             <th>{move || tr(locale.get(), "common.weight")}</th>
+                            <th>{move || tr(locale.get(), "common.actions")}</th>
                         </tr>
                     </thead>
                     <tbody>
-                        {move || thresholds.get().into_iter().take(6).map(|t| view! {
-                            <tr>
-                                <td>{t.effective_from}</td>
-                                <td>{t.ftp_watts.map_or_else(|| "--".to_owned(), |v| format!("{v} W"))}</td>
-                                <td>{t.threshold_pace_s_per_km.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} s ({})", format_pace_per_km(v)))}</td>
-                                <td>{t.lthr_bpm.map_or_else(|| "--".to_owned(), |v| v.to_string())}</td>
-                                <td>{t.hrmax_bpm.map_or_else(|| "--".to_owned(), |v| v.to_string())}</td>
-                                <td>{t.weight_kg.map_or_else(|| "--".to_owned(), |v| format!("{v:.1} kg"))}</td>
-                            </tr>
+                        {move || thresholds.get().into_iter().map(|t| {
+                            let tid_confirm = t.id.clone();
+                            let tid_delete = t.id.clone();
+                            let tid_cancel = t.id.clone();
+                            let is_confirm = confirm_delete_threshold_id
+                                .get()
+                                .as_deref()
+                                .is_some_and(|id| id == tid_confirm.as_str());
+                            view! {
+                                <tr>
+                                    <td>{t.effective_from}</td>
+                                    <td>{t.ftp_watts.map_or_else(|| "--".to_owned(), |v| format!("{v} W"))}</td>
+                                    <td>{t.threshold_pace_s_per_km.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} s ({})", format_pace_per_km(v)))}</td>
+                                    <td>{t.lthr_bpm.map_or_else(|| "--".to_owned(), |v| v.to_string())}</td>
+                                    <td>{t.hrmax_bpm.map_or_else(|| "--".to_owned(), |v| v.to_string())}</td>
+                                    <td>{t.weight_kg.map_or_else(|| "--".to_owned(), |v| format!("{v:.1} kg"))}</td>
+                                    <td>
+                                        {if is_confirm {
+                                            view! {
+                                                <div class="pc-row">
+                                                    <button
+                                                        type="button"
+                                                        class="pc-btn pc-btn-sm pc-btn-danger"
+                                                        on:click=move |_| {
+                                                            let id = tid_delete.clone();
+                                                            spawn_local(async move {
+                                                                match delete_threshold(&id).await {
+                                                                    Ok(_) => {
+                                                                        confirm_delete_threshold_id.set(None);
+                                                                        status_msg.set(Some(tr(locale.get_untracked(), "settings.threshold_deleted").to_owned()));
+                                                                        refresh_tick.update(|v| *v += 1);
+                                                                    }
+                                                                    Err(e) => error_msg.set(Some(e)),
+                                                                }
+                                                            });
+                                                        }
+                                                    >{tr(locale.get(), "activity.confirm_delete")}</button>
+                                                    <button
+                                                        type="button"
+                                                        class="pc-btn pc-btn-sm"
+                                                        on:click=move |_| confirm_delete_threshold_id.set(None)
+                                                    >{tr(locale.get(), "activity.cancel")}</button>
+                                                </div>
+                                            }.into_any()
+                                        } else {
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class="pc-btn pc-btn-sm pc-btn-danger"
+                                                    on:click=move |_| confirm_delete_threshold_id.set(Some(tid_cancel.clone()))
+                                                >{tr(locale.get(), "common.delete")}</button>
+                                            }.into_any()
+                                        }}
+                                    </td>
+                                </tr>
+                            }
                         }).collect_view()}
                     </tbody>
                 </table>
