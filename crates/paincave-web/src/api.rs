@@ -556,9 +556,11 @@ pub struct DailyPmcRow {
 pub struct WeeklyRollupRow {
     pub week_start: String,
     pub rides: usize,
+    pub duration_s: i64,
     pub hours: f64,
     pub tss: f64,
     pub work_kj: f64,
+    pub distance_m: f64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -754,6 +756,8 @@ pub mod client {
     use super::*;
     use js_sys::{Array, Uint8Array};
     use serde::de::DeserializeOwned;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
     use wasm_bindgen::JsCast;
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
@@ -761,6 +765,48 @@ pub mod client {
         Blob, BlobPropertyBag, FormData, Headers, HtmlAnchorElement, Request, RequestCredentials,
         RequestInit, Response, Url,
     };
+
+    const API_GET_CACHE_TTL_MS: f64 = 15_000.0;
+
+    thread_local! {
+        static API_GET_CACHE: RefCell<HashMap<String, (f64, String)>> =
+            RefCell::new(HashMap::new());
+    }
+
+    fn cacheable_api_get(url: &str) -> bool {
+        url.starts_with("/api/fitness/")
+            || url.starts_with("/api/rides")
+            || url.starts_with("/api/workouts")
+            || url.starts_with("/api/calendar")
+            || url.starts_with("/api/athlete/")
+            || url.starts_with("/api/routes")
+    }
+
+    fn get_cached_api_text(url: &str) -> Option<String> {
+        API_GET_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let now = js_sys::Date::now();
+            let (expires_at, text) = cache.get(url).cloned()?;
+            if expires_at <= now {
+                cache.remove(url);
+                return None;
+            }
+            Some(text)
+        })
+    }
+
+    fn set_cached_api_text(url: &str, text: &str) {
+        API_GET_CACHE.with(|cache| {
+            cache.borrow_mut().insert(
+                url.to_owned(),
+                (js_sys::Date::now() + API_GET_CACHE_TTL_MS, text.to_owned()),
+            );
+        });
+    }
+
+    fn clear_api_get_cache() {
+        API_GET_CACHE.with(|cache| cache.borrow_mut().clear());
+    }
 
     /// Return `window.location.origin` if available.
     pub fn browser_origin() -> String {
@@ -835,14 +881,33 @@ pub mod client {
 
         let request = Request::new_with_str_and_init(url, &init)
             .map_err(|e| format!("Failed to construct request: {e:?}"))?;
-        let resp_val = JsFuture::from(win.fetch_with_request(&request))
-            .await
-            .map_err(|e| format!("Network error: {e:?}"))?;
+        let mut fetch_error = None;
+        let mut resp_val = None;
+        let attempts = if method == "GET" { 3 } else { 1 };
+        for attempt in 0..attempts {
+            match JsFuture::from(win.fetch_with_request(&request)).await {
+                Ok(value) => {
+                    resp_val = Some(value);
+                    break;
+                }
+                Err(err) => {
+                    fetch_error = Some(format!("Network error: {err:?}"));
+                    if attempt + 1 < attempts {
+                        continue;
+                    }
+                }
+            }
+        }
+        let resp_val =
+            resp_val.ok_or_else(|| fetch_error.unwrap_or_else(|| "Network error".to_owned()))?;
         let resp: Response = resp_val
             .dyn_into()
             .map_err(|_| "Invalid fetch response".to_owned())?;
         let status = resp.status();
         let status_text = resp.status_text();
+        if method != "GET" && (200..300).contains(&status) {
+            clear_api_get_cache();
+        }
         let text_promise = resp
             .text()
             .map_err(|_| "Failed to read response text".to_owned())?;
@@ -858,10 +923,21 @@ pub mod client {
         method: &str,
         json_body: Option<String>,
     ) -> Result<T, String> {
+        if method == "GET"
+            && cacheable_api_get(url)
+            && let Some(text) = get_cached_api_text(url)
+            && let Ok(parsed) = serde_json::from_str::<T>(&text)
+        {
+            return Ok(parsed);
+        }
+
         let (status, status_text, text) =
             fetch_raw(url, method, json_body.as_deref(), None).await?;
         if !(200..300).contains(&status) {
             return Err(extract_api_error(&text, &status_text, status));
+        }
+        if method == "GET" && cacheable_api_get(url) {
+            set_cached_api_text(url, &text);
         }
         serde_json::from_str::<T>(&text).map_err(|e| format!("Invalid JSON from {url}: {e}"))
     }

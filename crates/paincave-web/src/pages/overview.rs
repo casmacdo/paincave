@@ -44,22 +44,29 @@ pub fn OverviewPage(
 
     Effect::new(move |_| {
         let _tick = refresh_tick.get();
+        let today = Utc::now().date_naive();
+        let end_day = today + chrono::Duration::days(7);
+        let start_s = today.format("%Y-%m-%d").to_string();
+        let end_s = end_day.format("%Y-%m-%d").to_string();
         spawn_local(async move {
-            let today = Utc::now().date_naive();
-            let end_day = today + chrono::Duration::days(7);
-            let start_s = today.format("%Y-%m-%d").to_string();
-            let end_s = end_day.format("%Y-%m-%d").to_string();
-
             if let Ok(ov) = get_fitness_overview(42).await {
                 fitness.set(Some(ov));
             }
+        });
+        spawn_local(async move {
             biometrics.set(get_biometrics(30).await);
+        });
+        spawn_local(async move {
             if let Ok(cal) = get_calendar(&start_s, &end_s).await {
                 upcoming.set(cal.planned_sessions);
             }
+        });
+        spawn_local(async move {
             if let Ok(r) = get_rides(10).await {
                 recent.set(r);
             }
+        });
+        spawn_local(async move {
             if let Ok(n) = get_notes().await {
                 notes.set(n);
             }

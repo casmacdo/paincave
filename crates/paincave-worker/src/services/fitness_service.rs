@@ -49,33 +49,43 @@ pub async fn get_fitness_overview(
         })
         .collect();
 
-    let latest_pmc_row = rt
-        .db_first(
-            "SELECT day, total_tss, ctl, atl, tsb, ramp_rate_7d
-             FROM daily_pmc
-             WHERE user_id = ? AND day <= ?
-             ORDER BY day DESC LIMIT 1",
-            &[SqlVal::from(user_id), SqlVal::from(today.as_str())],
-        )
-        .await?;
-
-    let current_pmc = match latest_pmc_row {
-        Some(ref r) => json!({
+    let current_pmc = if let Some(r) = pmc_rows.last() {
+        json!({
             "day": row_str(r, "day"),
             "total_tss": row_f64(r, "total_tss"),
             "ctl": row_f64(r, "ctl"),
             "atl": row_f64(r, "atl"),
             "tsb": row_f64(r, "tsb"),
             "ramp_rate_7d": row_f64(r, "ramp_rate_7d"),
-        }),
-        None => json!({
-            "day": today,
-            "total_tss": 0.0,
-            "ctl": 0.0,
-            "atl": 0.0,
-            "tsb": 0.0,
-            "ramp_rate_7d": 0.0,
-        }),
+        })
+    } else {
+        let latest_pmc_row = rt
+            .db_first(
+                "SELECT day, total_tss, ctl, atl, tsb, ramp_rate_7d
+                 FROM daily_pmc
+                 WHERE user_id = ? AND day <= ?
+                 ORDER BY day DESC LIMIT 1",
+                &[SqlVal::from(user_id), SqlVal::from(today.as_str())],
+            )
+            .await?;
+        match latest_pmc_row {
+            Some(ref r) => json!({
+                "day": row_str(r, "day"),
+                "total_tss": row_f64(r, "total_tss"),
+                "ctl": row_f64(r, "ctl"),
+                "atl": row_f64(r, "atl"),
+                "tsb": row_f64(r, "tsb"),
+                "ramp_rate_7d": row_f64(r, "ramp_rate_7d"),
+            }),
+            None => json!({
+                "day": today,
+                "total_tss": 0.0,
+                "ctl": 0.0,
+                "atl": 0.0,
+                "tsb": 0.0,
+                "ramp_rate_7d": 0.0,
+            }),
+        }
     };
 
     // Weekly rollups grouped by ISO Monday start date (newest week first)
@@ -122,6 +132,7 @@ pub async fn get_fitness_overview(
                 "week_start": week_start,
                 "rides": acc.rides,
                 "duration_s": acc.duration_s,
+                "hours": to_fixed_dp(acc.duration_s as f64 / 3600.0, 2),
                 "tss": to_fixed_dp(acc.tss, 1),
                 "work_kj": to_fixed_dp(acc.work_kj, 1),
                 "distance_m": to_fixed_dp(acc.distance_m, 1),
@@ -132,8 +143,7 @@ pub async fn get_fitness_overview(
     let day_42 = shift_day(&today, -41).unwrap_or_else(|| today.clone());
     let day_90 = shift_day(&today, -89).unwrap_or_else(|| today.clone());
 
-    let mmp_42_points = fetch_mmp_curve(rt, user_id, &day_42).await?;
-    let mmp_90_points = fetch_mmp_curve(rt, user_id, &day_90).await?;
+    let (mmp_42_points, mmp_90_points) = fetch_mmp_curves(rt, user_id, &day_42, &day_90).await?;
     let cp_estimate = estimate_critical_power(&mmp_42_points);
 
     Ok(json!({
@@ -146,31 +156,52 @@ pub async fn get_fitness_overview(
     }))
 }
 
-async fn fetch_mmp_curve(
+async fn fetch_mmp_curves(
     rt: &dyn Runtime,
     user_id: &str,
-    since_day: &str,
-) -> Result<Vec<MmpPoint>, String> {
+    day_42: &str,
+    day_90: &str,
+) -> Result<(Vec<MmpPoint>, Vec<MmpPoint>), String> {
     let rows = rt
         .db_all(
-            "SELECT rp.duration_s, MAX(rp.watts) AS watts, MAX(rp.w_per_kg) AS w_per_kg
+            "SELECT rp.duration_s,
+                    MAX(CASE WHEN r.ride_day >= ? THEN rp.watts END) AS watts_42,
+                    MAX(rp.watts) AS watts_90,
+                    MAX(CASE WHEN r.ride_day >= ? THEN rp.w_per_kg END) AS w_per_kg_42,
+                    MAX(rp.w_per_kg) AS w_per_kg_90
              FROM ride_peaks rp
              INNER JOIN rides r ON r.ride_uuid = rp.ride_uuid
              WHERE r.user_id = ? AND r.ride_day >= ?
              GROUP BY rp.duration_s
              ORDER BY rp.duration_s ASC",
-            &[SqlVal::from(user_id), SqlVal::from(since_day)],
+            &[
+                SqlVal::from(day_42),
+                SqlVal::from(day_42),
+                SqlVal::from(user_id),
+                SqlVal::from(day_90),
+            ],
         )
         .await?;
 
-    Ok(rows
-        .iter()
-        .map(|r| MmpPoint {
-            duration_s: row_i64(r, "duration_s").max(0) as u32,
-            watts: row_i64(r, "watts").max(0) as u16,
-            w_per_kg: row_opt_f64(r, "w_per_kg"),
-        })
-        .collect())
+    let mut mmp_42 = Vec::new();
+    let mut mmp_90 = Vec::new();
+    for r in &rows {
+        if let Some(watts) = row_opt_i64(r, "watts_42") {
+            mmp_42.push(MmpPoint {
+                duration_s: row_i64(r, "duration_s").max(0) as u32,
+                watts: watts.max(0) as u16,
+                w_per_kg: row_opt_f64(r, "w_per_kg_42"),
+            });
+        }
+        if let Some(watts) = row_opt_i64(r, "watts_90") {
+            mmp_90.push(MmpPoint {
+                duration_s: row_i64(r, "duration_s").max(0) as u32,
+                watts: watts.max(0) as u16,
+                w_per_kg: row_opt_f64(r, "w_per_kg_90"),
+            });
+        }
+    }
+    Ok((mmp_42, mmp_90))
 }
 
 /// True when a `daily_biometrics` row contains at least one populated biometric metric
