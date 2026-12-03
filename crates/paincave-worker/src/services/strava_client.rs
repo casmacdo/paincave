@@ -387,10 +387,11 @@ pub async fn upload_fit_to_strava(
     let fit_bytes = unwrap_fit_zip_bytes(&raw_bytes);
     let parsed = parse_fit_records(&fit_bytes).ok();
     let ride_source = row_str(&ride, "source");
-    let is_virtual = parsed
-        .as_ref()
-        .map(|p| p.sub_sport == Some(58) || (ride_source == "indoor_bridge" && p.has_gps))
-        .unwrap_or(false);
+    let has_gps = parsed.as_ref().is_some_and(|p| p.has_gps);
+    let sub_sport = parsed.as_ref().and_then(|p| p.sub_sport);
+    let is_virtual_gps = has_gps && (sub_sport == Some(58) || ride_source == "indoor_bridge");
+    let is_indoor_without_gps =
+        !has_gps && (ride_source == "indoor_bridge" || matches!(sub_sport, Some(5 | 6)));
 
     let interval_rows = rt
         .db_all(
@@ -418,7 +419,9 @@ pub async fn upload_fit_to_strava(
         .text("external_id", ride_uuid)
         .text("name", &ride_name)
         .text("description", &desc);
-    if is_virtual {
+    if is_virtual_gps {
+        builder = builder.text("sport_type", "VirtualRide");
+    } else if is_indoor_without_gps {
         builder = builder
             .text("sport_type", "VirtualRide")
             .text("trainer", "1");
