@@ -92,6 +92,9 @@ struct EncodedWorkoutStep {
 }
 
 fn encode_fixed_ascii(text: &str, fixed_len: usize) -> Vec<u8> {
+    if fixed_len == 0 {
+        return Vec::new();
+    }
     let mut out = vec![0u8; fixed_len];
     let clean: String = text
         .chars()
@@ -152,18 +155,24 @@ fn build_run_step(
         if let Some([p0, p1]) = step.pace_range_s_per_km {
             let fast_pace = p0.min(p1);
             let slow_pace = p0.max(p1);
-            target_type = fit_wkt_step_target::SPEED;
-            custom_target_low = js_round((1000.0 / slow_pace) * 1000.0).max(100.0) as u32;
-            custom_target_high =
-                (js_round((1000.0 / fast_pace) * 1000.0) as u32).max(custom_target_low + 10);
+            if fast_pace.is_finite() && slow_pace.is_finite() && fast_pace > 0.0 && slow_pace > 0.0
+            {
+                target_type = fit_wkt_step_target::SPEED;
+                custom_target_low = js_round((1000.0 / slow_pace) * 1000.0).max(100.0) as u32;
+                custom_target_high = (js_round((1000.0 / fast_pace) * 1000.0) as u32)
+                    .max(custom_target_low.saturating_add(10));
+            }
         } else if step.pace_zone.is_some() {
             let center_pace = estimate_run_step_pace_s_per_km(step, threshold_pace_s_per_km);
             let fast_pace = center_pace * 0.97;
             let slow_pace = center_pace * 1.03;
-            target_type = fit_wkt_step_target::SPEED;
-            custom_target_low = js_round((1000.0 / slow_pace) * 1000.0).max(100.0) as u32;
-            custom_target_high =
-                (js_round((1000.0 / fast_pace) * 1000.0) as u32).max(custom_target_low + 10);
+            if fast_pace.is_finite() && slow_pace.is_finite() && fast_pace > 0.0 && slow_pace > 0.0
+            {
+                target_type = fit_wkt_step_target::SPEED;
+                custom_target_low = js_round((1000.0 / slow_pace) * 1000.0).max(100.0) as u32;
+                custom_target_high = (js_round((1000.0 / fast_pace) * 1000.0) as u32)
+                    .max(custom_target_low.saturating_add(10));
+            }
         } else if let Some([h0, h1]) = step.hr_range_bpm {
             let low_hr = h0.min(h1);
             let high_hr = h0.max(h1);
@@ -532,8 +541,12 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
 
     let header_size = usize::from(bytes[0]);
     let data_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let valid_header =
-        header_size == 14 && &bytes[8..12] == b".FIT" && header_size + data_size + 2 == bytes.len();
+    let valid_header = header_size == 14
+        && &bytes[8..12] == b".FIT"
+        && header_size
+            .checked_add(data_size)
+            .and_then(|n| n.checked_add(2))
+            == Some(bytes.len());
     let expected_header_crc = compute_fit_crc16(bytes, 0, 12);
     let valid_header_crc =
         valid_header && u16::from_le_bytes([bytes[12], bytes[13]]) == expected_header_crc;
@@ -670,7 +683,7 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
             }
         }
 
-        if def.global_msg == 27 {
+        if def.global_msg == 27 && !def.fields.is_empty() && steps.len() < 1_000 {
             steps.push(step_rec);
         }
     }

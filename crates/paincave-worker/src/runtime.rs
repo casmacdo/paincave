@@ -21,6 +21,7 @@ pub enum HttpMethod {
     Delete,
     Options,
     Head,
+    Other,
 }
 
 impl HttpMethod {
@@ -48,6 +49,7 @@ impl HttpMethod {
             Self::Delete => "DELETE",
             Self::Options => "OPTIONS",
             Self::Head => "HEAD",
+            Self::Other => "OTHER",
         }
     }
 }
@@ -580,20 +582,9 @@ pub fn pct_encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-/// Percent-decode a query parameter or cookie value.
+/// Percent-decode a URL path segment or cookie value without altering literal `+`.
 pub fn pct_decode(s: &str) -> String {
-    url::form_urlencoded::parse(s.as_bytes())
-        .next()
-        .map(|(k, v)| {
-            if v.is_empty() && !s.contains('=') {
-                k.into_owned()
-            } else {
-                // `s` itself had an `=`; reconstruct raw decoded string
-                let decoded: String = percent_decode_raw(s);
-                decoded
-            }
-        })
-        .unwrap_or_else(|| percent_decode_raw(s))
+    percent_decode_raw(s)
 }
 
 fn percent_decode_raw(input: &str) -> String {

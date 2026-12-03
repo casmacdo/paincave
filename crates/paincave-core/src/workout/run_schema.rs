@@ -370,6 +370,9 @@ pub fn flatten_run_workout(
     let mut out = Vec::new();
 
     let mut push_atomic = |step: &RunAtomicStep, repeat_prefix: Option<&str>| {
+        if out.len() >= 1_000 {
+            return;
+        }
         let pace = estimate_run_step_pace_s_per_km(step, tp);
         let duration_s = match step.duration_s {
             Some(d) => d,
@@ -448,24 +451,24 @@ pub fn predict_run_workout_load(
     let mut zones = PowerZoneSeconds::default();
 
     for s in &flat {
-        total_duration_s += s.duration_s;
-        total_distance_m += s.distance_m;
+        total_duration_s = total_duration_s.saturating_add(s.duration_s);
+        total_distance_m = total_distance_m.saturating_add(s.distance_m);
         weighted_if_sq += f64::from(s.duration_s) * s.intensity_factor * s.intensity_factor;
         if s.is_work_interval {
-            quality_seconds += s.duration_s;
+            quality_seconds = quality_seconds.saturating_add(s.duration_s);
         }
         if s.intensity_factor < 0.78 {
-            zones.z1 += s.duration_s;
+            zones.z1 = zones.z1.saturating_add(s.duration_s);
         } else if s.intensity_factor < 0.88 {
-            zones.z2 += s.duration_s;
+            zones.z2 = zones.z2.saturating_add(s.duration_s);
         } else if s.intensity_factor < 0.95 {
-            zones.z3 += s.duration_s;
+            zones.z3 = zones.z3.saturating_add(s.duration_s);
         } else if s.intensity_factor < 1.03 {
-            zones.z4 += s.duration_s;
+            zones.z4 = zones.z4.saturating_add(s.duration_s);
         } else if s.intensity_factor < 1.12 {
-            zones.z5 += s.duration_s;
+            zones.z5 = zones.z5.saturating_add(s.duration_s);
         } else {
-            zones.z6 += s.duration_s;
+            zones.z6 = zones.z6.saturating_add(s.duration_s);
         }
     }
 

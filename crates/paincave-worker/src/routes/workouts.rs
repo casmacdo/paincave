@@ -36,21 +36,36 @@ pub async fn handle_workout_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRes
     };
 
     if let Some(id) = rest.strip_suffix("/export.zwo") {
+        if req.method != HttpMethod::Get {
+            return AppResponse::error(405, "Method not allowed");
+        }
         return export_workout(rt, uid, &pct_decode(id), "zwo").await;
     }
     if let Some(id) = rest.strip_suffix("/export.erg") {
+        if req.method != HttpMethod::Get {
+            return AppResponse::error(405, "Method not allowed");
+        }
         return export_workout(rt, uid, &pct_decode(id), "erg").await;
     }
     if let Some(id) = rest.strip_suffix("/export.fit") {
+        if req.method != HttpMethod::Get {
+            return AppResponse::error(405, "Method not allowed");
+        }
         return export_workout(rt, uid, &pct_decode(id), "fit").await;
     }
     if let Some(id) = rest.strip_suffix("/export") {
+        if req.method != HttpMethod::Get {
+            return AppResponse::error(405, "Method not allowed");
+        }
         let fmt = req
             .query_param("format")
             .unwrap_or_else(|| "fit".to_owned());
         return export_workout(rt, uid, &pct_decode(id), &fmt).await;
     }
     if let Some(id) = rest.strip_suffix("/flattened") {
+        if req.method != HttpMethod::Get {
+            return AppResponse::error(405, "Method not allowed");
+        }
         return flattened_workout(rt, uid, &pct_decode(id)).await;
     }
 

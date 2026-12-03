@@ -85,6 +85,9 @@ fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
 
 /// Minetti-calibrated running energy cost multiplier as a function of grade %.
 pub fn compute_running_grade_factor(grade_pct: f64) -> f64 {
+    if !grade_pct.is_finite() {
+        return 1.0;
+    }
     let g = grade_pct.clamp(-25.0, 25.0) / 100.0;
     let cost =
         155.4 * g.powi(5) - 30.4 * g.powi(4) - 43.3 * g.powi(3) + 46.3 * g.powi(2) + 19.5 * g + 3.6;
@@ -465,9 +468,11 @@ pub fn compute_running_metrics(
 
     let elevation_gain_m = opts
         .session_ascent_m
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or_else(|| to_fixed_dp(elev_gain, 1));
     let elevation_loss_m = opts
         .session_descent_m
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or_else(|| to_fixed_dp(elev_loss, 1));
 
     let avg_pace = if distance_m > 50.0 && duration_s > 0 {
@@ -503,8 +508,10 @@ pub fn compute_running_metrics(
 
     let hours = f64::from(duration_s) / 3600.0;
     let (tss, tss_method) = if let (Some(gp), Some(tp)) = (
-        gap_pace.filter(|&p| p > 0.0),
-        thresholds.threshold_pace_s_per_km.filter(|&t| t > 0.0),
+        gap_pace.filter(|&p| p.is_finite() && p > 0.0),
+        thresholds
+            .threshold_pace_s_per_km
+            .filter(|&t| t.is_finite() && t > 0.0),
     ) {
         let intensity_factor = (tp / gp).min(1.35);
         (
@@ -531,27 +538,28 @@ pub fn compute_running_metrics(
         Some(fit_laps) if !fit_laps.is_empty() => fit_laps
             .iter()
             .map(|l| {
-                let grade_pct = match (l.distance_m, l.elevation_gain_m) {
-                    (Some(d), Some(g)) if d > 20.0 => {
-                        ((g - l.elevation_loss_m.unwrap_or(0.0)) / d) * 100.0
-                    }
+                let clean_dist = l.distance_m.filter(|v| v.is_finite() && *v >= 0.0);
+                let clean_gain = l.elevation_gain_m.filter(|v| v.is_finite() && *v >= 0.0);
+                let clean_loss = l.elevation_loss_m.filter(|v| v.is_finite() && *v >= 0.0);
+                let clean_pace = l.avg_pace_s_per_km.filter(|v| v.is_finite() && *v > 0.0);
+                let grade_pct = match (clean_dist, clean_gain) {
+                    (Some(d), Some(g)) if d > 20.0 => ((g - clean_loss.unwrap_or(0.0)) / d) * 100.0,
                     _ => 0.0,
                 };
-                let lap_gap = l
-                    .avg_pace_s_per_km
-                    .map(|p| to_fixed_dp(p / compute_running_grade_factor(grade_pct), 1));
+                let lap_gap =
+                    clean_pace.map(|p| to_fixed_dp(p / compute_running_grade_factor(grade_pct), 1));
                 RunningLapSummary {
                     lap_index: l.lap_index,
                     duration_s: l.duration_s,
-                    distance_m: l.distance_m,
-                    avg_pace_s_per_km: l.avg_pace_s_per_km,
+                    distance_m: clean_dist,
+                    avg_pace_s_per_km: clean_pace,
                     gap_s_per_km: lap_gap,
                     avg_power: l.avg_power,
                     avg_hr: l.avg_hr,
                     max_hr: l.max_hr,
                     avg_cadence: normalize_running_cadence_spm(l.avg_cadence),
-                    elevation_gain_m: l.elevation_gain_m,
-                    elevation_loss_m: l.elevation_loss_m,
+                    elevation_gain_m: clean_gain,
+                    elevation_loss_m: clean_loss,
                 }
             })
             .collect(),

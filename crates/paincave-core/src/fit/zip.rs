@@ -6,30 +6,52 @@ const SIG_LOCAL_HEADER: u32 = 0x0403_4b50;
 const SIG_CENTRAL_DIR: u32 = 0x0201_4b50;
 const SIG_EOCD: u32 = 0x0605_4b50;
 
+pub const MAX_ZIP_ENTRIES: usize = 256;
+pub const MAX_FIT_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_ZIP_COMPRESSION_RATIO: usize = 100;
+
 fn is_zip_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= 30 && bytes[0..4] == [0x50, 0x4b, 0x03, 0x04]
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
-    let slice = bytes.get(off..off + 2)?;
+    let end = off.checked_add(2)?;
+    let slice = bytes.get(off..end)?;
     Some(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
-    let slice = bytes.get(off..off + 4)?;
+    let end = off.checked_add(4)?;
+    let slice = bytes.get(off..end)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-fn decompress_entry(payload: &[u8], method: u16) -> Option<Vec<u8>> {
+fn decompress_entry(payload: &[u8], method: u16) -> Result<Vec<u8>, String> {
     match method {
-        0 => Some(payload.to_vec()),
-        8 => {
-            let mut decoder = DeflateDecoder::new(payload);
-            let mut out = Vec::new();
-            decoder.read_to_end(&mut out).ok()?;
-            Some(out)
+        0 => {
+            if payload.len() > MAX_FIT_UNCOMPRESSED_BYTES {
+                return Err("FIT ZIP entry exceeds maximum uncompressed size".to_string());
+            }
+            Ok(payload.to_vec())
         }
-        _ => None,
+        8 => {
+            let cap = (MAX_FIT_UNCOMPRESSED_BYTES as u64) + 1;
+            let mut decoder = DeflateDecoder::new(payload).take(cap);
+            let mut out = Vec::new();
+            decoder
+                .read_to_end(&mut out)
+                .map_err(|_| "Failed to inflate FIT ZIP entry".to_string())?;
+            if out.len() > MAX_FIT_UNCOMPRESSED_BYTES {
+                return Err("FIT ZIP entry exceeds 16 MiB decompressed limit".to_string());
+            }
+            if out.len() > 64 * 1024
+                && out.len() > payload.len().saturating_mul(MAX_ZIP_COMPRESSION_RATIO)
+            {
+                return Err("FIT ZIP entry compression ratio exceeds safety limit".to_string());
+            }
+            Ok(out)
+        }
+        _ => Err(format!("Unsupported ZIP compression method {method}")),
     }
 }
 
@@ -62,42 +84,74 @@ fn read_central_directory_entries(bytes: &[u8]) -> Vec<ZipEntryRef> {
     let Some(eocd) = find_eocd(bytes) else {
         return Vec::new();
     };
-    let Some(total_entries) = read_u16_le(bytes, eocd + 10) else {
+    let Some(total_entries) = eocd.checked_add(10).and_then(|o| read_u16_le(bytes, o)) else {
         return Vec::new();
     };
-    let Some(cd_size) = read_u32_le(bytes, eocd + 12) else {
+    let Some(cd_size) = eocd.checked_add(12).and_then(|o| read_u32_le(bytes, o)) else {
         return Vec::new();
     };
-    let Some(cd_offset) = read_u32_le(bytes, eocd + 16) else {
+    let Some(cd_offset) = eocd.checked_add(16).and_then(|o| read_u32_le(bytes, o)) else {
         return Vec::new();
     };
     let cd_offset = cd_offset as usize;
     let cd_size = cd_size as usize;
-    if cd_offset >= bytes.len() || cd_offset.saturating_add(cd_size) > bytes.len() {
+    let Some(cd_end) = cd_offset.checked_add(cd_size) else {
+        return Vec::new();
+    };
+    if cd_offset >= bytes.len() || cd_end > bytes.len() {
         return Vec::new();
     }
 
     let mut entries = Vec::new();
     let mut cursor = cd_offset;
-    for _ in 0..total_entries {
-        if cursor + 46 > cd_offset + cd_size {
+    for _ in 0..usize::from(total_entries).min(MAX_ZIP_ENTRIES) {
+        let Some(entry_hdr_end) = cursor.checked_add(46) else {
+            break;
+        };
+        if entry_hdr_end > cd_end {
             break;
         }
         if read_u32_le(bytes, cursor) != Some(SIG_CENTRAL_DIR) {
             break;
         }
-        let method = read_u16_le(bytes, cursor + 10).unwrap_or(0);
-        let comp_size = read_u32_le(bytes, cursor + 20).unwrap_or(0) as usize;
-        let name_len = usize::from(read_u16_le(bytes, cursor + 28).unwrap_or(0));
-        let extra_len = usize::from(read_u16_le(bytes, cursor + 30).unwrap_or(0));
-        let comment_len = usize::from(read_u16_le(bytes, cursor + 32).unwrap_or(0));
-        let local_header_offset = read_u32_le(bytes, cursor + 42).unwrap_or(0) as usize;
-        let name_start = cursor + 46;
-        if name_start + name_len > bytes.len() {
+        let method = cursor
+            .checked_add(10)
+            .and_then(|o| read_u16_le(bytes, o))
+            .unwrap_or(0);
+        let comp_size = cursor
+            .checked_add(20)
+            .and_then(|o| read_u32_le(bytes, o))
+            .unwrap_or(0) as usize;
+        let name_len = usize::from(
+            cursor
+                .checked_add(28)
+                .and_then(|o| read_u16_le(bytes, o))
+                .unwrap_or(0),
+        );
+        let extra_len = usize::from(
+            cursor
+                .checked_add(30)
+                .and_then(|o| read_u16_le(bytes, o))
+                .unwrap_or(0),
+        );
+        let comment_len = usize::from(
+            cursor
+                .checked_add(32)
+                .and_then(|o| read_u16_le(bytes, o))
+                .unwrap_or(0),
+        );
+        let local_header_offset = cursor
+            .checked_add(42)
+            .and_then(|o| read_u32_le(bytes, o))
+            .unwrap_or(0) as usize;
+        let name_start = entry_hdr_end;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
+        if name_end > bytes.len() {
             break;
         }
-        let file_name =
-            String::from_utf8_lossy(&bytes[name_start..name_start + name_len]).into_owned();
+        let file_name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
         if !file_name.ends_with('/') && comp_size > 0 {
             entries.push(ZipEntryRef {
                 file_name,
@@ -106,16 +160,25 @@ fn read_central_directory_entries(bytes: &[u8]) -> Vec<ZipEntryRef> {
                 local_header_offset,
             });
         }
-        cursor = name_start + name_len + extra_len + comment_len;
+        let Some(next_cursor) = name_end
+            .checked_add(extra_len)
+            .and_then(|n| n.checked_add(comment_len))
+        else {
+            break;
+        };
+        cursor = next_cursor;
     }
     entries
 }
 
-/// Extracts a `.fit` payload from a ZIP archive (handling both standard and Garmin bit-3
-/// streaming data-descriptor ZIPs), returning the input unchanged if not a ZIP.
-pub fn unwrap_fit_zip_bytes(bytes: &[u8]) -> Vec<u8> {
+/// Strictly unwraps a ZIP archive containing a `.fit` payload, rejecting oversized or
+/// high-ratio ZIP bombs with an error. Returns raw bytes unchanged when not a ZIP archive.
+pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
     if !is_zip_bytes(bytes) {
-        return bytes.to_vec();
+        if bytes.len() > MAX_FIT_UNCOMPRESSED_BYTES {
+            return Err("FIT payload exceeds 16 MiB limit".to_string());
+        }
+        return Ok(bytes.to_vec());
     }
 
     let cd_entries = read_central_directory_entries(bytes);
@@ -124,54 +187,143 @@ pub fn unwrap_fit_zip_bytes(bytes: &[u8]) -> Vec<u8> {
             .iter()
             .find(|e| e.file_name.to_ascii_lowercase().ends_with(".fit"))
             .unwrap_or(&cd_entries[0]);
-        if chosen.local_header_offset + 30 <= bytes.len()
+        if let Some(hdr_end) = chosen.local_header_offset.checked_add(30)
+            && hdr_end <= bytes.len()
             && read_u32_le(bytes, chosen.local_header_offset) == Some(SIG_LOCAL_HEADER)
         {
-            let local_name_len =
-                usize::from(read_u16_le(bytes, chosen.local_header_offset + 26).unwrap_or(0));
-            let local_extra_len =
-                usize::from(read_u16_le(bytes, chosen.local_header_offset + 28).unwrap_or(0));
-            let data_start = chosen.local_header_offset + 30 + local_name_len + local_extra_len;
-            if data_start.saturating_add(chosen.comp_size) <= bytes.len() {
-                let payload = &bytes[data_start..data_start + chosen.comp_size];
-                if let Some(extracted) = decompress_entry(payload, chosen.method)
-                    && extracted.len() >= 14
-                {
-                    return extracted;
+            let local_name_len = usize::from(
+                chosen
+                    .local_header_offset
+                    .checked_add(26)
+                    .and_then(|o| read_u16_le(bytes, o))
+                    .unwrap_or(0),
+            );
+            let local_extra_len = usize::from(
+                chosen
+                    .local_header_offset
+                    .checked_add(28)
+                    .and_then(|o| read_u16_le(bytes, o))
+                    .unwrap_or(0),
+            );
+            if let Some(data_start) = hdr_end
+                .checked_add(local_name_len)
+                .and_then(|n| n.checked_add(local_extra_len))
+                && let Some(data_end) = data_start.checked_add(chosen.comp_size)
+                && data_end <= bytes.len()
+            {
+                let payload = &bytes[data_start..data_end];
+                let extracted = decompress_entry(payload, chosen.method)?;
+                if extracted.len() >= 14 {
+                    return Ok(extracted);
                 }
             }
         }
     }
 
     let mut offset = 0usize;
-    while offset + 30 <= bytes.len() {
+    let mut visited = 0usize;
+    while let Some(name_start) = offset.checked_add(30)
+        && name_start <= bytes.len()
+        && visited < MAX_ZIP_ENTRIES
+    {
+        visited += 1;
         if read_u32_le(bytes, offset) != Some(SIG_LOCAL_HEADER) {
             break;
         }
-        let method = read_u16_le(bytes, offset + 8).unwrap_or(0);
-        let comp_size = read_u32_le(bytes, offset + 18).unwrap_or(0) as usize;
-        let name_len = usize::from(read_u16_le(bytes, offset + 26).unwrap_or(0));
-        let extra_len = usize::from(read_u16_le(bytes, offset + 28).unwrap_or(0));
-        let name_start = offset + 30;
-        let data_start = name_start + name_len + extra_len;
-        if name_start + name_len > bytes.len() {
+        let method = offset
+            .checked_add(8)
+            .and_then(|o| read_u16_le(bytes, o))
+            .unwrap_or(0);
+        let comp_size = offset
+            .checked_add(18)
+            .and_then(|o| read_u32_le(bytes, o))
+            .unwrap_or(0) as usize;
+        let name_len = usize::from(
+            offset
+                .checked_add(26)
+                .and_then(|o| read_u16_le(bytes, o))
+                .unwrap_or(0),
+        );
+        let extra_len = usize::from(
+            offset
+                .checked_add(28)
+                .and_then(|o| read_u16_le(bytes, o))
+                .unwrap_or(0),
+        );
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
+        let Some(data_start) = name_end.checked_add(extra_len) else {
+            break;
+        };
+        if name_end > bytes.len() {
             break;
         }
-        let file_name =
-            String::from_utf8_lossy(&bytes[name_start..name_start + name_len]).to_ascii_lowercase();
-        if comp_size > 0 && data_start.saturating_add(comp_size) <= bytes.len() {
-            let payload = &bytes[data_start..data_start + comp_size];
-            if (file_name.ends_with(".fit") || offset == 0)
-                && let Some(extracted) = decompress_entry(payload, method)
-                && extracted.len() >= 14
-            {
-                return extracted;
+        let file_name = String::from_utf8_lossy(&bytes[name_start..name_end]).to_ascii_lowercase();
+        if comp_size > 0
+            && let Some(data_end) = data_start.checked_add(comp_size)
+            && data_end <= bytes.len()
+        {
+            let payload = &bytes[data_start..data_end];
+            if file_name.ends_with(".fit") || offset == 0 {
+                let extracted = decompress_entry(payload, method)?;
+                if extracted.len() >= 14 {
+                    return Ok(extracted);
+                }
             }
-            offset = data_start + comp_size;
+            offset = data_end;
         } else {
             break;
         }
     }
 
-    bytes.to_vec()
+    Err("ZIP archive did not contain a valid FIT payload".to_string())
+}
+
+/// Extracts a `.fit` payload from a ZIP archive (handling both standard and Garmin bit-3
+/// streaming data-descriptor ZIPs) under strict ZIP-bomb bounds, falling back to `bytes` when
+/// decoding fails on non-archive payloads.
+pub fn unwrap_fit_zip_bytes(bytes: &[u8]) -> Vec<u8> {
+    if !is_zip_bytes(bytes) {
+        return bytes.to_vec();
+    }
+    unwrap_fit_zip_bytes_checked(bytes).unwrap_or_else(|_| bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::{Compression, write::DeflateEncoder};
+    use std::io::Write;
+
+    #[test]
+    fn rejects_zip_decompression_bomb() -> Result<(), Box<dyn std::error::Error>> {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        let zeros = vec![0u8; 2 * 1024 * 1024];
+        encoder.write_all(&zeros)?;
+        let deflated = encoder.finish()?;
+        assert!(deflated.len() < 8 * 1024);
+
+        let name = b"bomb.fit";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(&SIG_LOCAL_HEADER.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(deflated.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(zeros.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&deflated);
+
+        match unwrap_fit_zip_bytes_checked(&zip) {
+            Ok(_) => panic!("ratio bomb must be rejected"),
+            Err(err) => assert!(err.contains("ratio") || err.contains("limit")),
+        }
+        Ok(())
+    }
 }

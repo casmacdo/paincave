@@ -119,9 +119,22 @@ async fn main() -> anyhow::Result<()> {
                 synthetic_route,
                 "PainCave trainer-bridge listening"
             );
-            tokio::signal::ctrl_c().await?;
+            #[cfg(unix)]
+            {
+                use tokio::signal::unix::{SignalKind, signal};
+                let mut sigterm = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => { res?; }
+                    _ = sigterm.recv() => {}
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                tokio::signal::ctrl_c().await?;
+            }
             tracing::info!("Shutting down trainer-bridge");
             let _ = handle.shutdown_tx.send(());
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
         Commands::ProbeBle { seconds } => {
             tracing::info!(

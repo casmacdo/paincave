@@ -9,14 +9,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::auth::resolve_auth_secret;
+use crate::auth::{decrypt_provider_secret, encrypt_provider_secret};
 use crate::runtime::{
-    HttpMethod, HttpRequestOut, Runtime, SqlVal, env_non_empty, now_iso_utc, now_unix_s,
-    pct_encode, row_opt_i64, row_opt_str,
+    HttpMethod, HttpRequestOut, Runtime, SqlVal, now_iso_utc, now_unix_s, pct_encode, row_opt_i64,
+    row_opt_str,
 };
 use crate::services::rides_service::BiometricsUpsertRow;
-use paincave_core::crypto::{decrypt_secret, encrypt_secret};
-use paincave_core::fit::unwrap_fit_zip_bytes;
+use paincave_core::fit::unwrap_fit_zip_bytes_checked;
 use paincave_core::physiology::to_fixed_dp;
 
 pub const GARMIN_PERSONAL_API_BASE: &str = "https://personal.connectapi.garmin.com";
@@ -63,18 +62,6 @@ pub struct GarminActivitySummary {
     pub avg_cadence: Option<u16>,
 }
 
-fn require_master_secret(rt: &dyn Runtime) -> Result<String, GarminClientError> {
-    env_non_empty(rt, "SESSION_SIGNING_SECRET")
-        .filter(|s| s.len() >= 16)
-        .or_else(|| resolve_auth_secret(rt))
-        .ok_or_else(|| {
-            GarminClientError::Other(
-                "Encryption secret (SESSION_SIGNING_SECRET / BETTER_AUTH_SECRET) is not configured"
-                    .to_owned(),
-            )
-        })
-}
-
 /// Encrypt and validate a Garmin Personal API key via live token exchange, then save connection in D1.
 pub async fn connect_garmin_personal_key(
     rt: &dyn Runtime,
@@ -87,11 +74,10 @@ pub async fn connect_garmin_personal_key(
             "Garmin Personal API key length must be between 12 and 512 characters".to_owned(),
         ));
     }
-    let master = require_master_secret(rt)?;
-    let encrypted = encrypt_secret(trimmed, &master)
-        .map_err(|e| GarminClientError::Other(format!("Encryption error: {e}")))?;
+    let encrypted = encrypt_provider_secret(rt, trimmed).map_err(GarminClientError::Other)?;
 
     let (jwt, exp) = exchange_garmin_personal_token(rt, trimmed).await?;
+    let encrypted_jwt = encrypt_provider_secret(rt, &jwt).map_err(GarminClientError::Other)?;
     let now = now_iso_utc(rt);
     rt.db_run(
         "INSERT INTO provider_connections (
@@ -107,7 +93,7 @@ pub async fn connect_garmin_personal_key(
         &[
             SqlVal::from(user_id),
             SqlVal::from(encrypted),
-            SqlVal::from(jwt.as_str()),
+            SqlVal::from(encrypted_jwt),
             SqlVal::from(exp),
             SqlVal::from(now),
         ],
@@ -226,28 +212,32 @@ pub async fn get_valid_garmin_access_token(
             GarminClientError::AuthFailed("Garmin Personal API is not connected".to_owned())
         })?;
 
-    let cached_tok = row_opt_str(&row, "access_token").unwrap_or_default();
+    let cached_raw = row_opt_str(&row, "access_token").unwrap_or_default();
     let cached_exp = row_opt_i64(&row, "expires_at").unwrap_or(0);
     let now_s = now_unix_s(rt);
-    if !cached_tok.is_empty() && cached_exp > now_s + 120 {
+    if !cached_raw.is_empty()
+        && cached_exp > now_s + 120
+        && let Ok(cached_tok) = decrypt_provider_secret(rt, &cached_raw)
+        && !cached_tok.is_empty()
+    {
         return Ok(cached_tok);
     }
 
     let encrypted = row_opt_str(&row, "credentials_encrypted").ok_or_else(|| {
         GarminClientError::AuthFailed("Garmin Personal API credentials missing".to_owned())
     })?;
-    let master = require_master_secret(rt)?;
-    let raw_key = decrypt_secret(&encrypted, &master)
-        .map_err(|e| GarminClientError::Other(format!("Failed to decrypt Garmin key: {e}")))?;
+    let raw_key = decrypt_provider_secret(rt, &encrypted).map_err(GarminClientError::Other)?;
 
     let (fresh_tok, fresh_exp) = exchange_garmin_personal_token(rt, &raw_key).await?;
+    let encrypted_jwt =
+        encrypt_provider_secret(rt, &fresh_tok).map_err(GarminClientError::Other)?;
     let now_iso = now_iso_utc(rt);
     rt.db_run(
         "UPDATE provider_connections
          SET access_token = ?, expires_at = ?, last_error = NULL, updated_at = ?
          WHERE user_id = ? AND provider = 'garmin_personal'",
         &[
-            SqlVal::from(fresh_tok.as_str()),
+            SqlVal::from(encrypted_jwt),
             SqlVal::from(fresh_exp),
             SqlVal::from(now_iso),
             SqlVal::from(user_id),
@@ -420,7 +410,8 @@ pub async fn download_garmin_activity_fit(
             resp.text()
         )));
     }
-    Ok(unwrap_fit_zip_bytes(&resp.body))
+    unwrap_fit_zip_bytes_checked(&resp.body)
+        .map_err(|e| GarminClientError::Other(format!("Invalid Garmin FIT ZIP: {e}")))
 }
 
 fn bio_day<'a>(

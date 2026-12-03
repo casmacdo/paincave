@@ -1172,10 +1172,13 @@ impl WorkoutEngine {
         ) {
             if mode == WorkoutStepMode::Erg {
                 let desired = target_watts.unwrap_or(120);
-                match self
-                    .erg_guard
-                    .update(mode, self.elapsed_s, desired, raw.cadence_rpm)
-                {
+                match self.erg_guard.update_with_power(
+                    mode,
+                    self.elapsed_s,
+                    desired,
+                    raw.cadence_rpm,
+                    raw.watts,
+                ) {
                     ErgGuardOutcome::Normal { effective_watts } => {
                         target_watts = Some(effective_watts);
                         self.state = WorkoutExecutionState::Running;
@@ -1191,8 +1194,13 @@ impl WorkoutEngine {
                     }
                 }
             } else {
-                self.erg_guard
-                    .update(mode, self.elapsed_s, 0, raw.cadence_rpm);
+                self.erg_guard.update_with_power(
+                    mode,
+                    self.elapsed_s,
+                    0,
+                    raw.cadence_rpm,
+                    raw.watts,
+                );
                 self.state = WorkoutExecutionState::Running;
             }
 

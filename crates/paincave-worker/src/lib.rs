@@ -40,13 +40,35 @@ pub fn is_dynamic_worker_path(path: &str) -> bool {
         || path.starts_with("/.well-known/")
 }
 
+/// Route-scoped maximum request payload sizes enforced before parsing JSON or multipart bodies.
+pub fn max_body_bytes_for_path(path: &str) -> usize {
+    match path {
+        "/api/rides" | "/api/import/batch" => 16 * 1024 * 1024,
+        "/api/routes/gpx" => 6 * 1024 * 1024,
+        _ => 512 * 1024,
+    }
+}
+
 /// Pure-Rust root request dispatcher shared identically between `wasm32` Workers and native tests.
 pub async fn handle_request(rt: Rc<dyn Runtime>, req: AppRequest) -> AppResponse {
     let request_id = paincave_core::crypto::generate_uuid_v4();
     let path = req.path();
 
-    let mut resp = route_inner(Rc::clone(&rt), &req, &path).await;
+    let mut resp = if req.method == HttpMethod::Other {
+        AppResponse::error(405, "Method not allowed")
+    } else if !matches!(req.method, HttpMethod::Get | HttpMethod::Head)
+        && req.body.len() > max_body_bytes_for_path(&path)
+    {
+        AppResponse::error(413, "Payload too large")
+    } else {
+        route_inner(Rc::clone(&rt), &req, &path).await
+    };
+
     if resp.status >= 500 {
+        let err_detail: String = String::from_utf8_lossy(&resp.body)
+            .chars()
+            .take(500)
+            .collect();
         rt.log_json(
             "error",
             "request error response",
@@ -55,11 +77,27 @@ pub async fn handle_request(rt: Rc<dyn Runtime>, req: AppRequest) -> AppResponse
                 "method": req.method.as_str(),
                 "path": path,
                 "status": resp.status,
+                "detail": err_detail,
             }),
         );
+        if resp.status == 500 {
+            resp = AppResponse::json(
+                500,
+                &json!({
+                    "error": "Internal server error",
+                    "request_id": request_id,
+                }),
+            );
+        }
     }
 
     resp = apply_security_headers(resp, &path, req.method);
+    if req.url.starts_with("https://") {
+        resp = resp.set_header(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        );
+    }
     resp
 }
 
@@ -149,7 +187,11 @@ pub fn apply_security_headers(
         .set_header("X-Content-Type-Options", "nosniff")
         .set_header("X-Frame-Options", "DENY")
         .set_header("Referrer-Policy", "no-referrer");
-    if path.starts_with("/api/") || path.starts_with("/oauth/") {
+    if path.starts_with("/api/")
+        || path.starts_with("/oauth/")
+        || path == "/mcp"
+        || path.starts_with("/mcp/")
+    {
         resp = resp.set_header("Cache-Control", "no-store");
     }
     resp

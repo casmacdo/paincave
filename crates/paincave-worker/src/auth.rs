@@ -19,6 +19,8 @@ pub const DEFAULT_OWNER_USER_ID: &str = "default_owner";
 const SESSION_COOKIE_HTTPS: &str = "__Secure-better-auth.session_token";
 const SESSION_COOKIE_HTTP: &str = "better-auth.session_token";
 const LEGACY_SESSION_COOKIE: &str = "paincave_session";
+const GOOGLE_STATE_COOKIE_HTTPS: &str = "__Secure-paincave_oauth_state";
+const GOOGLE_STATE_COOKIE_HTTP: &str = "paincave_oauth_state";
 const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
 const OAUTH_STATE_TTL_SECS: i64 = 600;
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -75,6 +77,53 @@ pub fn resolve_auth_secret(rt: &dyn Runtime) -> Option<String> {
     env_non_empty(rt, "BETTER_AUTH_SECRET")
         .or_else(|| env_non_empty(rt, "SESSION_SIGNING_SECRET"))
         .filter(|s| s.len() >= 16)
+}
+
+/// Ordered candidate master encryption secrets (`BETTER_AUTH_SECRET`, `SESSION_SIGNING_SECRET`).
+pub fn resolve_encryption_secrets(rt: &dyn Runtime) -> Vec<String> {
+    let mut secrets = Vec::new();
+    for name in ["BETTER_AUTH_SECRET", "SESSION_SIGNING_SECRET"] {
+        if let Some(val) = env_non_empty(rt, name)
+            && val.len() >= 16
+            && !secrets.iter().any(|s| s == &val)
+        {
+            secrets.push(val);
+        }
+    }
+    secrets
+}
+
+/// Encrypt a provider token or credential using the primary configured master secret.
+pub fn encrypt_provider_secret(rt: &dyn Runtime, plaintext: &str) -> Result<String, String> {
+    let secrets = resolve_encryption_secrets(rt);
+    let Some(master) = secrets.first() else {
+        return Err(
+            "Encryption secret (BETTER_AUTH_SECRET / SESSION_SIGNING_SECRET) is not configured"
+                .to_owned(),
+        );
+    };
+    paincave_core::crypto::encrypt_secret(plaintext, master)
+        .map_err(|e| format!("Failed to encrypt provider secret: {e}"))
+}
+
+/// Decrypt a stored provider secret (`enc:v1:...`), falling back cleanly for legacy plaintext rows.
+pub fn decrypt_provider_secret(rt: &dyn Runtime, stored: &str) -> Result<String, String> {
+    if !stored.starts_with("enc:v1:") {
+        return Ok(stored.to_owned());
+    }
+    let secrets = resolve_encryption_secrets(rt);
+    if secrets.is_empty() {
+        return Err(
+            "Encryption secret (BETTER_AUTH_SECRET / SESSION_SIGNING_SECRET) is not configured"
+                .to_owned(),
+        );
+    }
+    for secret in &secrets {
+        if let Ok(plain) = paincave_core::crypto::decrypt_secret(stored, secret) {
+            return Ok(plain);
+        }
+    }
+    Err("Failed to decrypt provider secret".to_owned())
 }
 
 /// Whether Google OAuth credentials + session signing secret are configured.
@@ -333,8 +382,14 @@ pub async fn get_better_auth_session_user(
     let Some(secret) = resolve_auth_secret(rt) else {
         return Ok(None);
     };
+    let is_https = is_https_request(rt, req);
+    let cookie_names: &[&str] = if is_https {
+        &[SESSION_COOKIE_HTTPS]
+    } else {
+        &[SESSION_COOKIE_HTTPS, SESSION_COOKIE_HTTP]
+    };
     let mut raw_token: Option<String> = None;
-    for cookie_name in [SESSION_COOKIE_HTTPS, SESSION_COOKIE_HTTP] {
+    for cookie_name in cookie_names {
         if let Some(val) = req.cookie(cookie_name)
             && let Some(tok) = verify_session_cookie_value(&val, &secret)
         {
@@ -700,10 +755,10 @@ async fn handle_get_session(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         return AppResponse::error(503, "Authentication secret is not configured");
     }
     match get_better_auth_session_user(rt, req).await {
-        Ok(Some((user, token))) => AppResponse::json(
+        Ok(Some((user, _))) => AppResponse::json(
             200,
             &json!({
-                "session": { "token": token, "userId": user.id },
+                "session": { "userId": user.id },
                 "user": user,
             }),
         ),
@@ -810,18 +865,59 @@ async fn handle_social_signin(rt: &dyn Runtime, req: &AppRequest) -> AppResponse
         pct_encode(&challenge),
     );
 
+    let is_https = is_https_request(rt, req);
+    let state_cookie_name = if is_https {
+        GOOGLE_STATE_COOKIE_HTTPS
+    } else {
+        GOOGLE_STATE_COOKIE_HTTP
+    };
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    let state_cookie = format!(
+        "{state_cookie_name}={}; Path=/api/auth/callback/google; HttpOnly; SameSite=Lax; Max-Age={OAUTH_STATE_TTL_SECS}{secure_attr}",
+        pct_encode(&state),
+    );
+
     AppResponse::json(200, &json!({ "url": auth_url, "redirect": true }))
+        .append_header("Set-Cookie", state_cookie)
+}
+
+fn with_cleared_google_state_cookie(
+    resp: AppResponse,
+    rt: &dyn Runtime,
+    req: &AppRequest,
+) -> AppResponse {
+    let is_https = is_https_request(rt, req);
+    resp.append_header(
+        "Set-Cookie",
+        clear_cookie_header(GOOGLE_STATE_COOKIE_HTTPS, true),
+    )
+    .append_header(
+        "Set-Cookie",
+        clear_cookie_header(GOOGLE_STATE_COOKIE_HTTP, is_https),
+    )
 }
 
 async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     let Some(secret) = resolve_auth_secret(rt) else {
-        return AppResponse::error(503, "Authentication secret is not configured");
+        return with_cleared_google_state_cookie(
+            AppResponse::error(503, "Authentication secret is not configured"),
+            rt,
+            req,
+        );
     };
     let Some(client_id) = env_non_empty(rt, "GOOGLE_CLIENT_ID") else {
-        return AppResponse::error(503, "Google OAuth is not configured");
+        return with_cleared_google_state_cookie(
+            AppResponse::error(503, "Google OAuth is not configured"),
+            rt,
+            req,
+        );
     };
     let Some(client_secret) = env_non_empty(rt, "GOOGLE_CLIENT_SECRET") else {
-        return AppResponse::error(503, "Google OAuth is not configured");
+        return with_cleared_google_state_cookie(
+            AppResponse::error(503, "Google OAuth is not configured"),
+            rt,
+            req,
+        );
     };
 
     let state = req.query_param("state").unwrap_or_default();
@@ -829,7 +925,28 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     let oauth_err = req.query_param("error");
 
     if state.is_empty() {
-        return AppResponse::error(400, "Missing OAuth state");
+        return with_cleared_google_state_cookie(
+            AppResponse::error(400, "Missing OAuth state"),
+            rt,
+            req,
+        );
+    }
+
+    let is_https = is_https_request(rt, req);
+    let cookie_state = if is_https {
+        req.cookie(GOOGLE_STATE_COOKIE_HTTPS)
+    } else {
+        req.cookie(GOOGLE_STATE_COOKIE_HTTP)
+            .or_else(|| req.cookie(GOOGLE_STATE_COOKIE_HTTPS))
+    }
+    .map(|v| pct_decode(&v))
+    .unwrap_or_default();
+    if !timing_safe_compare(&cookie_state, &state) {
+        return with_cleared_google_state_cookie(
+            AppResponse::error(400, "Missing or mismatched OAuth state cookie"),
+            rt,
+            req,
+        );
     }
 
     let ident = format!("google-oauth-state:{state}");
@@ -841,43 +958,74 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
         .await
     {
         Ok(Some(r)) => r,
-        Ok(None) => return AppResponse::error(400, "Invalid or expired OAuth state"),
-        Err(e) => return AppResponse::error(500, e),
+        Ok(None) => {
+            return with_cleared_google_state_cookie(
+                AppResponse::error(400, "Invalid or expired OAuth state"),
+                rt,
+                req,
+            );
+        }
+        Err(e) => return with_cleared_google_state_cookie(AppResponse::error(500, e), rt, req),
     };
     let verif_id = row_str(&row, "id");
-    let _ = rt
+    let deleted = rt
         .db_run(
             "DELETE FROM verification WHERE id = ?",
             &[SqlVal::from(verif_id)],
         )
         .await;
+    if !matches!(deleted, Ok(meta) if meta.changes == 1) {
+        return with_cleared_google_state_cookie(
+            AppResponse::error(400, "Invalid or already consumed OAuth state"),
+            rt,
+            req,
+        );
+    }
 
     let expires_at = row_str(&row, "expiresAt");
     let not_expired = parse_flexible_utc(&expires_at)
         .map(|exp| exp > rt.now_utc())
         .unwrap_or(false);
     if !not_expired {
-        return AppResponse::error(400, "OAuth state expired");
+        return with_cleared_google_state_cookie(
+            AppResponse::error(400, "OAuth state expired"),
+            rt,
+            req,
+        );
     }
 
     let payload: OAuthVerificationPayload = match serde_json::from_str(&row_str(&row, "value")) {
         Ok(p) => p,
-        Err(_) => return AppResponse::error(400, "Corrupt OAuth verification state"),
+        Err(_) => {
+            return with_cleared_google_state_cookie(
+                AppResponse::error(400, "Corrupt OAuth verification state"),
+                rt,
+                req,
+            );
+        }
     };
 
     if let Some(err_code) = oauth_err {
-        return AppResponse::redirect(append_error_query(&payload.error_callback_url, &err_code));
+        return with_cleared_google_state_cookie(
+            AppResponse::redirect(append_error_query(&payload.error_callback_url, &err_code)),
+            rt,
+            req,
+        );
     }
     if code.is_empty() {
-        return AppResponse::redirect(append_error_query(
-            &payload.error_callback_url,
-            "missing_code",
-        ));
+        return with_cleared_google_state_cookie(
+            AppResponse::redirect(append_error_query(
+                &payload.error_callback_url,
+                "missing_code",
+            )),
+            rt,
+            req,
+        );
     }
 
     let base_url = match resolve_public_origin(rt, req) {
         Ok(u) => u,
-        Err(msg) => return AppResponse::error(500, msg),
+        Err(msg) => return with_cleared_google_state_cookie(AppResponse::error(500, msg), rt, req),
     };
     let redirect_uri = format!("{base_url}/api/auth/callback/google");
 
@@ -903,17 +1051,23 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     {
         Ok(r) if r.is_ok() => r,
         _ => {
-            return AppResponse::redirect(append_error_query(
-                &payload.error_callback_url,
-                "oauth_token_exchange_failed",
-            ));
+            return with_cleared_google_state_cookie(
+                AppResponse::redirect(append_error_query(
+                    &payload.error_callback_url,
+                    "oauth_token_exchange_failed",
+                )),
+                rt,
+                req,
+            );
         }
     };
 
     #[derive(Deserialize)]
     struct GoogleTokenJson {
         access_token: String,
+        #[allow(dead_code)]
         refresh_token: Option<String>,
+        #[allow(dead_code)]
         id_token: Option<String>,
         scope: Option<String>,
     }
@@ -929,10 +1083,14 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     let token_json: GoogleTokenJson = match token_resp.json() {
         Ok(t) => t,
         Err(_) => {
-            return AppResponse::redirect(append_error_query(
-                &payload.error_callback_url,
-                "invalid_token_response",
-            ));
+            return with_cleared_google_state_cookie(
+                AppResponse::redirect(append_error_query(
+                    &payload.error_callback_url,
+                    "invalid_token_response",
+                )),
+                rt,
+                req,
+            );
         }
     };
 
@@ -950,29 +1108,53 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
     {
         Ok(r) if r.is_ok() => r,
         _ => {
-            return AppResponse::redirect(append_error_query(
-                &payload.error_callback_url,
-                "userinfo_failed",
-            ));
+            return with_cleared_google_state_cookie(
+                AppResponse::redirect(append_error_query(
+                    &payload.error_callback_url,
+                    "userinfo_failed",
+                )),
+                rt,
+                req,
+            );
         }
     };
     let info: GoogleUserInfo = match userinfo_resp.json() {
         Ok(u) => u,
         Err(_) => {
-            return AppResponse::redirect(append_error_query(
-                &payload.error_callback_url,
-                "invalid_userinfo",
-            ));
+            return with_cleared_google_state_cookie(
+                AppResponse::redirect(append_error_query(
+                    &payload.error_callback_url,
+                    "invalid_userinfo",
+                )),
+                rt,
+                req,
+            );
         }
     };
-    if info.email_verified == Some(false) {
-        return AppResponse::redirect(append_error_query(
-            &payload.error_callback_url,
-            "email_not_verified",
-        ));
+    if info.email_verified != Some(true) {
+        return with_cleared_google_state_cookie(
+            AppResponse::redirect(append_error_query(
+                &payload.error_callback_url,
+                "email_not_verified",
+            )),
+            rt,
+            req,
+        );
     }
 
     let norm_email = info.email.trim().to_ascii_lowercase();
+    let allowed = parse_allowed_user_emails(rt);
+    if !allowed.is_empty() && !allowed.iter().any(|a| a == &norm_email) {
+        return with_cleared_google_state_cookie(
+            AppResponse::redirect(append_error_query(
+                &payload.error_callback_url,
+                "access_denied",
+            )),
+            rt,
+            req,
+        );
+    }
+
     let existing = rt
         .db_first(
             "SELECT id, email, name, image FROM user WHERE lower(email) = ?",
@@ -1019,15 +1201,19 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
         {
             Ok(u) => u,
             Err(err) => {
-                return AppResponse::redirect(append_error_query(
-                    &payload.error_callback_url,
-                    err.message(),
-                ));
+                return with_cleared_google_state_cookie(
+                    AppResponse::redirect(append_error_query(
+                        &payload.error_callback_url,
+                        err.message(),
+                    )),
+                    rt,
+                    req,
+                );
             }
         }
     };
 
-    // Link / update Google OAuth account row
+    // Link / update Google OAuth account row (do not persist unused Google tokens)
     let _ = rt
         .db_run(
             "DELETE FROM account WHERE userId = ? AND providerId = 'google'",
@@ -1039,14 +1225,11 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
         .db_run(
             "INSERT INTO account
                (id, accountId, providerId, userId, accessToken, refreshToken, idToken, scope, createdAt, updatedAt)
-             VALUES (?, ?, 'google', ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, 'google', ?, NULL, NULL, NULL, ?, ?, ?)",
             &[
                 SqlVal::from(account_id),
                 SqlVal::from(info.sub),
                 SqlVal::from(user.id.as_str()),
-                SqlVal::from(token_json.access_token),
-                SqlVal::from(token_json.refresh_token),
-                SqlVal::from(token_json.id_token),
                 SqlVal::from(token_json.scope),
                 SqlVal::from(now_str.as_str()),
                 SqlVal::from(now_str.as_str()),
@@ -1073,11 +1256,10 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
         )
         .await
     {
-        return AppResponse::error(500, e);
+        return with_cleared_google_state_cookie(AppResponse::error(500, e), rt, req);
     }
 
     let signed_cookie_val = pct_encode(&sign_session_cookie_value(&session_token, &secret));
-    let is_https = is_https_request(rt, req);
     let cookie_name = if is_https {
         SESSION_COOKIE_HTTPS
     } else {
@@ -1088,7 +1270,11 @@ async fn handle_google_callback(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
         "{cookie_name}={signed_cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure_attr}"
     );
 
-    AppResponse::redirect(payload.callback_url).append_header("Set-Cookie", set_cookie)
+    with_cleared_google_state_cookie(
+        AppResponse::redirect(payload.callback_url).append_header("Set-Cookie", set_cookie),
+        rt,
+        req,
+    )
 }
 
 async fn handle_list_tokens(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -1186,7 +1372,14 @@ async fn handle_delete_token(rt: &dyn Runtime, req: &AppRequest, hash: &str) -> 
 
 fn sanitize_relative_redirect(raw: Option<&str>) -> String {
     match raw {
-        Some(s) if s.starts_with('/') && !s.starts_with("//") => s.to_owned(),
+        Some(s)
+            if s.starts_with('/')
+                && !s.starts_with("//")
+                && !s.contains('\\')
+                && !s.bytes().any(|b| b < 0x20 || b == 0x7f) =>
+        {
+            s.to_owned()
+        }
         _ => "/".to_owned(),
     }
 }
@@ -1203,21 +1396,36 @@ fn append_error_query(target: &str, err_code: &str) -> String {
     }
 }
 
-fn is_https_request(rt: &dyn Runtime, req: &AppRequest) -> bool {
+/// True when the request arrived over HTTPS (taking `PUBLIC_APP_URL` into account).
+pub fn is_https_request(rt: &dyn Runtime, req: &AppRequest) -> bool {
     if let Ok(origin) = resolve_public_origin(rt, req) {
         return origin.starts_with("https://");
     }
     req.url.starts_with("https://")
 }
 
-fn clear_cookie_header(name: &str, secure: bool) -> String {
+/// Build an expiring `Set-Cookie` header value clearing `name`.
+pub fn clear_cookie_header(name: &str, secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
     format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::append_error_query;
+    use super::{append_error_query, sanitize_relative_redirect};
+
+    #[test]
+    fn sanitize_relative_redirect_blocks_open_redirects_and_control_chars() {
+        assert_eq!(sanitize_relative_redirect(Some("/settings")), "/settings");
+        assert_eq!(sanitize_relative_redirect(Some("//evil.com")), "/");
+        assert_eq!(sanitize_relative_redirect(Some("/\\evil.com")), "/");
+        assert_eq!(sanitize_relative_redirect(Some("https://evil.com")), "/");
+        assert_eq!(
+            sanitize_relative_redirect(Some("/ok\r\nSet-Cookie: a=1")),
+            "/"
+        );
+        assert_eq!(sanitize_relative_redirect(None), "/");
+    }
 
     #[test]
     fn append_error_query_preserves_fragments_and_existing_params() {

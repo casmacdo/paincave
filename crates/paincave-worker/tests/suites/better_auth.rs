@@ -134,10 +134,19 @@ fn accepts_google_session_and_approves_mcp_oauth() {
             )
             .await;
         assert_eq!(auth_get.status, 200);
-        assert!(resp_text(&auth_get).contains("Signed in as <strong>owner@example.com</strong>"));
+        let get_html = resp_text(&auth_get);
+        assert!(get_html.contains("Signed in as <strong>owner@example.com</strong>"));
+        let csrf_token = get_html
+            .split("name=\"csrf_token\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("")
+            .to_owned();
+        assert!(!csrf_token.is_empty());
 
         let form_body = format!(
-            "client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=xyz&code_challenge=0123456789abcdefghijklmnopqrstuvwxyz&code_challenge_method=S256&scope=mcp%3Atools"
+            "client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=xyz&code_challenge=0123456789abcdefghijklmnopqrstuvwxyz&code_challenge_method=S256&scope=mcp%3Atools&csrf_token={}",
+            paincave_worker::runtime::pct_encode(&csrf_token),
         );
         let unauth_post = rt
             .req(
@@ -152,11 +161,43 @@ fn accepts_google_session_and_approves_mcp_oauth() {
         assert!(unauth_html.contains("Sign In with Google"));
         assert!(unauth_html.contains("returnTo=%2Foauth%2Fauthorize"));
 
+        let cross_origin_post = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/oauth/authorize",
+                vec![
+                    ("Origin", "https://evil.example"),
+                    ("Cookie", &cookie),
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                ],
+                form_body.as_bytes().to_vec(),
+            )
+            .await;
+        assert_eq!(cross_origin_post.status, 403);
+
+        let missing_csrf_post = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/oauth/authorize",
+                vec![
+                    ("Origin", "https://paincave.test"),
+                    ("Cookie", &cookie),
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                ],
+                format!(
+                    "client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=xyz&code_challenge=0123456789abcdefghijklmnopqrstuvwxyz&code_challenge_method=S256&scope=mcp%3Atools"
+                )
+                .into_bytes(),
+            )
+            .await;
+        assert_eq!(missing_csrf_post.status, 403);
+
         let auth_post = rt
             .req(
                 HttpMethod::Post,
                 "https://paincave.test/oauth/authorize",
                 vec![
+                    ("Origin", "https://paincave.test"),
                     ("Cookie", &cookie),
                     ("Content-Type", "application/x-www-form-urlencoded"),
                 ],
@@ -286,5 +327,317 @@ fn allows_multiple_allowlisted_emails_with_first_indoor_trainer_only() {
                 .await
                 .err();
         assert!(matches!(stranger, Some(AuthCreateError::Forbidden(_))));
+    });
+}
+
+#[test]
+fn enforces_body_limits_http_methods_mcp_batch_dcr_caps_and_google_oauth_guards() {
+    use paincave_worker::runtime::HttpResponseOut;
+
+    run_local(|rt| async move {
+        rt.set_env("ALLOWED_OWNER_EMAIL", Some("owner@example.com"));
+        let cookie = create_test_session(&rt, "Owner", "owner@example.com", true, true).await;
+
+        // 405 on unknown HTTP method & non-GET workout flattened/export routes
+        let bad_method = rt
+            .req(
+                HttpMethod::Other,
+                "https://paincave.test/api/health",
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(bad_method.status, 405);
+
+        let bad_export = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/workouts/w1/flattened",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(bad_export.status, 405);
+
+        // 413 on oversized general API payload (>512 KiB)
+        let huge = vec![b'a'; 600 * 1024];
+        let too_big = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/workouts",
+                vec![("Cookie", &cookie), ("Content-Type", "application/json")],
+                huge,
+            )
+            .await;
+        assert_eq!(too_big.status, 413);
+
+        // MCP batch > 20 rejected
+        let batch_items: Vec<_> = (0..21)
+            .map(|i| json!({ "jsonrpc": "2.0", "id": i, "method": "ping" }))
+            .collect();
+        let mcp_batch = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/mcp",
+                vec![(
+                    "Authorization",
+                    &format!("Bearer {}", crate::common::TEST_MCP_TOKEN),
+                )],
+                &json!(batch_items),
+            )
+            .await;
+        assert_eq!(mcp_batch.status, 400);
+
+        // Unsafe DCR redirect_uri rejected
+        for bad_uri in [
+            "javascript:alert(1)",
+            "http://evil.example/cb",
+            "https://user:pass@evil.example/cb",
+            "https://client.example/cb#frag",
+        ] {
+            let bad_dcr = rt
+                .json_req(
+                    HttpMethod::Post,
+                    "https://paincave.test/oauth/register",
+                    vec![],
+                    &json!({ "redirect_uris": [bad_uri] }),
+                )
+                .await;
+            assert_eq!(bad_dcr.status, 400, "uri {bad_uri} should fail");
+        }
+
+        // Google OAuth: state cookie required, email_verified == Some(true) required,
+        // existing un-allowlisted user blocked, and unused Google tokens stored as NULL
+        let social = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/api/auth/sign-in/social",
+                vec![("Origin", "https://paincave.test")],
+                &json!({
+                    "provider": "google",
+                    "callbackURL": "/#overview",
+                    "errorCallbackURL": "/",
+                }),
+            )
+            .await;
+        assert_eq!(social.status, 200);
+        let oauth_state_cookie = social
+            .header_all("Set-Cookie")
+            .into_iter()
+            .find_map(|h| h.split(';').next().map(str::trim))
+            .filter(|kv| kv.starts_with("__Secure-paincave_oauth_state="))
+            .unwrap_or("")
+            .to_owned();
+        assert!(!oauth_state_cookie.is_empty());
+
+        let auth_url_str = resp_val(&social)["url"].as_str().unwrap_or("").to_owned();
+        let state_param = url::Url::parse(&auth_url_str)
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_default();
+
+        // Missing cookie -> 400
+        let missing_cookie_cb = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/api/auth/callback/google?code=c1&state={}",
+                    paincave_worker::runtime::pct_encode(&state_param)
+                ),
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(missing_cookie_cb.status, 400);
+
+        // Mock Google token + userinfo with verified=false first
+        let social2 = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/api/auth/sign-in/social",
+                vec![("Origin", "https://paincave.test")],
+                &json!({ "provider": "google" }),
+            )
+            .await;
+        let state_cookie_2 = social2
+            .header_all("Set-Cookie")
+            .into_iter()
+            .find_map(|h| h.split(';').next().map(str::trim))
+            .filter(|kv| kv.starts_with("__Secure-paincave_oauth_state="))
+            .unwrap_or("")
+            .to_owned();
+        let state_2 = url::Url::parse(resp_val(&social2)["url"].as_str().unwrap_or(""))
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_default();
+
+        let verified_flag = std::rc::Rc::new(std::cell::Cell::new(false));
+        let vf = std::rc::Rc::clone(&verified_flag);
+        rt.set_http_mock(move |req| {
+            if req.url == "https://oauth2.googleapis.com/token" {
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: serde_json::to_vec(&json!({
+                        "access_token": "google-secret-access",
+                        "refresh_token": "google-secret-refresh",
+                        "id_token": "google-secret-id",
+                        "scope": "openid email profile",
+                    }))
+                    .unwrap_or_default(),
+                };
+            }
+            if req.url == "https://openidconnect.googleapis.com/v1/userinfo" {
+                let verified_field = if vf.get() {
+                    json!(true)
+                } else {
+                    serde_json::Value::Null
+                };
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                    body: serde_json::to_vec(&json!({
+                        "sub": "google-sub-1",
+                        "email": "owner@example.com",
+                        "email_verified": verified_field,
+                        "name": "Owner",
+                    }))
+                    .unwrap_or_default(),
+                };
+            }
+            HttpResponseOut {
+                status: 404,
+                headers: vec![],
+                body: vec![],
+            }
+        });
+
+        let unverified_cb = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/api/auth/callback/google?code=c2&state={}",
+                    paincave_worker::runtime::pct_encode(&state_2)
+                ),
+                vec![("Cookie", &state_cookie_2)],
+                vec![],
+            )
+            .await;
+        assert_eq!(unverified_cb.status, 302);
+        assert!(
+            unverified_cb
+                .header("Location")
+                .unwrap_or("")
+                .contains("email_not_verified")
+        );
+
+        // Verified callback succeeds and stores NULL Google tokens
+        verified_flag.set(true);
+        let social3 = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/api/auth/sign-in/social",
+                vec![("Origin", "https://paincave.test")],
+                &json!({ "provider": "google", "callbackURL": "/#ok" }),
+            )
+            .await;
+        let state_cookie_3 = social3
+            .header_all("Set-Cookie")
+            .into_iter()
+            .find_map(|h| h.split(';').next().map(str::trim))
+            .filter(|kv| kv.starts_with("__Secure-paincave_oauth_state="))
+            .unwrap_or("")
+            .to_owned();
+        let state_3 = url::Url::parse(resp_val(&social3)["url"].as_str().unwrap_or(""))
+            .ok()
+            .and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "state")
+                    .map(|(_, v)| v.into_owned())
+            })
+            .unwrap_or_default();
+
+        let ok_cb = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/api/auth/callback/google?code=c3&state={}",
+                    paincave_worker::runtime::pct_encode(&state_3)
+                ),
+                vec![("Cookie", &state_cookie_3)],
+                vec![],
+            )
+            .await;
+        assert_eq!(ok_cb.status, 302);
+        assert_eq!(ok_cb.header("Location"), Some("/#ok"));
+
+        let acct = rt
+            .db_first(
+                "SELECT accessToken, refreshToken, idToken FROM account WHERE providerId = 'google'",
+                &[],
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        assert_eq!(acct.get("accessToken"), Some(&serde_json::Value::Null));
+        assert_eq!(acct.get("refreshToken"), Some(&serde_json::Value::Null));
+        assert_eq!(acct.get("idToken"), Some(&serde_json::Value::Null));
+
+        // get-session omits raw session token
+        let gs = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/auth/get-session",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(gs.status, 200);
+        assert!(resp_val(&gs)["session"].get("token").is_none());
+
+        // DCR eviction preserves active clients with valid non-revoked tokens
+        let active_client_id = "mcp_active_protected_client";
+        let _ = rt
+            .db_run(
+                "INSERT INTO mcp_oauth_clients (client_id, client_name, redirect_uris_json, token_endpoint_auth_method, created_at)
+                 VALUES (?, 'Active Client', '[\"https://client.example/cb\"]', 'none', '2000-01-01T00:00:00Z')",
+                &[SqlVal::from(active_client_id)],
+            )
+            .await;
+        let _ = rt
+            .db_run(
+                "INSERT INTO mcp_oauth_tokens (token_hash, refresh_token_hash, user_id, client_id, scope, expires_at, refresh_expires_at, revoked, created_at)
+                 VALUES ('tok_hash_active', 'ref_hash_active', 'default_owner', ?, 'mcp:tools', 4102444800, 4102444800, 0, '2026-01-01T00:00:00Z')",
+                &[SqlVal::from(active_client_id)],
+            )
+            .await;
+        for i in 0..55 {
+            let _ = rt
+                .json_req(
+                    HttpMethod::Post,
+                    "https://paincave.test/oauth/register",
+                    vec![],
+                    &json!({ "client_name": format!("Temp {i}"), "redirect_uris": ["https://client.example/cb"] }),
+                )
+                .await;
+        }
+        let still_exists = rt
+            .db_first(
+                "SELECT client_id FROM mcp_oauth_clients WHERE client_id = ?",
+                &[SqlVal::from(active_client_id)],
+            )
+            .await
+            .ok()
+            .flatten();
+        assert!(still_exists.is_some());
     });
 }

@@ -10,6 +10,7 @@ use crate::runtime::{AppRequest, AppResponse, HttpMethod, Runtime};
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+const MAX_MCP_BATCH_SIZE: usize = 20;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
@@ -44,6 +45,16 @@ pub async fn handle_mcp_request(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
                     return AppResponse::json(
                         400,
                         &rpc_error(Value::Null, -32600, "Invalid empty JSON-RPC batch"),
+                    );
+                }
+                if arr.len() > MAX_MCP_BATCH_SIZE {
+                    return AppResponse::json(
+                        400,
+                        &rpc_error(
+                            Value::Null,
+                            -32600,
+                            &format!("JSON-RPC batch exceeds maximum size ({MAX_MCP_BATCH_SIZE})"),
+                        ),
                     );
                 }
                 let mut responses = Vec::new();

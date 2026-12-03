@@ -7,6 +7,9 @@ use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::TelemetrySample;
 
 const FIT_EPOCH_UNIX_S: i64 = 631_065_600; // 1989-12-31T00:00:00Z
+const MAX_FIT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FIT_RECORDS: usize = 100_000;
+const MAX_FIT_LAPS: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,6 +197,9 @@ fn fit_timestamp_to_iso(fit_ts: u32) -> String {
 /// Pure-Rust FIT v1/v2 decoder extracting multi-sport session metadata (msg 18),
 /// lap splits (msg 19), and 1Hz telemetry records (msg 20).
 pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
+    if fit_bytes.len() > MAX_FIT_BYTES {
+        return Err("FIT file exceeds maximum allowed size (16 MiB)".to_string());
+    }
     if fit_bytes.len() < 14 {
         return Err("FIT file too short".to_string());
     }
@@ -293,9 +299,12 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         } else {
             header & 0x0f
         };
-        let Some(def) = local_defs.get(&local_num).cloned() else {
+        let Some(def) = local_defs.get(&local_num) else {
             break;
         };
+        if def.fields.is_empty() && def.dev_bytes == 0 {
+            return Err("Malformed FIT file: zero-length data record definition".to_string());
+        }
 
         let compressed_ts = if is_compressed_ts {
             let time_offset = u32::from(header & 0x1f);
@@ -357,7 +366,6 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                             && semi != i32::MAX
                         {
                             lat_deg = Some((f64::from(semi) * 180.0) / 2_147_483_648.0);
-                            has_gps = true;
                         }
                     }
                     (1, 4) => {
@@ -365,7 +373,6 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                             && semi != i32::MAX
                         {
                             lon_deg = Some((f64::from(semi) * 180.0) / 2_147_483_648.0);
-                            has_gps = true;
                         }
                     }
                     (2, 2) if val != 0xffff => {
@@ -448,6 +455,14 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         cursor = cursor.saturating_add(def.dev_bytes).min(data_end);
 
         if def.global_msg_num == 20 {
+            if raw_records.len() >= MAX_FIT_RECORDS {
+                return Err(format!(
+                    "FIT record count exceeds maximum allowed ({MAX_FIT_RECORDS})"
+                ));
+            }
+            if valid_gps_coords(lat_deg, lon_deg).is_some() {
+                has_gps = true;
+            }
             raw_records.push(RawRecord {
                 ts,
                 watts,
@@ -460,6 +475,11 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                 elevation_m,
             });
         } else if def.global_msg_num == 19 {
+            if laps.len() >= MAX_FIT_LAPS {
+                return Err(format!(
+                    "FIT lap count exceeds maximum allowed ({MAX_FIT_LAPS})"
+                ));
+            }
             let duration_s = lap_timer_s.or(lap_elapsed_s).unwrap_or(0);
             let resolved_speed = lap_avg_speed_mps.or_else(|| match (lap_distance_m, duration_s) {
                 (Some(d), dur) if dur > 0 => Some(d / f64::from(dur)),
@@ -562,7 +582,7 @@ pub fn downsample_records(
                     watts: s.watts,
                     hr_bpm: s.hr_bpm.map(u16::from),
                     cadence_rpm: s.cadence_rpm.map(u16::from),
-                    speed_kph: s.speed_kph,
+                    speed_kph: s.speed_kph.filter(|v| v.is_finite() && *v >= 0.0),
                     lat_deg: coords.map(|(lat, _)| lat),
                     lon_deg: coords.map(|(_, lon)| lon),
                     elevation_m: s.elevation_m.filter(|e| e.is_finite()),
@@ -571,79 +591,77 @@ pub fn downsample_records(
             .collect();
     }
 
-    let mut buckets: BTreeMap<u32, Vec<&TelemetrySample>> = BTreeMap::new();
+    #[derive(Default)]
+    struct BucketAccum {
+        w_sum: f64,
+        w_cnt: usize,
+        h_sum: f64,
+        h_cnt: usize,
+        c_sum: f64,
+        c_cnt: usize,
+        spd_sum: f64,
+        spd_cnt: usize,
+        lat_deg: Option<f64>,
+        lon_deg: Option<f64>,
+        elevation_m: Option<f64>,
+    }
+
+    let mut buckets: BTreeMap<u32, BucketAccum> = BTreeMap::new();
     for s in samples {
         let key = (s.t_s / bucket) * bucket;
-        buckets.entry(key).or_default().push(s);
+        let acc = buckets.entry(key).or_default();
+        if let Some(w) = s.watts {
+            acc.w_sum += f64::from(w);
+            acc.w_cnt += 1;
+        }
+        if let Some(h) = s.hr_bpm {
+            acc.h_sum += f64::from(h);
+            acc.h_cnt += 1;
+        }
+        if let Some(c) = s.cadence_rpm {
+            acc.c_sum += f64::from(c);
+            acc.c_cnt += 1;
+        }
+        if let Some(spd) = s.speed_kph.filter(|v| v.is_finite() && *v >= 0.0) {
+            acc.spd_sum += spd;
+            acc.spd_cnt += 1;
+        }
+        if let Some((lat, lon)) = valid_gps_coords(s.lat_deg, s.lon_deg) {
+            acc.lat_deg = Some(lat);
+            acc.lon_deg = Some(lon);
+        }
+        if let Some(elevation) = s.elevation_m.filter(|e| e.is_finite()) {
+            acc.elevation_m = Some(elevation);
+        }
     }
 
     buckets
         .into_iter()
-        .map(|(t_s, group)| {
-            let mut w_sum = 0.0_f64;
-            let mut w_cnt = 0usize;
-            let mut h_sum = 0.0_f64;
-            let mut h_cnt = 0usize;
-            let mut c_sum = 0.0_f64;
-            let mut c_cnt = 0usize;
-            let mut spd_sum = 0.0_f64;
-            let mut spd_cnt = 0usize;
-            let mut lat_deg: Option<f64> = None;
-            let mut lon_deg: Option<f64> = None;
-            let mut elevation_m: Option<f64> = None;
-
-            for s in group {
-                if let Some(w) = s.watts {
-                    w_sum += f64::from(w);
-                    w_cnt += 1;
-                }
-                if let Some(h) = s.hr_bpm {
-                    h_sum += f64::from(h);
-                    h_cnt += 1;
-                }
-                if let Some(c) = s.cadence_rpm {
-                    c_sum += f64::from(c);
-                    c_cnt += 1;
-                }
-                if let Some(spd) = s.speed_kph {
-                    spd_sum += spd;
-                    spd_cnt += 1;
-                }
-                if let Some((lat, lon)) = valid_gps_coords(s.lat_deg, s.lon_deg) {
-                    lat_deg = Some(lat);
-                    lon_deg = Some(lon);
-                }
-                if let Some(elevation) = s.elevation_m.filter(|e| e.is_finite()) {
-                    elevation_m = Some(elevation);
-                }
-            }
-
-            DownsampledPoint {
-                t_s,
-                watts: if w_cnt > 0 {
-                    Some(js_round(w_sum / (w_cnt as f64)) as u16)
-                } else {
-                    None
-                },
-                hr_bpm: if h_cnt > 0 {
-                    Some(js_round(h_sum / (h_cnt as f64)) as u16)
-                } else {
-                    None
-                },
-                cadence_rpm: if c_cnt > 0 {
-                    Some(js_round(c_sum / (c_cnt as f64)) as u16)
-                } else {
-                    None
-                },
-                speed_kph: if spd_cnt > 0 {
-                    Some(to_fixed_dp(spd_sum / (spd_cnt as f64), 1))
-                } else {
-                    None
-                },
-                lat_deg,
-                lon_deg,
-                elevation_m,
-            }
+        .map(|(t_s, acc)| DownsampledPoint {
+            t_s,
+            watts: if acc.w_cnt > 0 {
+                Some(js_round(acc.w_sum / (acc.w_cnt as f64)) as u16)
+            } else {
+                None
+            },
+            hr_bpm: if acc.h_cnt > 0 {
+                Some(js_round(acc.h_sum / (acc.h_cnt as f64)) as u16)
+            } else {
+                None
+            },
+            cadence_rpm: if acc.c_cnt > 0 {
+                Some(js_round(acc.c_sum / (acc.c_cnt as f64)) as u16)
+            } else {
+                None
+            },
+            speed_kph: if acc.spd_cnt > 0 {
+                Some(to_fixed_dp(acc.spd_sum / (acc.spd_cnt as f64), 1))
+            } else {
+                None
+            },
+            lat_deg: acc.lat_deg,
+            lon_deg: acc.lon_deg,
+            elevation_m: acc.elevation_m,
         })
         .collect()
 }
@@ -684,5 +702,33 @@ mod tests {
         assert_eq!(grouped.len(), 1);
         assert_eq!(grouped[0].lat_deg, Some(45.5));
         assert_eq!(grouped[0].lon_deg, Some(-73.5));
+    }
+
+    #[test]
+    fn parse_fit_rejects_oversized_and_zero_byte_definition_and_ignores_null_island() {
+        let oversized = vec![0u8; MAX_FIT_BYTES + 1];
+        assert!(parse_fit_records(&oversized).is_err());
+
+        // Minimal 14-byte FIT header + 0-field record definition + 1 data byte -> must not spin
+        let mut zero_def = vec![
+            14, 0x10, 0x00, 0x00, 7, 0, 0, 0, b'.', b'F', b'I', b'T', 0x00, 0x00, 0x40, 0x00, 0x00,
+            20, 0x00, 0x00, 0x00,
+        ];
+        let zero_def_data_len = (zero_def.len() as u32 - 14).to_le_bytes();
+        zero_def[4..8].copy_from_slice(&zero_def_data_len);
+        assert!(parse_fit_records(&zero_def).is_err());
+
+        // Valid definition for record msg 20 with (0,4) lat=0 and (1,4) lon=0 (null island)
+        let mut null_island = vec![
+            14, 0x10, 0x00, 0x00, 0, 0, 0, 0, b'.', b'F', b'I', b'T', 0x00, 0x00, 0x40, 0x00, 0x00,
+            20, 0x00, 2, 0, 4, 0x85, 1, 4, 0x85, 0x00, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let null_island_data_len = (null_island.len() as u32 - 14).to_le_bytes();
+        null_island[4..8].copy_from_slice(&null_island_data_len);
+        let parsed = match parse_fit_records(&null_island) {
+            Ok(p) => p,
+            Err(e) => panic!("null island record should parse: {e}"),
+        };
+        assert!(!parsed.has_gps);
     }
 }

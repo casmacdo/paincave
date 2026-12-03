@@ -1,10 +1,38 @@
 use std::f64::consts::PI;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::physiology::to_fixed_dp;
 use crate::protocol::{RoutePoint, TelemetrySample};
+
+const MAX_GPX_BYTES: usize = 5 * 1024 * 1024;
+const MAX_GPX_RAW_POINTS: usize = 100_000;
+
+static RE_GPX_TRK_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<trk\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>")
+        .unwrap_or_else(|_| unreachable!())
+});
+static RE_GPX_META_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<metadata\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>")
+        .unwrap_or_else(|_| unreachable!())
+});
+static RE_GPX_ANY_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<name\b[^>]*>([\s\S]*?)</name>").unwrap_or_else(|_| unreachable!())
+});
+static RE_GPX_OPEN_PT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(trkpt|rtept)\b([^>]*)>").unwrap_or_else(|_| unreachable!())
+});
+static RE_GPX_LAT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\blat\s*=\s*(?:"([^"]+)"|'([^']+)')"#).unwrap_or_else(|_| unreachable!())
+});
+static RE_GPX_LON: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\blon\s*=\s*(?:"([^"]+)"|'([^']+)')"#).unwrap_or_else(|_| unreachable!())
+});
+static RE_GPX_ELE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<ele\b[^>]*>([\s\S]*?)</ele>").unwrap_or_else(|_| unreachable!())
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalyzedRoute {
@@ -34,6 +62,13 @@ pub struct BuiltInRoutePreset {
 }
 
 pub fn haversine_meters(a: &RoutePoint, b: &RoutePoint) -> f64 {
+    if !a.lat_deg.is_finite()
+        || !a.lon_deg.is_finite()
+        || !b.lat_deg.is_finite()
+        || !b.lon_deg.is_finite()
+    {
+        return 0.0;
+    }
     const EARTH_RADIUS_M: f64 = 6_371_000.0;
     let lat1 = a.lat_deg.to_radians();
     let lat2 = b.lat_deg.to_radians();
@@ -102,18 +137,19 @@ pub fn analyze_route_points(
         {
             continue;
         }
-        filtered.push(RoutePoint {
-            lat_deg: to_fixed_dp(pt.lat_deg, 6),
-            lon_deg: to_fixed_dp(pt.lon_deg, 6),
-            elevation_m: to_fixed_dp(pt.elevation_m, 2),
-        });
+        filtered.push(*pt);
     }
 
     if filtered.len() < 2 {
         return Err("Route must contain at least 2 distinct GPS points".to_string());
     }
 
-    let downsampled = downsample_points(&filtered, max_points);
+    let mut downsampled = downsample_points(&filtered, max_points);
+    for pt in &mut downsampled {
+        pt.lat_deg = to_fixed_dp(pt.lat_deg, 6);
+        pt.lon_deg = to_fixed_dp(pt.lon_deg, 6);
+        pt.elevation_m = to_fixed_dp(pt.elevation_m, 2);
+    }
     let smoothed = smooth_elevations(&downsampled);
 
     let mut distance_m = 0.0_f64;
@@ -194,21 +230,40 @@ fn strip_gpx_fallback_name(fallback: &str) -> String {
     out.trim().to_string()
 }
 
+fn find_closing_tag_ci(haystack: &str, from: usize, tag_lower: &str) -> Option<(usize, usize)> {
+    let bytes = haystack.as_bytes();
+    let tag_bytes = tag_lower.as_bytes();
+    let mut i = from;
+    while i + 2 + tag_bytes.len() < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+        {
+            let mut j = i + 2 + tag_bytes.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' {
+                return Some((i, j + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRoute, String> {
-    let parsed_name = [
-        r"(?i)<trk\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>",
-        r"(?i)<metadata\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>",
-        r"(?i)<name\b[^>]*>([\s\S]*?)</name>",
-    ]
-    .iter()
-    .find_map(|pat| {
-        Regex::new(pat)
-            .ok()?
-            .captures(gpx_xml)
-            .and_then(|c| c.get(1))
-            .map(|m| unescape_xml(m.as_str().trim()))
-    })
-    .unwrap_or_default();
+    if gpx_xml.len() > MAX_GPX_BYTES {
+        return Err("GPX file exceeds 5 MiB size limit".to_string());
+    }
+    let parsed_name = [&RE_GPX_TRK_NAME, &RE_GPX_META_NAME, &RE_GPX_ANY_NAME]
+        .iter()
+        .find_map(|re| {
+            re.captures(gpx_xml)
+                .and_then(|c| c.get(1))
+                .map(|m| unescape_xml(m.as_str().trim()))
+        })
+        .unwrap_or_default();
 
     let resolved_name = if !parsed_name.is_empty() {
         parsed_name
@@ -222,15 +277,11 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
     };
 
     let mut raw_points: Vec<RoutePoint> = Vec::new();
-    let open_re = Regex::new(r"(?i)<(trkpt|rtept)\b([^>]*)>").map_err(|e| e.to_string())?;
-    let lat_re =
-        Regex::new(r#"(?i)\blat\s*=\s*(?:"([^"]+)"|'([^']+)')"#).map_err(|e| e.to_string())?;
-    let lon_re =
-        Regex::new(r#"(?i)\blon\s*=\s*(?:"([^"]+)"|'([^']+)')"#).map_err(|e| e.to_string())?;
-    let ele_re = Regex::new(r"(?i)<ele\b[^>]*>([\s\S]*?)</ele>").map_err(|e| e.to_string())?;
-
     let mut search_from = 0usize;
-    while let Some(caps) = open_re.captures_at(gpx_xml, search_from) {
+    let mut missing_trkpt_close = false;
+    let mut missing_rtept_close = false;
+
+    while let Some(caps) = RE_GPX_OPEN_PT.captures_at(gpx_xml, search_from) {
         let Some(full_match) = caps.get(0) else {
             break;
         };
@@ -238,28 +289,36 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
             break;
         };
         let raw_tag = tag_match.as_str();
+        let is_trkpt = raw_tag.eq_ignore_ascii_case("trkpt");
         let raw_attrs = caps.get(2).map_or("", |m| m.as_str());
 
         let (attr_str, inner, next_pos) = if let Some(stripped) = raw_attrs.strip_suffix('/') {
             (stripped, "", full_match.end())
         } else {
-            let close_pat = format!(r"(?i)</{raw_tag}>");
-            if let Ok(close_re) = Regex::new(&close_pat)
-                && let Some(cm) = close_re.find_at(gpx_xml, full_match.end())
-            {
-                (raw_attrs, &gpx_xml[full_match.end()..cm.start()], cm.end())
+            let missing_flag = if is_trkpt {
+                &mut missing_trkpt_close
             } else {
+                &mut missing_rtept_close
+            };
+            let tag_lower = if is_trkpt { "trkpt" } else { "rtept" };
+            if !*missing_flag
+                && let Some((c_start, c_end)) =
+                    find_closing_tag_ci(gpx_xml, full_match.end(), tag_lower)
+            {
+                (raw_attrs, &gpx_xml[full_match.end()..c_start], c_end)
+            } else {
+                *missing_flag = true;
                 search_from = full_match.end();
                 continue;
             }
         };
         search_from = next_pos;
 
-        let lat = lat_re
+        let lat = RE_GPX_LAT
             .captures(attr_str)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
             .and_then(|m| m.as_str().trim().parse::<f64>().ok());
-        let lon = lon_re
+        let lon = RE_GPX_LON
             .captures(attr_str)
             .and_then(|c| c.get(1).or_else(|| c.get(2)))
             .and_then(|m| m.as_str().trim().parse::<f64>().ok());
@@ -271,13 +330,18 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
             continue;
         }
 
-        let ele = ele_re
+        let ele = RE_GPX_ELE
             .captures(inner)
             .and_then(|c| c.get(1))
             .and_then(|m| m.as_str().trim().parse::<f64>().ok())
             .filter(|v| v.is_finite())
             .unwrap_or(0.0);
 
+        if raw_points.len() >= MAX_GPX_RAW_POINTS {
+            return Err(format!(
+                "GPX track points exceed maximum allowed ({MAX_GPX_RAW_POINTS})"
+            ));
+        }
         raw_points.push(RoutePoint {
             lat_deg: lat,
             lon_deg: lon,
@@ -616,6 +680,20 @@ mod tests {
         assert_eq!(trimmed.name, "Mont-Royal Trim");
         assert!(trimmed.distance_m > 500.0 && trimmed.distance_m < mr.distance_m);
         assert!(trim_route_points(&mr.points, 10, 10, "Invalid").is_err());
+
+        // Oversized GPX rejected cleanly
+        let huge = "x".repeat(MAX_GPX_BYTES + 1);
+        assert!(parse_gpx_route(&huge, "huge.gpx").is_err());
+
+        // Unclosed <trkpt> tags stay linear without O(N^2) backtracking
+        let mut malformed = String::from("<gpx><trk><trkseg>");
+        for i in 0..5000 {
+            malformed.push_str(&format!(
+                "<trkpt lat=\"45.{i:04}\" lon=\"-73.{i:04}\"><ele>50</ele>"
+            ));
+        }
+        malformed.push_str("</trkseg></trk></gpx>");
+        assert!(parse_gpx_route(&malformed, "unclosed.gpx").is_err());
         Ok(())
     }
 }

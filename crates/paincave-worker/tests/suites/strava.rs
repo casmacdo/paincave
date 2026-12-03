@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use paincave_worker::multipart::{MultipartBuilder, parse_multipart};
 use paincave_worker::runtime::{
-    HttpMethod, HttpResponseOut, now_unix_s, pct_encode, today_utc_day,
+    HttpMethod, HttpResponseOut, Runtime, now_unix_s, pct_encode, today_utc_day,
 };
 use paincave_worker::services::strava_client::{
     StravaRideDescriptionInput, StravaWorkIntervalInfo, format_strava_ride_description,
@@ -40,6 +40,15 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             )
             .await;
         assert_eq!(connect.status, 302);
+        let state_cookie = connect
+            .header_all("Set-Cookie")
+            .into_iter()
+            .find_map(|hdr| hdr.split(';').next().map(str::trim))
+            .filter(|kv| kv.starts_with("__Secure-paincave_strava_state="))
+            .unwrap_or("")
+            .to_owned();
+        assert!(!state_cookie.is_empty());
+        let cb_cookies = format!("{cookie}; {state_cookie}");
         let location = connect.header("Location").unwrap_or("").to_owned();
         let auth_url = Url::parse(&location).ok();
         assert!(auth_url.is_some());
@@ -62,11 +71,32 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             Some("https://paincave.test/api/strava/callback")
         );
 
-        let forged = rt
+        // Missing state/code returns 400 even unauthenticated; present params without session return 401
+        let missing_params_cb = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/callback",
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(missing_params_cb.status, 400);
+
+        let unauth_cb = rt
             .req(
                 HttpMethod::Get,
                 "https://paincave.test/api/strava/callback?code=fake-code&state=forged-state",
                 vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(unauth_cb.status, 401);
+
+        let forged = rt
+            .req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/callback?code=fake-code&state=forged-state",
+                vec![("Cookie", &cookie)],
                 vec![],
             )
             .await;
@@ -163,6 +193,33 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             }
         });
 
+        // Callback without session or without state cookie must fail cleanly
+        let no_session_cb = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/api/strava/callback?code=auth-code-123&state={}",
+                    pct_encode(&state_nonce)
+                ),
+                vec![("Cookie", &state_cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(no_session_cb.status, 401);
+
+        let no_state_cookie_cb = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/api/strava/callback?code=auth-code-123&state={}",
+                    pct_encode(&state_nonce)
+                ),
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(no_state_cookie_cb.status, 400);
+
         let cb = rt
             .req(
                 HttpMethod::Get,
@@ -170,13 +227,36 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
                     "https://paincave.test/api/strava/callback?code=auth-code-123&state={}",
                     pct_encode(&state_nonce)
                 ),
-                vec![],
+                vec![("Cookie", &cb_cookies)],
                 vec![],
             )
             .await;
         assert_eq!(cb.status, 302);
         assert_eq!(cb.header("Location"), Some("/#settings"));
         assert_eq!(token_calls.get(), 1);
+
+        // Verify Strava OAuth tokens are encrypted at rest in D1
+        let stored_row = rt
+            .db_first(
+                "SELECT access_token, refresh_token FROM provider_connections WHERE provider = 'strava'",
+                &[],
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        assert!(
+            stored_row
+                .get("access_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("enc:v1:"))
+        );
+        assert!(
+            stored_row
+                .get("refresh_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("enc:v1:"))
+        );
 
         let replay = rt
             .req(
@@ -185,7 +265,7 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
                     "https://paincave.test/api/strava/callback?code=auth-code-123&state={}",
                     pct_encode(&state_nonce)
                 ),
-                vec![],
+                vec![("Cookie", &cb_cookies)],
                 vec![],
             )
             .await;

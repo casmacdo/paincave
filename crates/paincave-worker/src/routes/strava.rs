@@ -2,7 +2,10 @@
 
 use serde_json::json;
 
-use crate::auth::{require_bridge_or_ui_auth, require_ui_auth};
+use crate::auth::{
+    clear_cookie_header, get_better_auth_session_user, is_https_request, require_bridge_or_ui_auth,
+    require_ui_auth, timing_safe_compare,
+};
 use crate::runtime::{
     AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, now_iso_utc, now_unix_s, pct_decode,
     row_opt_i64, row_opt_str, row_str,
@@ -12,6 +15,8 @@ use crate::services::strava_client::{
 };
 
 const STRAVA_STATE_TTL_SECS: i64 = 600;
+const STRAVA_STATE_COOKIE_HTTPS: &str = "__Secure-paincave_strava_state";
+const STRAVA_STATE_COOKIE_HTTP: &str = "paincave_strava_state";
 
 /// Dispatch all `/api/strava/*` routes.
 pub async fn handle_strava_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -87,7 +92,7 @@ async fn strava_connect(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             "INSERT INTO oauth_states (state_hash, user_id, provider, expires_at, created_at)
              VALUES (?, ?, 'strava', ?, ?)",
             &[
-                SqlVal::from(state_hash),
+                SqlVal::from(state_hash.as_str()),
                 SqlVal::from(auth.user_id),
                 SqlVal::from(expires_at),
                 SqlVal::from(now),
@@ -103,27 +108,92 @@ async fn strava_connect(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         Err(e) => return AppResponse::error(500, e),
     };
 
+    let is_https = is_https_request(rt, req);
+    let state_cookie_val = format!(
+        "{}={}; Path=/api/strava/callback; HttpOnly; SameSite=Lax; Max-Age={STRAVA_STATE_TTL_SECS}{}",
+        if is_https {
+            STRAVA_STATE_COOKIE_HTTPS
+        } else {
+            STRAVA_STATE_COOKIE_HTTP
+        },
+        state_hash,
+        if is_https { "; Secure" } else { "" },
+    );
+
     if req.query_param("mode").as_deref() == Some("json") {
-        return AppResponse::json(200, &json!({ "authorize_url": authorize_url }));
+        return AppResponse::json(200, &json!({ "authorize_url": authorize_url }))
+            .append_header("Set-Cookie", state_cookie_val);
     }
 
-    AppResponse::redirect(authorize_url)
+    AppResponse::redirect(authorize_url).append_header("Set-Cookie", state_cookie_val)
+}
+
+fn with_cleared_strava_state_cookie(
+    resp: AppResponse,
+    rt: &dyn Runtime,
+    req: &AppRequest,
+) -> AppResponse {
+    let is_https = is_https_request(rt, req);
+    resp.append_header(
+        "Set-Cookie",
+        clear_cookie_header(STRAVA_STATE_COOKIE_HTTPS, true),
+    )
+    .append_header(
+        "Set-Cookie",
+        clear_cookie_header(STRAVA_STATE_COOKIE_HTTP, is_https),
+    )
 }
 
 async fn strava_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     if let Some(err) = req.query_param("error") {
-        return AppResponse::error(400, format!("Strava authorization denied: {err}"));
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(400, format!("Strava authorization denied: {err}")),
+            rt,
+            req,
+        );
     }
     let state = req.query_param("state").unwrap_or_default();
     let code = req.query_param("code").unwrap_or_default();
     if state.is_empty() || code.is_empty() {
-        return AppResponse::error(400, "Missing state or code");
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(400, "Missing state or code"),
+            rt,
+            req,
+        );
     }
+    let Some((session_user, _)) = get_better_auth_session_user(rt, req).await.ok().flatten() else {
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(401, "Unauthorized: sign in before connecting Strava"),
+            rt,
+            req,
+        );
+    };
     if !is_strava_configured(rt) {
-        return AppResponse::error(503, "Strava OAuth is not configured");
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(503, "Strava OAuth is not configured"),
+            rt,
+            req,
+        );
     }
 
+    let is_https = is_https_request(rt, req);
+    let cookie_state_hash = if is_https {
+        req.cookie(STRAVA_STATE_COOKIE_HTTPS)
+    } else {
+        req.cookie(STRAVA_STATE_COOKIE_HTTP)
+            .or_else(|| req.cookie(STRAVA_STATE_COOKIE_HTTPS))
+    }
+    .unwrap_or_default();
+
     let state_hash = paincave_core::crypto::sha256_hex(state.as_bytes());
+    if !timing_safe_compare(&cookie_state_hash, &state_hash) {
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(400, "Missing or mismatched OAuth state cookie"),
+            rt,
+            req,
+        );
+    }
+
     let Some(row) = rt
         .db_first(
             "SELECT user_id, expires_at FROM oauth_states WHERE state_hash = ? AND provider = 'strava'",
@@ -133,26 +203,50 @@ async fn strava_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         .ok()
         .flatten()
     else {
-        return AppResponse::error(400, "Invalid or already consumed OAuth state");
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(400, "Invalid or already consumed OAuth state"),
+            rt,
+            req,
+        );
     };
 
-    let _ = rt
+    let deleted = rt
         .db_run(
-            "DELETE FROM oauth_states WHERE state_hash = ?",
+            "DELETE FROM oauth_states WHERE state_hash = ? AND provider = 'strava'",
             &[SqlVal::from(state_hash)],
         )
         .await;
+    if !matches!(deleted, Ok(meta) if meta.changes == 1) {
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(400, "Invalid or already consumed OAuth state"),
+            rt,
+            req,
+        );
+    }
 
     let expires_at = row_opt_i64(&row, "expires_at").unwrap_or(0);
     if expires_at < now_unix_s(rt) {
-        return AppResponse::error(400, "OAuth state expired");
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(400, "OAuth state expired"),
+            rt,
+            req,
+        );
     }
 
     let user_id = row_str(&row, "user_id");
-    match exchange_strava_code(rt, &user_id, &code).await {
+    if user_id != session_user.id {
+        return with_cleared_strava_state_cookie(
+            AppResponse::error(403, "OAuth session user mismatch"),
+            rt,
+            req,
+        );
+    }
+
+    let resp = match exchange_strava_code(rt, &user_id, &code).await {
         Ok(()) => AppResponse::redirect("/#settings"),
         Err(e) => AppResponse::error(502, e),
-    }
+    };
+    with_cleared_strava_state_cookie(resp, rt, req)
 }
 
 async fn strava_retry(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> AppResponse {

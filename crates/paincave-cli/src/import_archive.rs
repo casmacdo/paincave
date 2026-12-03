@@ -2,7 +2,8 @@
 
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -51,14 +52,51 @@ struct RebuildPmcResp {
     earliest_day: Option<String>,
 }
 
+const MAX_ARCHIVE_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+fn resolve_safe_archive_path(base_dir: &Path, rel: &str) -> Option<PathBuf> {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(trimmed);
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    let joined = base_dir.join(rel_path);
+    let canon_base = fs::canonicalize(base_dir).ok()?;
+    let canon_target = fs::canonicalize(&joined).ok()?;
+    if !canon_target.starts_with(&canon_base) {
+        return None;
+    }
+    Some(canon_target)
+}
+
 fn read_maybe_gzipped(path: &Path) -> Result<Vec<u8>> {
     let raw = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
     let lower = path.to_string_lossy().to_ascii_lowercase();
     if lower.ends_with(".gz") || (raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b) {
-        let mut decoder = GzDecoder::new(&raw[..]);
+        let mut decoder = GzDecoder::new(&raw[..]).take((MAX_ARCHIVE_FILE_BYTES as u64) + 1);
         let mut out = Vec::new();
         decoder.read_to_end(&mut out)?;
+        if out.len() > MAX_ARCHIVE_FILE_BYTES {
+            bail!(
+                "Decompressed archive file {} exceeds {} MiB limit",
+                path.display(),
+                MAX_ARCHIVE_FILE_BYTES / (1024 * 1024)
+            );
+        }
         return Ok(out);
+    }
+    if raw.len() > MAX_ARCHIVE_FILE_BYTES {
+        bail!(
+            "Archive file {} exceeds {} MiB limit",
+            path.display(),
+            MAX_ARCHIVE_FILE_BYTES / (1024 * 1024)
+        );
     }
     Ok(raw)
 }
@@ -81,17 +119,16 @@ pub fn prepare_archive_items(
             let mut fit_bytes: Option<Vec<u8>> = None;
             let mut gpx_xml: Option<String> = None;
 
-            if let Some(ref rel) = row.filename {
-                let candidate = opts.dir.join(rel);
-                if candidate.is_file()
-                    && let Ok(bytes) = read_maybe_gzipped(&candidate)
-                {
-                    let lower = candidate.to_string_lossy().to_ascii_lowercase();
-                    if lower.contains(".fit") {
-                        fit_bytes = Some(bytes);
-                    } else if lower.contains(".gpx") {
-                        gpx_xml = Some(String::from_utf8_lossy(&bytes).into_owned());
-                    }
+            if let Some(ref rel) = row.filename
+                && let Some(candidate) = resolve_safe_archive_path(&opts.dir, rel)
+                && candidate.is_file()
+                && let Ok(bytes) = read_maybe_gzipped(&candidate)
+            {
+                let lower = candidate.to_string_lossy().to_ascii_lowercase();
+                if lower.contains(".fit") {
+                    fit_bytes = Some(bytes);
+                } else if lower.contains(".gpx") {
+                    gpx_xml = Some(String::from_utf8_lossy(&bytes).into_owned());
                 }
             }
 
@@ -232,8 +269,8 @@ async fn post_json<R: for<'de> Deserialize<'de>>(
     let status = resp.status();
     let txt = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        let end = txt.len().min(300);
-        bail!("HTTP {} from {url}: {}", status.as_u16(), &txt[..end]);
+        let snippet: String = txt.chars().take(300).collect();
+        bail!("HTTP {} from {url}: {}", status.as_u16(), snippet);
     }
     Ok(serde_json::from_str(&txt)?)
 }
@@ -261,17 +298,16 @@ pub async fn run(mut opts: ImportOpts) -> Result<()> {
     } else {
         "garmin_archive"
     };
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()?;
     let mut total_imported = 0_usize;
     let mut total_skipped = 0_usize;
     let total_batches = items.len().div_ceil(opts.batch_size);
 
+    let mut bio_chunks = biometrics.chunks(100);
     for (batch_idx, slice) in items.chunks(opts.batch_size).enumerate() {
-        let bio_slice: &[ArchiveBiometricsRow] = if batch_idx == 0 {
-            &biometrics[..biometrics.len().min(100)]
-        } else {
-            &[]
-        };
+        let bio_slice: &[ArchiveBiometricsRow] = bio_chunks.next().unwrap_or(&[]);
         let body = json!({
             "activities": slice,
             "biometrics": bio_slice,
@@ -294,11 +330,11 @@ pub async fn run(mut opts: ImportOpts) -> Result<()> {
         );
     }
 
-    for bio_chunk in biometrics.get(100..).unwrap_or(&[]).chunks(100) {
+    for bio_chunk in bio_chunks {
         let body = json!({
             "activities": [],
             "biometrics": bio_chunk,
-            "source": "garmin_archive",
+            "source": source,
         });
         let _: Value = post_json(
             &client,
@@ -354,5 +390,34 @@ mod tests {
         assert!(is_strava);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].item.sport, ArchiveSport::Cycling);
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_oversized_gzip() {
+        let dir = tempdir().unwrap_or_else(|_| unreachable!());
+        let parent_secret = dir.path().join("outside.txt");
+        fs::write(&parent_secret, b"secret").unwrap_or_else(|_| unreachable!());
+        let sub = dir.path().join("archive");
+        fs::create_dir_all(&sub).unwrap_or_else(|_| unreachable!());
+
+        assert!(resolve_safe_archive_path(&sub, "../outside.txt").is_none());
+        assert!(resolve_safe_archive_path(&sub, "/etc/passwd").is_none());
+
+        fs::write(sub.join("ok.fit"), b"valid").unwrap_or_else(|_| unreachable!());
+        assert!(resolve_safe_archive_path(&sub, "ok.fit").is_some());
+
+        // Over-limit gzip stream (>16 MiB) must bail instead of exhausting memory
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write;
+        let gz_path = sub.join("bomb.fit.gz");
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let chunk = vec![0u8; 64 * 1024];
+        for _ in 0..260 {
+            enc.write_all(&chunk).unwrap_or_else(|_| unreachable!());
+        }
+        let compressed = enc.finish().unwrap_or_else(|_| unreachable!());
+        fs::write(&gz_path, compressed).unwrap_or_else(|_| unreachable!());
+        assert!(read_maybe_gzipped(&gz_path).is_err());
     }
 }

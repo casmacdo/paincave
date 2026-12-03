@@ -4,6 +4,9 @@
 //! so incoming uploads (`POST /api/rides`, `POST /api/routes/gpx`) and outbound
 //! Strava uploads (`POST /api/v3/uploads`) execute identical byte logic.
 
+const MAX_MULTIPART_PARTS: usize = 32;
+const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
+
 /// A decoded field or file part from a `multipart/form-data` request body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultipartPart {
@@ -52,6 +55,11 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<MultipartP
         if body[pos..].starts_with(b"--") {
             break;
         }
+        if parts.len() >= MAX_MULTIPART_PARTS {
+            return Err(format!(
+                "Multipart body exceeds maximum part count ({MAX_MULTIPART_PARTS})"
+            ));
+        }
         if body[pos..].starts_with(b"\r\n") {
             pos += 2;
         } else if body[pos..].starts_with(b"\n") {
@@ -62,6 +70,9 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<MultipartP
 
         let (header_end, sep_len) = find_header_end(&body[pos..])
             .ok_or_else(|| "Malformed multipart part: missing header terminator".to_owned())?;
+        if header_end > MAX_PART_HEADER_BYTES {
+            return Err("Malformed multipart part: headers exceed size limit".to_owned());
+        }
         let header_bytes = &body[pos..pos + header_bytes_len(header_end)];
         let header_text = String::from_utf8_lossy(header_bytes);
         pos += header_end + sep_len;

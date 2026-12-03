@@ -237,11 +237,20 @@ fn oauth21_pkce_dcr_consent_and_refresh_token_rotation() {
             )
             .await;
         assert_eq!(authz_get.status, 200);
-        assert!(resp_text(&authz_get).contains("Claude Mobile"));
+        let authz_html = resp_text(&authz_get);
+        assert!(authz_html.contains("Claude Mobile"));
+        let csrf_token = authz_html
+            .split("name=\"csrf_token\" value=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or("")
+            .to_owned();
+        assert!(!csrf_token.is_empty());
 
         let form_body = format!(
-            "client_id={client_id}&redirect_uri={}&state=xyz123&code_challenge={challenge}&code_challenge_method=S256&scope=mcp%3Atools",
-            pct_encode(redirect_uri)
+            "client_id={client_id}&redirect_uri={}&state=xyz123&code_challenge={challenge}&code_challenge_method=S256&scope=mcp%3Atools&csrf_token={}",
+            pct_encode(redirect_uri),
+            pct_encode(&csrf_token),
         );
         let unauth_post = rt
             .req(
@@ -259,6 +268,7 @@ fn oauth21_pkce_dcr_consent_and_refresh_token_rotation() {
                 "https://paincave.test/oauth/authorize",
                 vec![
                     ("Content-Type", "application/x-www-form-urlencoded"),
+                    ("Origin", "https://paincave.test"),
                     ("Cookie", &cookie),
                 ],
                 form_body.into_bytes(),

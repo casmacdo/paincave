@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
-use crate::auth::{get_better_auth_session_user, resolve_auth_secret};
+use crate::auth::{get_better_auth_session_user, resolve_auth_secret, timing_safe_compare};
 use crate::runtime::{
     AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, now_iso_utc, now_unix_s, pct_encode,
     resolve_public_origin, row_i64, row_opt_i64, row_str,
@@ -16,6 +16,7 @@ const MAX_REGISTERED_CLIENTS: i64 = 50;
 const AUTH_CODE_TTL_SECS: i64 = 300;
 const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
+const OAUTH_CONSENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 #[derive(Debug, Deserialize)]
 struct DcrRequest {
@@ -75,6 +76,51 @@ fn authorization_server_metadata(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
     )
 }
 
+fn is_allowed_redirect_uri(raw: &str) -> Result<(), String> {
+    if raw.len() > 1024 {
+        return Err("redirect_uri exceeds 1024 characters".to_owned());
+    }
+    let parsed = Url::parse(raw).map_err(|_| format!("Invalid redirect_uri: {raw}"))?;
+    if parsed.fragment().is_some() {
+        return Err("redirect_uri must not contain a fragment".to_owned());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("redirect_uri must not embed credentials".to_owned());
+    }
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    match scheme.as_str() {
+        "https" => {
+            if parsed.host_str().is_none() {
+                return Err("https redirect_uri must include a host".to_owned());
+            }
+            Ok(())
+        }
+        "http" => {
+            let host = parsed
+                .host_str()
+                .unwrap_or("")
+                .trim_matches(['[', ']'])
+                .to_ascii_lowercase();
+            if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+                Ok(())
+            } else {
+                Err("Non-HTTPS redirect_uri is restricted to loopback hosts".to_owned())
+            }
+        }
+        "javascript" | "data" | "vbscript" | "file" | "blob" | "ftp" => {
+            Err("Unsafe redirect_uri scheme".to_owned())
+        }
+        other => {
+            // RFC 8252 private-use app scheme (e.g. com.example.app://callback)
+            if other.contains('.') && !other.starts_with('.') && !other.ends_with('.') {
+                Ok(())
+            } else {
+                Err(format!("Unsupported redirect_uri scheme: {other}"))
+            }
+        }
+    }
+}
+
 async fn dynamic_client_register(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     if resolve_auth_secret(rt).is_none() {
         return AppResponse::error(503, "Authentication secret is not configured");
@@ -87,15 +133,8 @@ async fn dynamic_client_register(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
         return AppResponse::error(400, "redirect_uris must contain 1..=10 entries");
     }
     for raw in &body.redirect_uris {
-        let lower = raw.trim().to_ascii_lowercase();
-        if lower.starts_with("javascript:")
-            || lower.starts_with("data:")
-            || lower.starts_with("vbscript:")
-        {
-            return AppResponse::error(400, "Unsafe redirect_uri scheme");
-        }
-        if Url::parse(raw).is_err() {
-            return AppResponse::error(400, format!("Invalid redirect_uri: {raw}"));
+        if let Err(msg) = is_allowed_redirect_uri(raw) {
+            return AppResponse::error(400, msg);
         }
     }
     if let Some(ref m) = body.token_endpoint_auth_method
@@ -107,8 +146,8 @@ async fn dynamic_client_register(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
         );
     }
 
-    // Cap table at MAX_REGISTERED_CLIENTS
-    let cnt = rt
+    // Cap table at MAX_REGISTERED_CLIENTS; prune only unused clients first.
+    let mut cnt = rt
         .db_first("SELECT COUNT(*) AS cnt FROM mcp_oauth_clients", &[])
         .await
         .ok()
@@ -118,22 +157,42 @@ async fn dynamic_client_register(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
     if cnt >= MAX_REGISTERED_CLIENTS {
         let _ = rt
             .db_run(
-                "DELETE FROM mcp_oauth_clients WHERE client_id IN (
-                   SELECT client_id FROM mcp_oauth_clients ORDER BY created_at ASC LIMIT 10
+                "DELETE FROM mcp_oauth_clients
+                 WHERE client_id IN (
+                   SELECT c.client_id
+                   FROM mcp_oauth_clients c
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM mcp_oauth_tokens t
+                     WHERE t.client_id = c.client_id AND t.revoked = 0
+                   )
+                   ORDER BY c.created_at ASC
+                   LIMIT 10
                  )",
                 &[],
             )
             .await;
+        cnt = rt
+            .db_first("SELECT COUNT(*) AS cnt FROM mcp_oauth_clients", &[])
+            .await
+            .ok()
+            .flatten()
+            .map(|r| row_i64(&r, "cnt"))
+            .unwrap_or(0);
+        if cnt >= MAX_REGISTERED_CLIENTS {
+            return AppResponse::error(429, "Maximum registered MCP OAuth clients reached");
+        }
     }
 
     let client_id = format!("mcp_{}", paincave_core::crypto::generate_uuid_v4());
-    let client_name = body
+    let client_name: String = body
         .client_name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("MCP Client")
-        .to_owned();
+        .chars()
+        .take(120)
+        .collect();
     let uris_json = serde_json::to_string(&body.redirect_uris).unwrap_or_else(|_| "[]".to_owned());
     let now = now_iso_utc(rt);
 
@@ -220,6 +279,18 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+fn compute_oauth_csrf_token(
+    secret: &str,
+    session_token: &str,
+    client_id: &str,
+    code_challenge: &str,
+) -> String {
+    paincave_core::crypto::hmac_sha256_base64(
+        secret,
+        &format!("oauth-csrf:{session_token}:{client_id}:{code_challenge}"),
+    )
+}
+
 async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     let client_id = req.query_param("client_id").unwrap_or_default();
     let redirect_uri = req.query_param("redirect_uri").unwrap_or_default();
@@ -246,11 +317,7 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         Err(resp) => return resp,
     };
 
-    let session_user = get_better_auth_session_user(rt, req)
-        .await
-        .ok()
-        .flatten()
-        .map(|(u, _)| u);
+    let session = get_better_auth_session_user(rt, req).await.ok().flatten();
 
     let full_return = format!(
         "/oauth/authorize?{}",
@@ -259,7 +326,12 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             .unwrap_or_default()
     );
 
-    if let Some(user) = session_user {
+    if let Some((user, session_token)) = session {
+        let Some(secret) = resolve_auth_secret(rt) else {
+            return AppResponse::error(503, "Authentication secret is not configured");
+        };
+        let csrf_token =
+            compute_oauth_csrf_token(&secret, &session_token, &client_id, &code_challenge);
         let html = format!(
             r#"<!doctype html>
 <html lang="en">
@@ -276,6 +348,7 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
       <input type="hidden" name="code_challenge" value="{}" />
       <input type="hidden" name="code_challenge_method" value="{}" />
       <input type="hidden" name="scope" value="{}" />
+      <input type="hidden" name="csrf_token" value="{}" />
       <input type="hidden" name="session_approve" value="1" />
       <button type="submit">Approve Access</button>
     </form>
@@ -291,8 +364,9 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             escape_html(&code_challenge),
             escape_html(&code_challenge_method),
             escape_html(&scope),
+            escape_html(&csrf_token),
         );
-        AppResponse::html(200, html)
+        AppResponse::html(200, html).set_header("Content-Security-Policy", OAUTH_CONSENT_CSP)
     } else {
         let sign_in_href = format!("/?returnTo={}", pct_encode(&full_return));
         let html = format!(
@@ -310,11 +384,21 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             escape_html(&client_name),
             escape_html(&sign_in_href),
         );
-        AppResponse::html(200, html)
+        AppResponse::html(200, html).set_header("Content-Security-Policy", OAUTH_CONSENT_CSP)
     }
 }
 
 async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
+    if let Some(origin) = req.header("Origin") {
+        let expected_origin = match resolve_public_origin(rt, req) {
+            Ok(o) => o,
+            Err(msg) => return AppResponse::error(500, msg),
+        };
+        if !origin.trim().eq_ignore_ascii_case(&expected_origin) {
+            return AppResponse::error(403, "Cross-origin OAuth approval rejected");
+        }
+    }
+
     let params = parse_form_or_json(req);
     let client_id = params.get("client_id").cloned().unwrap_or_default();
     let redirect_uri = params.get("redirect_uri").cloned().unwrap_or_default();
@@ -344,7 +428,8 @@ async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         Err(resp) => return resp,
     };
 
-    let Some((user, _)) = get_better_auth_session_user(rt, req).await.ok().flatten() else {
+    let Some((user, session_token)) = get_better_auth_session_user(rt, req).await.ok().flatten()
+    else {
         let return_target = format!(
             "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={}&code_challenge_method=S256&state={}&scope={}",
             pct_encode(&client_id),
@@ -364,8 +449,19 @@ async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             escape_html(&client_name),
             escape_html(&sign_in_href),
         );
-        return AppResponse::html(401, html);
+        return AppResponse::html(401, html)
+            .set_header("Content-Security-Policy", OAUTH_CONSENT_CSP);
     };
+
+    let Some(secret) = resolve_auth_secret(rt) else {
+        return AppResponse::error(503, "Authentication secret is not configured");
+    };
+    let expected_csrf =
+        compute_oauth_csrf_token(&secret, &session_token, &client_id, &code_challenge);
+    let provided_csrf = params.get("csrf_token").map(String::as_str).unwrap_or("");
+    if !timing_safe_compare(provided_csrf, &expected_csrf) {
+        return AppResponse::error(403, "Invalid or missing CSRF token");
+    }
 
     let raw_code = paincave_core::crypto::generate_secure_token_hex(24);
     let code_hash = paincave_core::crypto::sha256_hex(raw_code.as_bytes());
@@ -457,12 +553,15 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 return AppResponse::error(400, "PKCE code_verifier mismatch");
             }
 
-            let _ = rt
+            let consumed = rt
                 .db_run(
-                    "UPDATE mcp_oauth_codes SET used = 1 WHERE code_hash = ?",
+                    "UPDATE mcp_oauth_codes SET used = 1 WHERE code_hash = ? AND used = 0",
                     &[SqlVal::from(code_hash)],
                 )
                 .await;
+            if !matches!(consumed, Ok(meta) if meta.changes == 1) {
+                return AppResponse::error(400, "Authorization code already used");
+            }
 
             issue_token_pair(
                 rt,
@@ -505,12 +604,15 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             }
 
             let old_hash = row_str(&row, "token_hash");
-            let _ = rt
+            let revoked = rt
                 .db_run(
-                    "UPDATE mcp_oauth_tokens SET revoked = 1 WHERE token_hash = ?",
+                    "UPDATE mcp_oauth_tokens SET revoked = 1 WHERE token_hash = ? AND revoked = 0",
                     &[SqlVal::from(old_hash)],
                 )
                 .await;
+            if !matches!(revoked, Ok(meta) if meta.changes == 1) {
+                return AppResponse::error(400, "Refresh token already revoked");
+            }
 
             issue_token_pair(
                 rt,
