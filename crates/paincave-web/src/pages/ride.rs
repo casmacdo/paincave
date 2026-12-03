@@ -87,8 +87,13 @@ pub fn RidePage(
 
     Effect::new(move |_| {
         let desired = mode_override.get();
-        let applied = bridge.snapshot.get().telemetry.as_ref().map(|t| t.mode);
-        if desired.is_some() && desired == applied {
+        let snap = bridge.snapshot.get();
+        let applied_state = snap.telemetry.as_ref().map(|t| t.state);
+        let applied = snap.telemetry.as_ref().map(|t| t.mode);
+        if desired.is_some()
+            && (desired == applied
+                || matches!(applied_state, None | Some(WorkoutExecutionState::Idle)))
+        {
             mode_override.set(None);
         }
     });
@@ -257,6 +262,7 @@ pub fn RidePage(
                     && auto_prompted_uuid.get_untracked().as_deref() != Some(uuid.as_str())
                 {
                     auto_prompted_uuid.set(Some(uuid.clone()));
+                    bridge.send(BridgeCommand::RequestRideSummary);
                     show_finish_modal.set(true);
                 }
             }
@@ -335,6 +341,7 @@ pub fn RidePage(
         if tel.state == WorkoutExecutionState::Running {
             bridge.send(BridgeCommand::Pause);
         }
+        bridge.send(BridgeCommand::RequestRideSummary);
         confirm_hud_discard.set(false);
         show_finish_modal.set(true);
     };
@@ -1168,18 +1175,28 @@ pub fn RidePage(
                                                 sim_mode: false,
                                                 trainer_difficulty_pct: None,
                                             });
-                                            let erg_target = bridge
-                                                .snapshot
-                                                .get_untracked()
-                                                .telemetry
-                                                .and_then(|t| t.target_watts)
-                                                .unwrap_or_else(|| (u32::from(ftp_sig.get()) * 65 / 100).clamp(50, 2000) as u16);
-                                            bridge.send(BridgeCommand::SetManualTarget {
-                                                mode: WorkoutStepMode::Erg,
-                                                watts: Some(erg_target),
-                                                grade_pct: None,
-                                                resistance_pct: None,
-                                            });
+                                            let is_structured =
+                                                bridge.snapshot.get_untracked().loaded_steps.len() > 1;
+                                            if is_structured {
+                                                bridge.send(BridgeCommand::ClearManualTarget);
+                                            } else {
+                                                let erg_target = bridge
+                                                    .snapshot
+                                                    .get_untracked()
+                                                    .telemetry
+                                                    .and_then(|t| t.target_watts)
+                                                    .unwrap_or_else(|| {
+                                                        (u32::from(ftp_sig.get_untracked()) * 65 / 100)
+                                                            .clamp(50, 2000)
+                                                            as u16
+                                                    });
+                                                bridge.send(BridgeCommand::SetManualTarget {
+                                                    mode: WorkoutStepMode::Erg,
+                                                    watts: Some(erg_target),
+                                                    grade_pct: None,
+                                                    resistance_pct: None,
+                                                });
+                                            }
                                         }
                                     >{tr(loc, "ride.mode_erg")}</button>
                                     <button
@@ -1283,7 +1300,7 @@ pub fn RidePage(
                             mode_override.set(Some(WorkoutStepMode::Erg));
                             bridge.send(BridgeCommand::SetManualTarget {
                                 mode: WorkoutStepMode::Erg,
-                                watts: Some(manual_watts.get()),
+                                watts: Some(manual_watts.get_untracked()),
                                 grade_pct: None,
                                 resistance_pct: None,
                             });
@@ -1298,7 +1315,7 @@ pub fn RidePage(
                             bridge.send(BridgeCommand::SetManualTarget {
                                 mode: WorkoutStepMode::Slope,
                                 watts: None,
-                                grade_pct: Some(manual_grade.get()),
+                                grade_pct: Some(manual_grade.get_untracked()),
                                 resistance_pct: None,
                             });
                         }>{move || tr(locale.get(), "ride.set_slope")}</button>
@@ -1313,7 +1330,7 @@ pub fn RidePage(
                                 mode: WorkoutStepMode::Resistance,
                                 watts: None,
                                 grade_pct: None,
-                                resistance_pct: Some(manual_res.get()),
+                                resistance_pct: Some(manual_res.get_untracked()),
                             });
                         }>{move || tr(locale.get(), "ride.set_resistance")}</button>
                     </div>

@@ -408,7 +408,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Saving your .FIT file locally and uploading to PainCave Cloud.",
         ),
         "finish.save_timeout" => (
-            "La passerelle locale n'a pas confirme l'enregistrement. Verifiez l'etat de la passerelle, puis reessayez.",
+            "La passerelle locale n'a pas confirmé l'enregistrement. Vérifiez l'état de la passerelle, puis réessayez.",
             "The local trainer bridge did not confirm the save. Check the bridge status, then try again.",
         ),
         "finish.uploaded_title" => (

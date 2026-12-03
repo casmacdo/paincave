@@ -145,7 +145,7 @@ pub fn to_erg_text(spec: &WorkoutSpec, ftp_watts: u16) -> Result<String, String>
         let start_min = format!("{:.3}", f64::from(step.start_offset_s) / 60.0);
         let end_min = format!(
             "{:.3}",
-            f64::from(step.start_offset_s + step.duration_s) / 60.0
+            f64::from(step.start_offset_s.saturating_add(step.duration_s)) / 60.0
         );
         let w_start = step.watts_start.unwrap_or(default_est);
         let w_end = step.watts_end.unwrap_or(w_start);

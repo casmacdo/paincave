@@ -77,6 +77,13 @@ impl SqliteStore {
             .map_err(|e| anyhow::anyhow!("SQLite mutex poisoned: {e}"))
     }
 
+    #[cfg(test)]
+    pub(crate) fn drop_pending_uploads_for_test(&self) -> anyhow::Result<()> {
+        let conn = self.lock_conn()?;
+        conn.execute_batch("DROP TABLE IF EXISTS pending_uploads;")?;
+        Ok(())
+    }
+
     pub fn begin_ride(
         &self,
         ride_uuid: &str,

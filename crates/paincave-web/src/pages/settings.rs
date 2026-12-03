@@ -768,7 +768,7 @@ pub fn SettingsPage(
                             <strong>{b.name}</strong>
                             <span class="pc-pill" style="margin-left: 0.45rem;">{tr_phase(loc, &b.phase)}</span>
                         </div>
-                        <span class="pc-muted">{format!("{} · {:.1} h/sem", b.start_date, b.weekly_hours_target)}</span>
+                        <span class="pc-muted">{format!("{} · {:.1} h/{}", b.start_date, b.weekly_hours_target, tr(loc, "chart.week_short"))}</span>
                     </div>
                 }).collect_view()
             }}

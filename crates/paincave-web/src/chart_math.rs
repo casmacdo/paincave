@@ -1,7 +1,8 @@
 //! Pure-Rust geometry, color mapping, and SVG path builders for all PainCave charts.
 
 use paincave_core::protocol::{
-    FlattenedStep, HrZoneSeconds, PowerZoneSeconds, RoutePoint, WorkoutStepMode,
+    FlattenedStep, HrZoneSeconds, OPEN_ENDED_STEP_DURATION_S, PowerZoneSeconds, RoutePoint,
+    WorkoutStepMode,
 };
 use paincave_core::routes::haversine_meters;
 use serde::Deserialize;
@@ -114,14 +115,24 @@ pub fn build_workout_profile_polygons(
     ftp_watts: u16,
     height: f64,
 ) -> (f64, Vec<WorkoutStepPolygon>) {
+    let finite_steps: Vec<&FlattenedStep> = steps
+        .iter()
+        .filter(|s| s.duration_s != OPEN_ENDED_STEP_DURATION_S && s.duration_s > 0)
+        .collect();
+    if finite_steps.is_empty() {
+        return (0.0, Vec::new());
+    }
     let width = 800.0_f64;
-    let total_s: u32 = steps.iter().map(|s| s.duration_s).sum::<u32>().max(1);
+    let total_s: u32 = finite_steps
+        .iter()
+        .fold(0_u32, |acc, s| acc.saturating_add(s.duration_s))
+        .max(1);
     let ftp_f = f64::from(ftp_watts.max(50));
     let max_watts = workout_profile_max_watts(steps, ftp_watts);
     let base_y = height - 6.0;
 
-    let mut out = Vec::with_capacity(steps.len());
-    for step in steps {
+    let mut out = Vec::with_capacity(finite_steps.len());
+    for step in finite_steps {
         let x0 = (f64::from(step.start_offset_s) / f64::from(total_s)) * width;
         let x1 = (f64::from(step.start_offset_s.saturating_add(step.duration_s))
             / f64::from(total_s))
@@ -1110,5 +1121,23 @@ mod tests {
         };
         assert!((rs.ascent_m - 50.0).abs() < 0.01);
         assert!(rs.avg_grade_pct > 5.0);
+
+        let open_steps = vec![FlattenedStep {
+            step_index: 0,
+            label: "SIM: Mont-Royal".to_owned(),
+            start_offset_s: 0,
+            duration_s: OPEN_ENDED_STEP_DURATION_S,
+            mode: WorkoutStepMode::Slope,
+            watts_start: None,
+            watts_end: None,
+            grade_pct: Some(0.0),
+            resistance_pct: None,
+            cadence_rpm: None,
+            text_cue: None,
+            is_work_interval: false,
+        }];
+        let (tot, polys) = build_workout_profile_polygons(&open_steps, 250, 210.0);
+        assert_eq!(tot, 0.0);
+        assert!(polys.is_empty());
     }
 }
