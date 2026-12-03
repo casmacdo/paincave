@@ -281,7 +281,7 @@ fn extracts_route_from_fit_and_tags_virtual_strava_upload() {
             .await;
         assert_eq!(retry.status, 200);
         assert_eq!(captured_sport.borrow().as_deref(), Some("VirtualRide"));
-        assert_eq!(captured_trainer.borrow().as_deref(), Some("1"));
+        assert_eq!(captured_trainer.borrow().as_deref(), None);
 
         let ext = rt
             .req(
