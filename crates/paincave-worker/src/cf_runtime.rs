@@ -21,7 +21,7 @@ use crate::runtime::{
 };
 use crate::services::garmin_sync::sync_all_connected_garmin_users;
 use crate::services::strava_client::retry_pending_strava_uploads;
-use crate::{handle_request, is_dynamic_worker_path};
+use crate::{handle_request, is_dynamic_worker_path, max_body_bytes_for_path};
 
 enum CfContextHandle {
     Fetch(Context),
@@ -64,7 +64,7 @@ fn sql_vals_to_js(params: &[SqlVal]) -> Vec<JsValue> {
 
 fn to_worker_method(m: HttpMethod) -> Method {
     match m {
-        HttpMethod::Get => Method::Get,
+        HttpMethod::Get | HttpMethod::Other => Method::Get,
         HttpMethod::Post => Method::Post,
         HttpMethod::Put => Method::Put,
         HttpMethod::Patch => Method::Patch,
@@ -83,7 +83,7 @@ fn from_worker_method(m: Method) -> HttpMethod {
         Method::Delete => HttpMethod::Delete,
         Method::Options => HttpMethod::Options,
         Method::Head => HttpMethod::Head,
-        _ => HttpMethod::Get,
+        _ => HttpMethod::Other,
     }
 }
 
@@ -302,11 +302,41 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     let method = from_worker_method(req.method());
     let url = req.url()?.to_string();
     let headers: Vec<(String, String)> = req.headers().entries().collect();
+    if method == HttpMethod::Other {
+        return app_response_to_worker(crate::apply_security_headers(
+            AppResponse::error(405, "Method not allowed"),
+            &path,
+            method,
+        ));
+    }
+
+    let max_body = max_body_bytes_for_path(&path);
+    if !matches!(method, HttpMethod::Get | HttpMethod::Head)
+        && let Some(cl_val) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+        && cl_val > max_body
+    {
+        return app_response_to_worker(crate::apply_security_headers(
+            AppResponse::error(413, "Payload too large"),
+            &path,
+            method,
+        ));
+    }
+
     let body = if matches!(method, HttpMethod::Get | HttpMethod::Head) {
         Vec::new()
     } else {
         req.bytes().await.unwrap_or_default()
     };
+    if body.len() > max_body {
+        return app_response_to_worker(crate::apply_security_headers(
+            AppResponse::error(413, "Payload too large"),
+            &path,
+            method,
+        ));
+    }
 
     let rt: Rc<dyn Runtime> = Rc::new(CfRuntime {
         env,

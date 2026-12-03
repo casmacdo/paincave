@@ -325,31 +325,32 @@ async fn tool_schedule_workout(
 
     let warnings = check_schedule_warnings(rt, user_id, &scheduled_date, &workout).await?;
 
-    if replace {
-        rt.db_run(
-            "DELETE FROM planned_sessions WHERE user_id = ? AND scheduled_date = ? AND status = 'planned'",
-            &[SqlVal::from(user_id), SqlVal::from(scheduled_date.as_str())],
-        )
-        .await?;
-    }
-
     let id = paincave_core::crypto::generate_uuid_v4();
     let now = now_iso_utc(rt);
-    rt.db_run(
-        "INSERT INTO planned_sessions (
+    let insert_sql = "INSERT INTO planned_sessions (
            id, user_id, scheduled_date, workout_id, status, coach_rationale, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?)",
-        &[
-            SqlVal::from(id.as_str()),
-            SqlVal::from(user_id),
-            SqlVal::from(scheduled_date.as_str()),
-            SqlVal::from(workout_id.as_str()),
-            SqlVal::from(coach_rationale.as_str()),
-            SqlVal::from(now.as_str()),
-            SqlVal::from(now),
-        ],
-    )
-    .await?;
+         ) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?)";
+    let insert_params = vec![
+        SqlVal::from(id.as_str()),
+        SqlVal::from(user_id),
+        SqlVal::from(scheduled_date.as_str()),
+        SqlVal::from(workout_id.as_str()),
+        SqlVal::from(coach_rationale.as_str()),
+        SqlVal::from(now.as_str()),
+        SqlVal::from(now),
+    ];
+    if replace {
+        rt.db_batch(vec![
+            (
+                "DELETE FROM planned_sessions WHERE user_id = ? AND scheduled_date = ? AND status = 'planned'".to_owned(),
+                vec![SqlVal::from(user_id), SqlVal::from(scheduled_date.as_str())],
+            ),
+            (insert_sql.to_owned(), insert_params),
+        ])
+        .await?;
+    } else {
+        rt.db_run(insert_sql, &insert_params).await?;
+    }
 
     let projected = project_pmc_with_planned_sessions(rt, user_id, &scheduled_date).await?;
     let projected_on_date = projected.into_iter().find(|p| p.day == scheduled_date);

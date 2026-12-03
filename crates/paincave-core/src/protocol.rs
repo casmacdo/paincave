@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+
+use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::physiology::mmp::MMP_DURATIONS;
@@ -130,21 +133,36 @@ pub struct FlattenedStep {
 
 impl FlattenedStep {
     pub fn validate(&self) -> Result<(), String> {
-        if self.label.is_empty() {
-            return Err("flattened step label cannot be empty".to_string());
+        if self.label.is_empty() || self.label.chars().count() > 160 {
+            return Err("flattened step label must be 1..=160 characters".to_string());
         }
         if self.duration_s == 0 {
             return Err("flattened step duration_s must be positive".to_string());
         }
-        if let Some(g) = self.grade_pct
-            && !g.is_finite()
+        if let Some(ws) = self.watts_start
+            && ws > 2500
         {
-            return Err("grade_pct must be finite".to_string());
+            return Err("watts_start must be <= 2500".to_string());
+        }
+        if let Some(we) = self.watts_end
+            && we > 2500
+        {
+            return Err("watts_end must be <= 2500".to_string());
+        }
+        if let Some(g) = self.grade_pct
+            && (!g.is_finite() || !(-30.0..=30.0).contains(&g))
+        {
+            return Err("grade_pct must be finite within -30..=30".to_string());
         }
         if let Some(r) = self.resistance_pct
-            && !r.is_finite()
+            && (!r.is_finite() || !(0.0..=100.0).contains(&r))
         {
-            return Err("resistance_pct must be finite".to_string());
+            return Err("resistance_pct must be finite within 0..=100".to_string());
+        }
+        if let Some(cue) = &self.text_cue
+            && cue.chars().count() > 500
+        {
+            return Err("text_cue max length is 500".to_string());
         }
         Ok(())
     }
@@ -242,15 +260,21 @@ impl BridgeCommand {
                 steps,
                 route,
             } => {
-                if workout_id.as_ref().is_some_and(String::is_empty) {
-                    return Err("workout_id cannot be empty".to_string());
+                if workout_id
+                    .as_ref()
+                    .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
+                {
+                    return Err("workout_id must be 1..=128 characters".to_string());
                 }
-                if planned_session_id.as_ref().is_some_and(String::is_empty) {
-                    return Err("planned_session_id cannot be empty".to_string());
+                if planned_session_id
+                    .as_ref()
+                    .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
+                {
+                    return Err("planned_session_id must be 1..=128 characters".to_string());
                 }
                 validate_athlete_load_params(name, *ftp_watts, *lthr_bpm, *hrmax_bpm, *weight_kg)?;
-                if steps.is_empty() {
-                    return Err("steps cannot be empty".to_string());
+                if steps.is_empty() || steps.len() > 500 {
+                    return Err("steps must contain 1..=500 entries".to_string());
                 }
                 for step in steps {
                     step.validate()?;
@@ -651,24 +675,48 @@ impl RideUploadSummary {
         ) {
             return Err("invalid ride source".to_string());
         }
-        if self.workout_id.as_ref().is_some_and(String::is_empty) {
-            return Err("workout_id cannot be empty".to_string());
+        if self
+            .workout_id
+            .as_ref()
+            .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
+        {
+            return Err("workout_id must be 1..=128 characters".to_string());
         }
         if self
             .planned_session_id
             .as_ref()
-            .is_some_and(String::is_empty)
+            .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
         {
-            return Err("planned_session_id cannot be empty".to_string());
+            return Err("planned_session_id must be 1..=128 characters".to_string());
         }
-        if self.started_at.len() < 10 {
-            return Err("started_at must be at least 10 characters".to_string());
+        if self.started_at.len() < 10 || self.started_at.len() > 64 {
+            return Err("started_at must be 10..=64 characters".to_string());
         }
         if !is_valid_iso_day(&self.ride_day) {
             return Err("ride_day must match YYYY-MM-DD".to_string());
         }
         if !self.work_kj.is_finite() || self.work_kj < 0.0 {
             return Err("work_kj must be non-negative".to_string());
+        }
+        if let Some(if_val) = self.intensity_factor
+            && (!if_val.is_finite() || if_val < 0.0)
+        {
+            return Err("intensity_factor must be non-negative and finite".to_string());
+        }
+        if let Some(vi) = self.variability_index
+            && (!vi.is_finite() || vi < 0.0)
+        {
+            return Err("variability_index must be non-negative and finite".to_string());
+        }
+        if let Some(ef) = self.efficiency_factor
+            && (!ef.is_finite() || ef < 0.0)
+        {
+            return Err("efficiency_factor must be non-negative and finite".to_string());
+        }
+        if let Some(dec) = self.pw_hr_decoupling
+            && !dec.is_finite()
+        {
+            return Err("pw_hr_decoupling must be finite".to_string());
         }
         if !self.tss.is_finite() || self.tss < 0.0 {
             return Err("tss must be non-negative".to_string());
@@ -724,17 +772,32 @@ impl RideUploadSummary {
         if self.notes.chars().count() > 2000 {
             return Err("notes max length is 2000".to_string());
         }
+        if self.intervals.len() > 500 {
+            return Err("intervals max count is 500".to_string());
+        }
         for iv in &self.intervals {
-            if iv.label.is_empty() || iv.planned_duration_s == 0 {
+            if iv.label.is_empty() || iv.label.chars().count() > 160 || iv.planned_duration_s == 0 {
                 return Err("invalid interval execution".to_string());
+            }
+            if let Some(pct) = iv.pct_of_target
+                && (!pct.is_finite() || pct < 0.0)
+            {
+                return Err("interval pct_of_target must be non-negative and finite".to_string());
             }
             if !(50..=150).contains(&iv.erg_bias_pct) {
                 return Err("interval erg_bias_pct must be within 50..=150".to_string());
             }
         }
+        if self.peaks.len() > MMP_DURATIONS.len() {
+            return Err("peaks exceeds allowed MMP duration count".to_string());
+        }
+        let mut seen_durations = HashSet::with_capacity(self.peaks.len());
         for pk in &self.peaks {
             if !MMP_DURATIONS.contains(&pk.duration_s) {
                 return Err(format!("invalid MMP duration {}", pk.duration_s));
+            }
+            if !seen_durations.insert(pk.duration_s) {
+                return Err(format!("duplicate MMP duration {}", pk.duration_s));
             }
             if let Some(wpk) = pk.w_per_kg
                 && (!wpk.is_finite() || wpk < 0.0)
@@ -748,12 +811,16 @@ impl RideUploadSummary {
 
 pub fn is_valid_iso_day(day: &str) -> bool {
     let bytes = day.as_bytes();
-    bytes.len() == 10
+    if !(bytes.len() == 10
         && bytes[0..4].iter().all(u8::is_ascii_digit)
         && bytes[4] == b'-'
         && bytes[5..7].iter().all(u8::is_ascii_digit)
         && bytes[7] == b'-'
-        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok_and(|d| (1970..=2100).contains(&d.year()))
 }
 
 #[cfg(test)]

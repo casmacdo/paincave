@@ -16,4 +16,4 @@ pub use workout_encoder::{
     FIT_SUB_SPORT_STRENGTH_TRAINING, decode_fit_workout, encode_workout_to_fit, fit_intensity,
     fit_wkt_step_duration, fit_wkt_step_target,
 };
-pub use zip::unwrap_fit_zip_bytes;
+pub use zip::{unwrap_fit_zip_bytes, unwrap_fit_zip_bytes_checked};

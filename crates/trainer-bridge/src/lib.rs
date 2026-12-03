@@ -18,7 +18,7 @@ use crate::protocol::{BridgeCommand, BridgeEvent, WorkoutExecutionState};
 use crate::server::{BridgeServerState, build_router};
 use crate::storage::sqlite::SqliteStore;
 use crate::transport::TrainerTransport;
-use crate::uploader::{UploaderConfig, run_uploader_loop};
+use crate::uploader::{UploaderConfig, run_uploader_loop_with_shutdown};
 
 pub struct RunningBridgeHandle {
     pub local_addr: std::net::SocketAddr,
@@ -73,15 +73,20 @@ pub async fn start_bridge_service_with_options(
     let (event_tx, _) = broadcast::channel::<BridgeEvent>(128);
     let upload_notify = Arc::new(Notify::new());
 
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_watch_tx, shutdown_watch_rx) = tokio::sync::watch::channel(false);
+
     let uploader_store = store.clone();
     let uploader_notify = Arc::clone(&upload_notify);
     let uploader_event_tx = event_tx.clone();
+    let uploader_shutdown = shutdown_watch_rx.clone();
     tokio::spawn(async move {
-        run_uploader_loop(
+        run_uploader_loop_with_shutdown(
             uploader_store,
             uploader_config,
             uploader_notify,
             uploader_event_tx,
+            uploader_shutdown,
         )
         .await;
     });
@@ -127,12 +132,19 @@ pub async fn start_bridge_service_with_options(
     let engine_state = Arc::clone(&current_state);
     let engine_latest_session = Arc::clone(&latest_session);
     let engine_latest_telemetry = Arc::clone(&latest_telemetry);
+    let mut engine_shutdown = shutdown_watch_rx;
     let tick_ms = (1000 / u64::from(time_scale.max(1))).max(5);
 
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
+                changed = engine_shutdown.changed() => {
+                    if changed.is_err() || *engine_shutdown.borrow() {
+                        break;
+                    }
+                }
                 Some(cmd) = cmd_rx.recv() => {
                     let events = engine.handle_command(cmd).await;
                     *engine_state.write().await = engine.state();
@@ -181,11 +193,11 @@ pub async fn start_bridge_service_with_options(
     let bind_addr = format!("127.0.0.1:{port}");
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
     tokio::spawn(async move {
-        let server = axum::serve(listener, router).with_graceful_shutdown(async {
+        let server = axum::serve(listener, router).with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
+            let _ = shutdown_watch_tx.send(true);
         });
         if let Err(err) = server.await {
             tracing::error!(error = %err, "Axum bridge server exited with error");

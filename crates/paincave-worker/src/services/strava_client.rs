@@ -3,13 +3,14 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::auth::{decrypt_provider_secret, encrypt_provider_secret};
 use crate::multipart::MultipartBuilder;
 use crate::runtime::{
     AppRequest, HttpMethod, HttpRequestOut, Runtime, SqlRow, SqlVal, env_non_empty, now_iso_utc,
     now_unix_s, pct_encode, resolve_public_origin, row_f64, row_i64, row_opt_f64, row_opt_i64,
     row_opt_str, row_str,
 };
-use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes};
+use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::physiology::js_round;
 
 pub const STRAVA_AUTHORIZE_URL: &str = "https://www.strava.com/oauth/authorize";
@@ -143,6 +144,8 @@ pub async fn exchange_strava_code(
         .scope
         .unwrap_or_else(|| "activity:write,read".to_owned());
     let now = now_iso_utc(rt);
+    let enc_access = encrypt_provider_secret(rt, &tok.access_token)?;
+    let enc_refresh = encrypt_provider_secret(rt, &tok.refresh_token)?;
 
     rt.db_run(
         "INSERT INTO provider_connections (
@@ -159,8 +162,8 @@ pub async fn exchange_strava_code(
            updated_at = excluded.updated_at",
         &[
             SqlVal::from(user_id),
-            SqlVal::from(tok.access_token),
-            SqlVal::from(tok.refresh_token),
+            SqlVal::from(enc_access),
+            SqlVal::from(enc_refresh),
             SqlVal::from(tok.expires_at),
             SqlVal::from(scope),
             SqlVal::from(ext_id),
@@ -189,19 +192,21 @@ pub async fn get_valid_strava_access_token(
         return Ok(None);
     };
 
-    let access_token = row_opt_str(&row, "access_token").unwrap_or_default();
-    let refresh_token = row_opt_str(&row, "refresh_token").unwrap_or_default();
+    let stored_access = row_opt_str(&row, "access_token").unwrap_or_default();
+    let stored_refresh = row_opt_str(&row, "refresh_token").unwrap_or_default();
     let expires_at = row_i64(&row, "expires_at");
-    if access_token.is_empty() {
+    if stored_access.is_empty() {
         return Ok(None);
     }
 
     if expires_at > now_unix_s(rt) + 60 {
-        return Ok(Some(access_token));
+        let plain_access = decrypt_provider_secret(rt, &stored_access)?;
+        return Ok(Some(plain_access));
     }
-    if refresh_token.is_empty() {
+    if stored_refresh.is_empty() {
         return Err("Strava refresh token missing".to_owned());
     }
+    let refresh_token = decrypt_provider_secret(rt, &stored_refresh)?;
 
     let client_id =
         env_non_empty(rt, "STRAVA_CLIENT_ID").ok_or_else(|| "Strava not configured".to_owned())?;
@@ -235,13 +240,15 @@ pub async fn get_valid_strava_access_token(
 
     let fresh: StravaTokenResponse = resp.json()?;
     let now = now_iso_utc(rt);
+    let enc_access = encrypt_provider_secret(rt, &fresh.access_token)?;
+    let enc_refresh = encrypt_provider_secret(rt, &fresh.refresh_token)?;
     rt.db_run(
         "UPDATE provider_connections
          SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = ?, last_error = NULL
          WHERE user_id = ? AND provider = 'strava'",
         &[
-            SqlVal::from(fresh.access_token.as_str()),
-            SqlVal::from(fresh.refresh_token),
+            SqlVal::from(enc_access),
+            SqlVal::from(enc_refresh),
             SqlVal::from(fresh.expires_at),
             SqlVal::from(now),
             SqlVal::from(user_id),
@@ -384,7 +391,20 @@ pub async fn upload_fit_to_strava(
         }
     };
 
-    let fit_bytes = unwrap_fit_zip_bytes(&raw_bytes);
+    let fit_bytes = match unwrap_fit_zip_bytes_checked(&raw_bytes) {
+        Ok(b) => b,
+        Err(e) => {
+            let err = format!("Invalid FIT archive: {e}");
+            record_strava_failure(rt, user_id, ride_uuid, &err).await;
+            return Ok(Some(StravaUploadOutcome {
+                ride_uuid: ride_uuid.to_owned(),
+                status: "failed".to_owned(),
+                upload_id: None,
+                activity_id: None,
+                error: Some(err),
+            }));
+        }
+    };
     let parsed = parse_fit_records(&fit_bytes).ok();
     let ride_source = row_str(&ride, "source");
     let has_gps = parsed.as_ref().is_some_and(|p| p.has_gps);

@@ -276,3 +276,49 @@ async fn websocket_workout_control_and_upload_retry_recovery() -> anyhow::Result
     let _ = handle.shutdown_tx.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn websocket_rejects_evil_origin_and_non_loopback_host() -> anyhow::Result<()> {
+    let store = SqliteStore::open_in_memory()?;
+    let transport = Arc::new(MockTransport::new());
+    let handle = start_bridge_service(
+        transport,
+        store,
+        UploaderConfig {
+            api_base_url: String::new(),
+            bridge_token: String::new(),
+            retry_base_seconds: 1,
+        },
+        0,
+        1,
+        Some("https://paincave.example.workers.dev".to_string()),
+    )
+    .await?;
+
+    let ws_url = format!("http://{}/ws", handle.local_addr);
+    let client = reqwest::Client::new();
+    let bad_origin = client
+        .get(&ws_url)
+        .header("Origin", "https://evil.example")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Version", "13")
+        .send()
+        .await?;
+    assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bad_host = client
+        .get(&ws_url)
+        .header("Host", "evil.example:8765")
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Version", "13")
+        .send()
+        .await?;
+    assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let _ = handle.shutdown_tx.send(());
+    Ok(())
+}

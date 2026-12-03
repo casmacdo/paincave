@@ -1,5 +1,12 @@
+use std::sync::LazyLock;
+
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+static RE_RPE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)rpe\s*(\d+(?:\.\d+)?)").unwrap_or_else(|_| unreachable!()));
+static RE_RIR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*rir").unwrap_or_else(|_| unreachable!()));
 
 use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::PowerZoneSeconds;
@@ -273,17 +280,17 @@ fn parse_rpe_intensity(target: Option<&str>) -> f64 {
     let Some(t) = target else {
         return 7.0;
     };
-    if let Ok(re) = Regex::new(r"(?i)rpe\s*(\d+(?:\.\d+)?)")
-        && let Some(caps) = re.captures(t)
+    if let Some(caps) = RE_RPE.captures(t)
         && let Some(m) = caps.get(1)
         && let Ok(val) = m.as_str().parse::<f64>()
+        && val.is_finite()
     {
         return val.clamp(1.0, 10.0);
     }
-    if let Ok(re) = Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*rir")
-        && let Some(caps) = re.captures(t)
+    if let Some(caps) = RE_RIR.captures(t)
         && let Some(m) = caps.get(1)
         && let Ok(val) = m.as_str().parse::<f64>()
+        && val.is_finite()
     {
         return (10.0 - val).clamp(1.0, 10.0);
     }

@@ -7,7 +7,7 @@ use crate::protocol::TelemetrySample;
 const FIT_EPOCH_UNIX_S: i64 = 631_065_600;
 
 fn to_fit_timestamp(utc: DateTime<Utc>) -> u32 {
-    (utc.timestamp() - FIT_EPOCH_UNIX_S).max(0) as u32
+    (utc.timestamp() - FIT_EPOCH_UNIX_S).clamp(0, i64::from(u32::MAX - 1)) as u32
 }
 
 fn push_def(buf: &mut Vec<u8>, local_id: u8, global_msg: u16, fields: &[(u8, u8, u8)]) {
@@ -113,11 +113,14 @@ pub fn encode_cycling_fit(
         let ts = start_fit_ts.saturating_add(s.t_s);
         let hr = s.hr_bpm.filter(|h| *h > 0).unwrap_or(0xff);
         let cad = s.cadence_rpm.unwrap_or(0xff);
-        let speed_ms = s.speed_kph.map(|k| (k / 3.6).max(0.0));
+        let speed_ms = s
+            .speed_kph
+            .filter(|k| k.is_finite() && *k >= 0.0)
+            .map(|k| k / 3.6);
         let dist_m = if s.synthetic_route {
-            if let Some(distance_m) = s.distance_m {
-                synthetic_distance_m = Some(distance_m.max(0.0));
-                distance_m.max(0.0)
+            if let Some(distance_m) = s.distance_m.filter(|d| d.is_finite() && *d >= 0.0) {
+                synthetic_distance_m = Some(distance_m);
+                distance_m
             } else {
                 cumulative_distance_m
             }
@@ -127,7 +130,7 @@ pub fn encode_cycling_fit(
             }
             cumulative_distance_m
         };
-        if let Some(elev) = s.elevation_m {
+        if let Some(elev) = s.elevation_m.filter(|e| e.is_finite()) {
             if let Some(prev) = prev_elevation_m {
                 let delta = elev - prev;
                 if delta > 0.0 {
@@ -138,7 +141,7 @@ pub fn encode_cycling_fit(
             }
             prev_elevation_m = Some(elev);
         }
-        let dist_cm = (dist_m * 100.0).round().clamp(0.0, u32::MAX as f64) as u32;
+        let dist_cm = (dist_m * 100.0).round().clamp(0.0, (u32::MAX - 1) as f64) as u32;
         let speed_mms = speed_ms.map_or(0xffff, |ms| (ms * 1000.0).round().min(65534.0) as u16);
         let power = s.watts.unwrap_or(0xffff);
         if let Some(w) = s.watts {
@@ -149,6 +152,7 @@ pub fn encode_cycling_fit(
         if has_synthetic_route {
             let lat_semicircles = s
                 .lat_deg
+                .filter(|lat| lat.is_finite() && (-90.0..=90.0).contains(lat))
                 .map(|lat| {
                     ((lat / 180.0) * 2_147_483_648.0)
                         .round()
@@ -157,6 +161,7 @@ pub fn encode_cycling_fit(
                 .unwrap_or(i32::MAX);
             let lon_semicircles = s
                 .lon_deg
+                .filter(|lon| lon.is_finite() && (-180.0..=180.0).contains(lon))
                 .map(|lon| {
                     ((lon / 180.0) * 2_147_483_648.0)
                         .round()
@@ -165,6 +170,7 @@ pub fn encode_cycling_fit(
                 .unwrap_or(i32::MAX);
             let altitude_encoded = s
                 .elevation_m
+                .filter(|e| e.is_finite())
                 .map(|elevation| ((elevation + 500.0) * 5.0).round().clamp(0.0, 65534.0) as u16)
                 .unwrap_or(0xffff);
             data.extend_from_slice(&lat_semicircles.to_le_bytes());
@@ -188,18 +194,31 @@ pub fn encode_cycling_fit(
     let total_elapsed_ms = metrics.elapsed_s.saturating_mul(1000);
     let total_timer_ms = metrics.duration_s.saturating_mul(1000);
     let total_dist_m = synthetic_distance_m.unwrap_or(cumulative_distance_m);
-    let total_dist_cm = (total_dist_m * 100.0).round().clamp(0.0, u32::MAX as f64) as u32;
+    let total_dist_cm = (total_dist_m * 100.0)
+        .round()
+        .clamp(0.0, (u32::MAX - 1) as f64) as u32;
     let avg_hr_u8 = metrics.avg_hr.map_or(0xff, |h| h.min(254) as u8);
     let max_hr_u8 = metrics.max_hr.map_or(0xff, |h| h.min(254) as u8);
     let avg_cad_u8 = metrics.avg_cadence.map_or(0xff, |c| c.min(254) as u8);
     let avg_pwr_u16 = metrics.avg_power.unwrap_or(0xffff);
     let max_pwr_u16 = max_power.unwrap_or(0xffff);
     let np_u16 = metrics.np_watts.unwrap_or(0xffff);
-    let tss_tenths = (metrics.tss * 10.0).round().clamp(0.0, 65534.0) as u16;
+    let tss_tenths = if metrics.tss.is_finite() {
+        (metrics.tss * 10.0).round().clamp(0.0, 65534.0) as u16
+    } else {
+        0xffff
+    };
     let if_thousandths = metrics
         .intensity_factor
+        .filter(|v| v.is_finite())
         .map_or(0xffff, |v| (v * 1000.0).round().clamp(0.0, 65534.0) as u16);
-    let total_work_j = (metrics.work_kj * 1000.0).round().max(0.0) as u32;
+    let total_work_j = if metrics.work_kj.is_finite() {
+        (metrics.work_kj * 1000.0)
+            .round()
+            .clamp(0.0, (u32::MAX - 1) as f64) as u32
+    } else {
+        u32::MAX
+    };
     let total_ascent_u16 = if has_synthetic_route {
         total_ascent_m.round().clamp(0.0, 65534.0) as u16
     } else {

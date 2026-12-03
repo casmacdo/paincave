@@ -28,6 +28,8 @@ pub fn js_round(x: f64) -> f64 {
 /// Matches JS `Number(x.toFixed(decimals))` (exact decimal expansion of IEEE-754 `x`, rounded half away from zero).
 #[inline]
 pub fn to_fixed_dp(x: f64, decimals: i32) -> f64 {
+    use core::fmt::Write as _;
+
     if !x.is_finite() {
         return x;
     }
@@ -44,6 +46,95 @@ pub fn to_fixed_dp(x: f64, decimals: i32) -> f64 {
         return x;
     }
     let d = decimals as usize;
+    let mag: f64 = if d <= 100 {
+        struct FixedStackBuf {
+            buf: [u8; 192],
+            len: usize,
+        }
+        impl core::fmt::Write for FixedStackBuf {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let bytes = s.as_bytes();
+                let end = 1 + self.len + bytes.len();
+                if end > self.buf.len() {
+                    return Err(core::fmt::Error);
+                }
+                self.buf[1 + self.len..end].copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+        }
+
+        let mut stack = FixedStackBuf {
+            buf: [0; 192],
+            len: 0,
+        };
+        if write!(&mut stack, "{:.*}", d + 64, abs).is_err() {
+            return to_fixed_dp_alloc(x, abs, d);
+        }
+        let end_all = 1 + stack.len;
+        let Some(rel_dot) = stack.buf[1..end_all].iter().position(|&b| b == b'.') else {
+            return x;
+        };
+        let dot = 1 + rel_dot;
+        let frac_start = dot + 1;
+        let frac_len = end_all - frac_start;
+        let round_up = frac_len > d && stack.buf[frac_start + d] >= b'5';
+        let frac_end = frac_start + d.min(frac_len);
+
+        let start = if round_up {
+            let mut carry = true;
+            for byte in stack.buf[frac_start..frac_end].iter_mut().rev() {
+                if *byte < b'9' {
+                    *byte += 1;
+                    carry = false;
+                    break;
+                }
+                *byte = b'0';
+            }
+            if carry {
+                for byte in stack.buf[1..dot].iter_mut().rev() {
+                    if *byte < b'9' {
+                        *byte += 1;
+                        carry = false;
+                        break;
+                    }
+                    *byte = b'0';
+                }
+            }
+            if carry {
+                stack.buf[0] = b'1';
+                0
+            } else {
+                1
+            }
+        } else {
+            1
+        };
+
+        let out_slice = if d == 0 {
+            &stack.buf[start..dot]
+        } else {
+            &stack.buf[start..frac_end]
+        };
+        core::str::from_utf8(out_slice)
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(abs)
+    } else {
+        return to_fixed_dp_alloc(x, abs, d);
+    };
+
+    if mag == 0.0 {
+        0.0
+    } else if x.is_sign_negative() {
+        -mag
+    } else {
+        mag
+    }
+}
+
+#[cold]
+fn to_fixed_dp_alloc(x: f64, abs: f64, d: usize) -> f64 {
     let full = format!("{:.*}", d + 64, abs);
     let Some((int_str, frac_str)) = full.split_once('.') else {
         return x;

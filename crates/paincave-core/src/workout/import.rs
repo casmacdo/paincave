@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use regex::Regex;
 
@@ -7,6 +8,31 @@ use crate::workout::schema::{
     AtomicStep, FreeRideStep, RampStep, SteadyStep, WORKOUT_CATEGORIES, WorkoutCategory,
     WorkoutSpec, WorkoutStep,
 };
+
+const MAX_IMPORT_BYTES: usize = 512 * 1024;
+
+static RE_ZWO_ATTR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"([A-Za-z_][A-Za-z0-9_:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+        .unwrap_or_else(|_| unreachable!())
+});
+static RE_ZWO_WORKOUT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<workout\b[^>]*>([\s\S]*?)</workout>").unwrap_or_else(|_| unreachable!())
+});
+static RE_ZWO_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<name\b[^>]*>([\s\S]*?)</name>").unwrap_or_else(|_| unreachable!())
+});
+static RE_ZWO_DESC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<description\b[^>]*>([\s\S]*?)</description>")
+        .unwrap_or_else(|_| unreachable!())
+});
+static RE_ZWO_OPEN_STEP: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(SteadyState|Warmup|Cooldown|Ramp|IntervalsT|FreeRide)\b([^>]*)>")
+        .unwrap_or_else(|_| unreachable!())
+});
+static RE_ZWO_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<tag\b([^>]*)/?>").unwrap_or_else(|_| unreachable!()));
+static RE_ZWO_TEXTEVENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)<textevent\b([^>]*)/?>").unwrap_or_else(|_| unreachable!()));
 
 #[derive(Debug, Clone, Default)]
 pub struct ErgMrcImportOptions {
@@ -31,10 +57,7 @@ fn unescape_xml(text: &str) -> String {
 
 fn parse_attributes(attr_text: &str) -> HashMap<String, String> {
     let mut attrs = HashMap::new();
-    let Ok(re) = Regex::new(r#"([A-Za-z_][A-Za-z0-9_:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#) else {
-        return attrs;
-    };
-    for caps in re.captures_iter(attr_text) {
+    for caps in RE_ZWO_ATTR.captures_iter(attr_text) {
         let Some(key) = caps.get(1).map(|m| m.as_str().to_ascii_lowercase()) else {
             continue;
         };
@@ -48,12 +71,13 @@ fn parse_attributes(attr_text: &str) -> HashMap<String, String> {
     attrs
 }
 
-fn extract_tag_content(xml: &str, tag_name: &str) -> Option<String> {
-    let pattern = format!(r"(?i)<{tag_name}\b[^>]*>([\s\S]*?)</{tag_name}>");
-    let re = Regex::new(&pattern).ok()?;
+fn extract_tag_raw<'a>(xml: &'a str, re: &Regex) -> Option<&'a str> {
     let caps = re.captures(xml)?;
-    let inner = caps.get(1)?.as_str().trim();
-    Some(unescape_xml(inner))
+    Some(caps.get(1)?.as_str().trim())
+}
+
+fn extract_tag_content(xml: &str, re: &Regex) -> Option<String> {
+    extract_tag_raw(xml, re).map(unescape_xml)
 }
 
 fn clamp_ftp(val: f64) -> f64 {
@@ -63,8 +87,9 @@ fn clamp_ftp(val: f64) -> f64 {
 fn parse_positive_int(raw: Option<&String>) -> Option<u32> {
     let r = raw?;
     let n: f64 = r.parse().ok()?;
-    if n.is_finite() && n > 0.0 {
-        Some(js_round(n) as u32)
+    let rounded = js_round(n);
+    if n.is_finite() && rounded >= 1.0 && rounded <= f64::from(u32::MAX) {
+        Some(rounded as u32)
     } else {
         None
     }
@@ -196,17 +221,35 @@ struct ZwoElement<'a> {
     inner: &'a str,
 }
 
+fn find_closing_tag_ci(haystack: &str, from: usize, tag_lower: &str) -> Option<(usize, usize)> {
+    let bytes = haystack.as_bytes();
+    let tag_bytes = tag_lower.as_bytes();
+    let mut i = from;
+    while i + 2 + tag_bytes.len() < bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
+        {
+            let mut j = i + 2 + tag_bytes.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'>' {
+                return Some((i, j + 1));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Scans top-level ZWO workout step elements without needing regex backreferences.
 fn scan_zwo_elements(body: &str) -> Vec<ZwoElement<'_>> {
-    let Ok(open_re) =
-        Regex::new(r"(?i)<(SteadyState|Warmup|Cooldown|Ramp|IntervalsT|FreeRide)\b([^>]*)>")
-    else {
-        return Vec::new();
-    };
     let mut elements = Vec::new();
     let mut search_from = 0usize;
+    let mut missing_close = [false; 6];
 
-    while let Some(caps) = open_re.captures_at(body, search_from) {
+    while let Some(caps) = RE_ZWO_OPEN_STEP.captures_at(body, search_from) {
         let Some(full_match) = caps.get(0) else {
             break;
         };
@@ -225,17 +268,26 @@ fn scan_zwo_elements(body: &str) -> Vec<ZwoElement<'_>> {
             });
             search_from = full_match.end();
         } else {
-            let close_pat = format!(r"(?i)</{raw_tag}>");
-            if let Ok(close_re) = Regex::new(&close_pat)
-                && let Some(cm) = close_re.find_at(body, full_match.end())
+            let slot = match tag_lower.as_str() {
+                "steadystate" => 0,
+                "warmup" => 1,
+                "cooldown" => 2,
+                "ramp" => 3,
+                "intervalst" => 4,
+                _ => 5,
+            };
+            if !missing_close[slot]
+                && let Some((c_start, c_end)) =
+                    find_closing_tag_ci(body, full_match.end(), &tag_lower)
             {
                 elements.push(ZwoElement {
                     tag_lower,
                     attrs_str: raw_attrs,
-                    inner: &body[full_match.end()..cm.start()],
+                    inner: &body[full_match.end()..c_start],
                 });
-                search_from = cm.end();
+                search_from = c_end;
             } else {
+                missing_close[slot] = true;
                 search_from = full_match.end();
             }
         }
@@ -244,11 +296,14 @@ fn scan_zwo_elements(body: &str) -> Vec<ZwoElement<'_>> {
 }
 
 pub fn import_zwo_xml(xml_text: &str, fallback_name: &str) -> Result<WorkoutSpec, String> {
-    let workout_body = extract_tag_content(xml_text, "workout")
+    if xml_text.len() > MAX_IMPORT_BYTES {
+        return Err("Workout .zwo file exceeds 512 KiB limit".to_string());
+    }
+    let workout_body = extract_tag_raw(xml_text, &RE_ZWO_WORKOUT)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Invalid .zwo file: missing <workout> element".to_string())?;
 
-    let parsed_name = extract_tag_content(xml_text, "name").unwrap_or_default();
+    let parsed_name = extract_tag_content(xml_text, &RE_ZWO_NAME).unwrap_or_default();
     let name_base = if !parsed_name.is_empty() {
         parsed_name
     } else {
@@ -260,37 +315,31 @@ pub fn import_zwo_xml(xml_text: &str, fallback_name: &str) -> Result<WorkoutSpec
         }
     };
     let name: String = name_base.chars().take(120).collect();
-    let description: String = extract_tag_content(xml_text, "description")
+    let description: String = extract_tag_content(xml_text, &RE_ZWO_DESC)
         .unwrap_or_default()
         .chars()
         .take(1000)
         .collect();
 
     let mut category: Option<WorkoutCategory> = None;
-    if let Ok(tag_re) = Regex::new(r"(?i)<tag\b([^>]*)/?>") {
-        for caps in tag_re.captures_iter(xml_text) {
-            let attrs = parse_attributes(caps.get(1).map_or("", |m| m.as_str()));
-            if let Some(matched) = match_category(attrs.get("name")) {
-                category = Some(matched);
-                break;
-            }
+    for caps in RE_ZWO_TAG.captures_iter(xml_text) {
+        let attrs = parse_attributes(caps.get(1).map_or("", |m| m.as_str()));
+        if let Some(matched) = match_category(attrs.get("name")) {
+            category = Some(matched);
+            break;
         }
     }
 
     let mut steps: Vec<WorkoutStep> = Vec::new();
-    let text_event_re = Regex::new(r"(?i)<textevent\b([^>]*)/?>").ok();
 
-    for el in scan_zwo_elements(&workout_body) {
+    for el in scan_zwo_elements(workout_body) {
         let attrs = parse_attributes(el.attrs_str);
-        let text_cue = text_event_re
-            .as_ref()
-            .and_then(|re| re.captures(el.inner))
-            .and_then(|caps| {
-                let ea = parse_attributes(caps.get(1).map_or("", |m| m.as_str()));
-                ea.get("message")
-                    .filter(|m| !m.is_empty())
-                    .map(|m| m.chars().take(200).collect::<String>())
-            });
+        let text_cue = RE_ZWO_TEXTEVENT.captures(el.inner).and_then(|caps| {
+            let ea = parse_attributes(caps.get(1).map_or("", |m| m.as_str()));
+            ea.get("message")
+                .filter(|m| !m.is_empty())
+                .map(|m| m.chars().take(200).collect::<String>())
+        });
 
         match el.tag_lower.as_str() {
             "steadystate" => {
@@ -323,7 +372,7 @@ pub fn import_zwo_xml(xml_text: &str, fallback_name: &str) -> Result<WorkoutSpec
                 else {
                     continue;
                 };
-                if !p_low.is_finite() || !p_high.is_finite() {
+                if !p_low.is_finite() || !p_high.is_finite() || p_low <= 0.0 || p_high <= 0.0 {
                     continue;
                 }
                 let start_ftp = clamp_ftp(p_low);
@@ -367,7 +416,7 @@ pub fn import_zwo_xml(xml_text: &str, fallback_name: &str) -> Result<WorkoutSpec
                 else {
                     continue;
                 };
-                if !on_power.is_finite() {
+                if !on_power.is_finite() || on_power <= 0.0 {
                     continue;
                 }
                 let off_dur = parse_positive_int(attrs.get("offduration"));
@@ -444,6 +493,9 @@ pub fn import_erg_or_mrc_text(
     text: &str,
     options: &ErgMrcImportOptions,
 ) -> Result<WorkoutSpec, String> {
+    if text.len() > MAX_IMPORT_BYTES {
+        return Err("Workout .erg/.mrc file exceeds 512 KiB limit".to_string());
+    }
     let mut in_header = false;
     let mut in_data = false;
     let mut is_percent = options.format_hint == Some(ErgMrcFormat::Mrc);
@@ -547,9 +599,9 @@ pub fn import_erg_or_mrc_text(
                 steps.last_mut()
                 && let Some(prev_ftp) = prev.target_ftp
                 && (prev_ftp - start_ftp).abs() < 0.005
-                && prev.duration_s + dur_u32 <= 14400
+                && prev.duration_s.saturating_add(dur_u32) <= 14400
             {
-                prev.duration_s += dur_u32;
+                prev.duration_s = prev.duration_s.saturating_add(dur_u32);
                 true
             } else {
                 false

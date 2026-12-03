@@ -400,7 +400,7 @@ pub fn compute_ride_metrics(
     let first_ts = samples.first().map_or(0, |s| s.t_s);
     let last_ts = samples.last().map_or(0, |s| s.t_s);
     let elapsed_s = if n > 0 {
-        (n as u32).max(last_ts.saturating_sub(first_ts) + 1)
+        (n as u32).max(last_ts.saturating_sub(first_ts).saturating_add(1))
     } else {
         0
     };

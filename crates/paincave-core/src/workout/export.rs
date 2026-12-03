@@ -4,11 +4,21 @@ use crate::workout::flatten::flatten_workout;
 use crate::workout::schema::WorkoutSpec;
 
 fn escape_xml(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if (ch as u32) < 0x20 && !matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn fmt_ftp(watts: u16, ftp_watts: u16) -> String {
@@ -122,11 +132,15 @@ pub fn to_erg_text(spec: &WorkoutSpec, ftp_watts: u16) -> Result<String, String>
     } else {
         &safe_truncated
     };
-    let desc = if spec.description.is_empty() {
-        &spec.name
+    let raw_desc = if spec.description.is_empty() {
+        spec.name.as_str()
     } else {
-        &spec.description
+        spec.description.as_str()
     };
+    let desc: String = raw_desc
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
 
     let mut lines = vec![
         "[COURSE HEADER]".to_string(),

@@ -45,6 +45,17 @@ impl ErgGuard {
         desired_watts: u16,
         cadence_rpm: Option<u8>,
     ) -> ErgGuardOutcome {
+        self.update_with_power(mode, elapsed_s, desired_watts, cadence_rpm, None)
+    }
+
+    pub fn update_with_power(
+        &mut self,
+        mode: WorkoutStepMode,
+        elapsed_s: u32,
+        desired_watts: u16,
+        cadence_rpm: Option<u8>,
+        watts: Option<u16>,
+    ) -> ErgGuardOutcome {
         if mode != WorkoutStepMode::Erg || elapsed_s == 0 {
             self.zero_cadence_streak = 0;
             self.resume_cadence_streak = 0;
@@ -56,10 +67,17 @@ impl ErgGuard {
         }
 
         let recovery = Self::recovery_target(desired_watts);
-        let cad = cadence_rpm.unwrap_or(0);
+        let (is_stopped, is_resuming) = match cadence_rpm {
+            Some(c) => (c == 0, c >= 40),
+            None => {
+                // Trainers without crank-cadence sensors still report power when pedaling.
+                let active_power = watts.is_some_and(|w| w >= 20);
+                (!active_power, active_power)
+            }
+        };
 
         if self.auto_paused {
-            if cad >= 40 {
+            if is_resuming {
                 self.resume_cadence_streak += 1;
                 if self.resume_cadence_streak >= 2 {
                     self.auto_paused = false;
@@ -80,7 +98,7 @@ impl ErgGuard {
             };
         }
 
-        if cad == 0 {
+        if is_stopped {
             self.zero_cadence_streak += 1;
             self.ramp_step = 0;
             if self.zero_cadence_streak >= 3 {
@@ -177,5 +195,32 @@ mod tests {
                 effective_watts: 300
             }
         );
+    }
+
+    #[test]
+    fn erg_guard_uses_power_fallback_when_cadence_sensor_absent() {
+        let mut guard = ErgGuard::new();
+        for sec in 10..20 {
+            assert_eq!(
+                guard.update_with_power(WorkoutStepMode::Erg, sec, 250, None, Some(180)),
+                ErgGuardOutcome::Normal {
+                    effective_watts: 250
+                }
+            );
+            assert!(!guard.is_auto_paused());
+        }
+
+        // Stopping pedaling (0W / None cadence for 3s) enters AutoPause
+        guard.update_with_power(WorkoutStepMode::Erg, 21, 250, None, Some(0));
+        guard.update_with_power(WorkoutStepMode::Erg, 22, 250, None, Some(0));
+        let paused = guard.update_with_power(WorkoutStepMode::Erg, 23, 250, None, Some(0));
+        assert!(matches!(paused, ErgGuardOutcome::EnterAutoPause { .. }));
+        assert!(guard.is_auto_paused());
+
+        // Resuming >= 20W for 2s ramps back up cleanly
+        guard.update_with_power(WorkoutStepMode::Erg, 23, 250, None, Some(120));
+        let resumed = guard.update_with_power(WorkoutStepMode::Erg, 23, 250, None, Some(150));
+        assert!(matches!(resumed, ErgGuardOutcome::ResumedWithRamp { .. }));
+        assert!(!guard.is_auto_paused());
     }
 }

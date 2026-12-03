@@ -1,10 +1,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use tokio::sync::{Notify, RwLock};
+use tokio::sync::{Notify, RwLock, watch};
 use tokio::task::AbortHandle;
 use zbus::Connection;
 use zbus::fdo::{ObjectManagerProxy, PropertiesProxy};
@@ -54,6 +55,35 @@ struct BleSharedState {
     next_subscription_id: u64,
 }
 
+impl BleSharedState {
+    fn snapshot_sample(&self, now: Instant) -> RawSensorSample {
+        let mut out = self.sample;
+        let trainer_stale = self
+            .trainer_last_seen
+            .is_none_or(|ts| now.saturating_duration_since(ts) > SAMPLE_STALE_AFTER);
+        if trainer_stale {
+            out.watts = None;
+            out.cadence_rpm = None;
+            out.speed_kph = None;
+        } else if self.last_crank_event.is_some()
+            && self
+                .last_crank_changed_at
+                .is_some_and(|ts| now.saturating_duration_since(ts) >= CRANK_STALE_AFTER)
+        {
+            out.cadence_rpm = Some(0);
+        }
+
+        let hr_stale = match self.hr_last_seen {
+            Some(ts) => now.saturating_duration_since(ts) > SAMPLE_STALE_AFTER,
+            None => trainer_stale,
+        };
+        if hr_stale {
+            out.hr_bpm = None;
+        }
+        out
+    }
+}
+
 #[derive(Debug)]
 struct NotifySubscription {
     id: u64,
@@ -64,39 +94,79 @@ struct NotifySubscription {
 pub struct BleTransport {
     state: Arc<RwLock<BleSharedState>>,
     scan_notify: Arc<Notify>,
+    cp_tx: watch::Sender<Option<(u64, Vec<u8>)>>,
+    cp_seq: Arc<AtomicU64>,
 }
 
 impl BleTransport {
     pub fn new() -> Self {
         let state = Arc::new(RwLock::new(BleSharedState::default()));
         let scan_notify = Arc::new(Notify::new());
+        let (cp_tx, cp_rx) = watch::channel(None);
+        let cp_seq = Arc::new(AtomicU64::new(0));
+
         let state_bg = Arc::clone(&state);
         let notify_bg = Arc::clone(&scan_notify);
-
         tokio::spawn(async move {
             ble_supervisor_loop(state_bg, notify_bg).await;
         });
 
-        Self { state, scan_notify }
+        let state_cp = Arc::clone(&state);
+        tokio::spawn(async move {
+            ble_control_writer_loop(state_cp, cp_rx).await;
+        });
+
+        Self {
+            state,
+            scan_notify,
+            cp_tx,
+            cp_seq,
+        }
     }
 
     async fn write_control_point(&self, payload: Vec<u8>) -> anyhow::Result<()> {
-        let cp = {
-            let guard = self.state.read().await;
-            guard.control_point.clone()
-        };
-
-        let Some((conn, path)) = cp else {
+        if self.state.read().await.control_point.is_none() {
             return Err(anyhow::anyhow!("BLE FTMS control point is not connected"));
-        };
-
-        if let Err(first_err) = gatt_write_value(&conn, &path, &payload).await {
-            tracing::warn!(error = %first_err, "FTMS write failed; re-requesting control and retrying");
-            let req = encode_request_control()?;
-            let _ = gatt_write_value(&conn, &path, &req).await;
-            gatt_write_value(&conn, &path, &payload).await?;
         }
+        let seq = self.cp_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.cp_tx.send(Some((seq, payload)));
         Ok(())
+    }
+}
+
+async fn write_control_point_inner(
+    state: &Arc<RwLock<BleSharedState>>,
+    payload: &[u8],
+) -> anyhow::Result<()> {
+    let cp = {
+        let guard = state.read().await;
+        guard.control_point.clone()
+    };
+
+    let Some((conn, path)) = cp else {
+        return Err(anyhow::anyhow!("BLE FTMS control point is not connected"));
+    };
+
+    if let Err(first_err) = gatt_write_value(&conn, &path, payload).await {
+        tracing::warn!(error = %first_err, "FTMS write failed; re-requesting control and retrying");
+        let req = encode_request_control()?;
+        let _ = gatt_write_value(&conn, &path, &req).await;
+        gatt_write_value(&conn, &path, payload).await?;
+    }
+    Ok(())
+}
+
+async fn ble_control_writer_loop(
+    state: Arc<RwLock<BleSharedState>>,
+    mut cp_rx: watch::Receiver<Option<(u64, Vec<u8>)>>,
+) {
+    while cp_rx.changed().await.is_ok() {
+        let Some((_seq, payload)) = cp_rx.borrow_and_update().clone() else {
+            continue;
+        };
+        if let Err(err) = write_control_point_inner(&state, &payload).await {
+            tracing::warn!(error = %err, "BLE FTMS control write failed");
+        }
     }
 }
 
@@ -128,7 +198,7 @@ impl TrainerTransport for BleTransport {
             transport: "ble".to_string(),
         };
 
-        (guard.sample, status)
+        (guard.snapshot_sample(Instant::now()), status)
     }
 
     async fn set_erg_watts(&self, watts: u16) -> anyhow::Result<()> {
@@ -182,20 +252,40 @@ pub async fn probe_ble_devices(seconds: u64) -> anyhow::Result<Vec<DiscoveredBle
     Ok(devices)
 }
 
+async fn clear_all_ble_state(state: &Arc<RwLock<BleSharedState>>) {
+    let mut guard = state.write().await;
+    for (_, subscription) in guard.subscribed_chars.drain() {
+        subscription.abort_handle.abort();
+    }
+    clear_trainer_state(&mut guard);
+    clear_hr_state(&mut guard);
+}
+
 async fn ble_supervisor_loop(state: Arc<RwLock<BleSharedState>>, scan_notify: Arc<Notify>) {
+    let mut backoff_s = 2u64;
     loop {
         let conn = match Connection::system().await {
             Ok(c) => c,
             Err(err) => {
-                tracing::warn!(error = %err, "System D-Bus unavailable for BLE transport; retrying in 5s");
-                tokio::time::sleep(Duration::from_secs(5)).await;
+                tracing::warn!(error = %err, backoff_s, "System D-Bus unavailable for BLE transport");
+                clear_all_ble_state(&state).await;
+                tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+                backoff_s = (backoff_s * 2).min(15);
                 continue;
             }
         };
 
-        if let Err(err) = run_ble_session(&conn, &state, &scan_notify).await {
-            tracing::warn!(error = %err, "BLE supervisor cycle error; retrying in 4s");
-            tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut healthy = false;
+        if let Err(err) = run_ble_session(&conn, &state, &scan_notify, &mut healthy).await {
+            tracing::warn!(error = %err, backoff_s, "BLE supervisor cycle error");
+            clear_all_ble_state(&state).await;
+            if healthy {
+                backoff_s = 2;
+            }
+            tokio::time::sleep(Duration::from_secs(backoff_s)).await;
+            backoff_s = (backoff_s * 2).min(15);
+        } else {
+            backoff_s = 2;
         }
     }
 }
@@ -221,10 +311,20 @@ fn is_device_connected_in_objects(
         .unwrap_or(false)
 }
 
+async fn get_managed_objects_bounded(
+    obj_mgr: &ObjectManagerProxy<'_>,
+) -> anyhow::Result<zbus::fdo::ManagedObjects> {
+    tokio::time::timeout(Duration::from_secs(10), obj_mgr.get_managed_objects())
+        .await
+        .map_err(|_| anyhow::anyhow!("BlueZ GetManagedObjects timed out after 10s"))?
+        .map_err(Into::into)
+}
+
 async fn run_ble_session(
     conn: &Connection,
     state: &Arc<RwLock<BleSharedState>>,
     scan_notify: &Arc<Notify>,
+    healthy: &mut bool,
 ) -> anyhow::Result<()> {
     let obj_mgr = ObjectManagerProxy::builder(conn)
         .destination(BLUEZ_SERVICE)?
@@ -236,7 +336,8 @@ async fn run_ble_session(
     let mut manual_scan_requested = false;
 
     loop {
-        let mut objects = obj_mgr.get_managed_objects().await?;
+        let mut objects = get_managed_objects_bounded(&obj_mgr).await?;
+        *healthy = true;
         let Some(adapter_path) = find_first_adapter(&objects) else {
             tracing::debug!("No BlueZ adapter available yet");
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -288,7 +389,7 @@ async fn run_ble_session(
                 if discovery_started {
                     let _ = adapter.call::<_, _, ()>("StopDiscovery", &()).await;
                 }
-                objects = obj_mgr.get_managed_objects().await?;
+                objects = get_managed_objects_bounded(&obj_mgr).await?;
             }
 
             let mut candidates = extract_relevant_devices(&objects);
@@ -312,7 +413,7 @@ async fn run_ble_session(
                     );
                     continue;
                 }
-                let post_connect_objects = obj_mgr.get_managed_objects().await?;
+                let post_connect_objects = get_managed_objects_bounded(&obj_mgr).await?;
                 bind_device_characteristics(
                     conn,
                     &dev,
@@ -767,7 +868,7 @@ async fn gatt_write_value(
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("type", Value::from("request"));
     tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_secs(2),
         char_proxy.call::<_, _, ()>("WriteValue", &(payload, options)),
     )
     .await??;
@@ -879,26 +980,31 @@ fn extract_byte_array(val: &Value<'_>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
     use std::time::{Duration, Instant};
-    use tokio::sync::{Notify, RwLock};
+    use tokio::sync::{Notify, RwLock, watch};
 
     use super::{
-        BleSharedState, BleTransport, CRANK_STALE_AFTER, NotifyKind, apply_notify_bytes_to_state,
-        clear_hr_state, clear_trainer_state, extract_byte_array,
+        BleSharedState, BleTransport, CRANK_STALE_AFTER, NotifyKind, SAMPLE_STALE_AFTER,
+        apply_notify_bytes_to_state, clear_hr_state, clear_trainer_state, extract_byte_array,
     };
     use zbus::zvariant::Value;
 
     #[tokio::test]
     async fn control_write_is_retryable_when_ftms_control_point_is_missing() {
+        let (cp_tx, mut cp_rx) = watch::channel(None);
         let transport = BleTransport {
             state: Arc::new(RwLock::new(BleSharedState::default())),
             scan_notify: Arc::new(Notify::new()),
+            cp_tx,
+            cp_seq: Arc::new(AtomicU64::new(0)),
         };
 
         match transport.write_control_point(vec![0x05, 0xc8, 0x00]).await {
             Ok(()) => panic!("missing FTMS control point unexpectedly wrote successfully"),
             Err(err) => assert!(err.to_string().contains("control point")),
         }
+        assert!(cp_rx.borrow_and_update().is_none());
     }
 
     #[test]
@@ -982,5 +1088,40 @@ mod tests {
             t0 + Duration::from_secs(1) + CRANK_STALE_AFTER,
         );
         assert_eq!(state.sample.cadence_rpm, Some(0));
+    }
+
+    #[test]
+    fn snapshot_sample_clears_stale_trainer_and_hr_readings() {
+        let t0 = Instant::now();
+        let mut state = BleSharedState {
+            trainer_last_seen: Some(t0),
+            hr_last_seen: Some(t0 + Duration::from_secs(4)),
+            last_crank_event: Some((10, 0)),
+            last_crank_changed_at: Some(t0),
+            trainer_connected: true,
+            hr_connected: true,
+            ..BleSharedState::default()
+        };
+        state.sample.watts = Some(210);
+        state.sample.cadence_rpm = Some(90);
+        state.sample.speed_kph = Some(32.0);
+        state.sample.hr_bpm = Some(152);
+
+        // At +3s (CRANK_STALE_AFTER), trainer still fresh but cadence zeroes
+        let at_3s = state.snapshot_sample(t0 + CRANK_STALE_AFTER);
+        assert_eq!(at_3s.watts, Some(210));
+        assert_eq!(at_3s.cadence_rpm, Some(0));
+        assert_eq!(at_3s.hr_bpm, Some(152));
+
+        // At +7s (trainer stale >6s, HR still within 6s from t0+4s)
+        let at_7s = state.snapshot_sample(t0 + SAMPLE_STALE_AFTER + Duration::from_secs(1));
+        assert_eq!(at_7s.watts, None);
+        assert_eq!(at_7s.cadence_rpm, None);
+        assert_eq!(at_7s.speed_kph, None);
+        assert_eq!(at_7s.hr_bpm, Some(152));
+
+        // At +11s (both trainer and HR stale)
+        let at_11s = state.snapshot_sample(t0 + SAMPLE_STALE_AFTER + Duration::from_secs(5));
+        assert_eq!(at_11s.hr_bpm, None);
     }
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -32,29 +32,14 @@ pub struct DailyPmcOptions {
 
 const CTL_TAU: f64 = 42.0;
 const ATL_TAU: f64 = 7.0;
+const MAX_PMC_DAYS: i64 = 14_610;
 
 fn parse_day_utc(day: &str) -> Result<NaiveDate, String> {
-    let mut parts = day.split('-');
-    let y: i32 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v| v > 0)
-        .ok_or_else(|| format!("Invalid day format '{day}'; expected YYYY-MM-DD"))?;
-    let m: u32 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v| v > 0)
-        .ok_or_else(|| format!("Invalid day format '{day}'; expected YYYY-MM-DD"))?;
-    let d: u32 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v| v > 0)
-        .ok_or_else(|| format!("Invalid day format '{day}'; expected YYYY-MM-DD"))?;
-    if parts.next().is_some() {
+    if !crate::protocol::is_valid_iso_day(day) {
         return Err(format!("Invalid day format '{day}'; expected YYYY-MM-DD"));
     }
-    NaiveDate::from_ymd_opt(y, m, d)
-        .ok_or_else(|| format!("Invalid day format '{day}'; expected YYYY-MM-DD"))
+    NaiveDate::parse_from_str(day, "%Y-%m-%d")
+        .map_err(|_| format!("Invalid day format '{day}'; expected YYYY-MM-DD"))
 }
 
 pub fn enumerate_days(start_day: &str, end_day: &str) -> Result<Vec<String>, String> {
@@ -63,7 +48,13 @@ pub fn enumerate_days(start_day: &str, end_day: &str) -> Result<Vec<String>, Str
     if end < start {
         return Ok(Vec::new());
     }
-    let mut days = Vec::new();
+    let total_days = (end - start).num_days() + 1;
+    if total_days > MAX_PMC_DAYS {
+        return Err(format!(
+            "PMC span {total_days} days exceeds maximum allowed ({MAX_PMC_DAYS})"
+        ));
+    }
+    let mut days = Vec::with_capacity(total_days as usize);
     let mut cur = start;
     while cur <= end {
         days.push(cur.format("%Y-%m-%d").to_string());
@@ -100,10 +91,18 @@ pub fn compute_daily_pmc(
     };
 
     let all_days = enumerate_days(&start, &end)?;
-    let initial_ctl = opts.initial_ctl.unwrap_or(0.0);
+    let initial_ctl = opts.initial_ctl.filter(|v| v.is_finite()).unwrap_or(0.0);
     let mut ctl = initial_ctl;
-    let mut atl = opts.initial_atl.unwrap_or(0.0);
-    let mut ctl_history: Vec<f64> = opts.prior_ctl_window.unwrap_or_default();
+    let mut atl = opts.initial_atl.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let mut ctl_history: VecDeque<f64> = VecDeque::with_capacity(8);
+    if let Some(window) = opts.prior_ctl_window {
+        let skip = window.len().saturating_sub(7);
+        for val in window.into_iter().skip(skip) {
+            if val.is_finite() {
+                ctl_history.push_back(val);
+            }
+        }
+    }
     let mut out = Vec::with_capacity(all_days.len());
 
     for day in all_days {
@@ -111,10 +110,13 @@ pub fn compute_daily_pmc(
         let tsb = ctl - atl;
         ctl += (tss - ctl) / CTL_TAU;
         atl += (tss - atl) / ATL_TAU;
-        ctl_history.push(ctl);
+        ctl_history.push_back(ctl);
+        if ctl_history.len() > 8 {
+            ctl_history.pop_front();
+        }
 
         let prev7_ctl = if ctl_history.len() >= 8 {
-            ctl_history[ctl_history.len() - 8]
+            ctl_history.front().copied().unwrap_or(initial_ctl)
         } else {
             initial_ctl
         };

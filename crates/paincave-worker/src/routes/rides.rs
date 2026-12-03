@@ -17,7 +17,7 @@ use crate::services::rides_service::{
     IngestRideOptions, delete_ride, format_interval_row, format_ride_row, ingest_ride,
 };
 use crate::services::strava_client::upload_fit_to_strava;
-use paincave_core::fit::{downsample_records, parse_fit_records, unwrap_fit_zip_bytes};
+use paincave_core::fit::{downsample_records, parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::protocol::RideUploadSummary;
 
 #[derive(Debug, Deserialize)]
@@ -478,7 +478,10 @@ async fn ride_timeseries(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
     let Some(raw) = raw_opt.filter(|b| !b.is_empty()) else {
         return AppResponse::error(404, "FIT data not found for this activity");
     };
-    let fit_bytes = unwrap_fit_zip_bytes(&raw);
+    let fit_bytes = match unwrap_fit_zip_bytes_checked(&raw) {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(422, format!("Invalid FIT archive: {e}")),
+    };
     let parsed = match parse_fit_records(&fit_bytes) {
         Ok(p) => p,
         Err(e) => return AppResponse::error(422, format!("Failed to parse FIT records: {e}")),
@@ -517,7 +520,10 @@ async fn download_fit(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> Ap
     let Some(raw) = rt.r2_get(&r2_key).await.ok().flatten() else {
         return AppResponse::error(404, "FIT file not found in storage");
     };
-    let bytes = unwrap_fit_zip_bytes(&raw);
+    let bytes = match unwrap_fit_zip_bytes_checked(&raw) {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(422, format!("Invalid FIT archive: {e}")),
+    };
     AppResponse::bytes(200, "application/vnd.ant.fit", bytes).set_header(
         "Content-Disposition",
         format!("attachment; filename=\"{ride_uuid}.fit\""),

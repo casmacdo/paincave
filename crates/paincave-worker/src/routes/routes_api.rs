@@ -9,7 +9,7 @@ use crate::runtime::{
     AppRequest, AppResponse, HttpMethod, R2PutMeta, Runtime, SqlRow, SqlVal, now_iso_utc,
     pct_decode, row_f64, row_i64, row_opt_str, row_str,
 };
-use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes};
+use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::protocol::RoutePoint;
 use paincave_core::routes::{
     AnalyzedRoute, BuiltInRoutePreset, analyze_route_points, built_in_route_presets,
@@ -583,6 +583,9 @@ async fn import_gpx_route(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
                 Ok(b) => b,
                 Err(e) => return AppResponse::error(400, e),
             };
+            if body.gpx_xml.len() > 5 * 1024 * 1024 {
+                return AppResponse::error(400, "GPX payload exceeds 5MB limit");
+            }
             (body.name, body.gpx_xml)
         };
 
@@ -629,7 +632,10 @@ async fn extract_from_ride(rt: &dyn Runtime, user_id: &str, ride_uuid: &str) -> 
     let Some(raw) = rt.r2_get(&r2_key).await.ok().flatten() else {
         return AppResponse::error(404, "FIT file missing from storage");
     };
-    let fit_bytes = unwrap_fit_zip_bytes(&raw);
+    let fit_bytes = match unwrap_fit_zip_bytes_checked(&raw) {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(400, format!("Invalid FIT archive: {e}")),
+    };
     let parsed = match parse_fit_records(&fit_bytes) {
         Ok(p) => p,
         Err(e) => return AppResponse::error(400, e),

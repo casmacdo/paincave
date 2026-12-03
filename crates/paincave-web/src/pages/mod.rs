@@ -23,7 +23,7 @@ pub mod shared {
     use js_sys::Uint8Array;
     use leptos::prelude::*;
     use paincave_core::crypto::generate_uuid_v4;
-    use paincave_core::fit::{NormalizedFitSport, parse_fit_records, unwrap_fit_zip_bytes};
+    use paincave_core::fit::{NormalizedFitSport, parse_fit_records, unwrap_fit_zip_bytes_checked};
     use paincave_core::physiology::compute_ride_metrics;
     use paincave_core::protocol::{BridgeCommand, RideUploadSummary};
     use wasm_bindgen_futures::JsFuture;
@@ -52,7 +52,7 @@ pub mod shared {
         thresholds: Option<&AthleteThreshold>,
     ) -> Result<String, String> {
         let raw_bytes = read_file_bytes(file).await?;
-        let fit_bytes = unwrap_fit_zip_bytes(&raw_bytes);
+        let fit_bytes = unwrap_fit_zip_bytes_checked(&raw_bytes)?;
         let parsed = parse_fit_records(&fit_bytes)?;
         let ftp = thresholds.and_then(|t| t.ftp_watts).unwrap_or(250).max(50);
         let lthr = thresholds.and_then(|t| t.lthr_bpm);

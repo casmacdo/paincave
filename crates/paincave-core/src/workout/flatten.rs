@@ -4,6 +4,9 @@ use crate::physiology::{compute_normalized_power, compute_power_zones, js_round,
 use crate::protocol::{FlattenedStep, PowerZoneSeconds, WorkoutStepMode};
 use crate::workout::schema::{AtomicStep, WorkoutSpec, WorkoutStep};
 
+const MAX_FLATTENED_STEPS: usize = 1_000;
+const MAX_WORKOUT_DURATION_S: u32 = 86_400;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkoutLoadPrediction {
     pub duration_s: u32,
@@ -130,6 +133,11 @@ pub fn flatten_workout(spec: &WorkoutSpec, ftp_watts: u16) -> Result<Vec<Flatten
                         None => format!("Rep {r}/{}", rep.count),
                     };
                     for inner in &rep.steps {
+                        if flattened.len() >= MAX_FLATTENED_STEPS {
+                            return Err(format!(
+                                "Workout exceeds maximum flattened step limit ({MAX_FLATTENED_STEPS})"
+                            ));
+                        }
                         let flat = flatten_atomic(
                             inner,
                             ftp_watts,
@@ -137,14 +145,31 @@ pub fn flatten_workout(spec: &WorkoutSpec, ftp_watts: u16) -> Result<Vec<Flatten
                             offset,
                             Some(&prefix),
                         );
-                        offset += flat.duration_s;
+                        offset = offset
+                            .checked_add(flat.duration_s)
+                            .filter(|&tot| tot <= MAX_WORKOUT_DURATION_S)
+                            .ok_or_else(|| {
+                                format!(
+                                    "Workout exceeds maximum duration ({MAX_WORKOUT_DURATION_S}s)"
+                                )
+                            })?;
                         flattened.push(flat);
                     }
                 }
             }
             WorkoutStep::Atomic(atomic) => {
+                if flattened.len() >= MAX_FLATTENED_STEPS {
+                    return Err(format!(
+                        "Workout exceeds maximum flattened step limit ({MAX_FLATTENED_STEPS})"
+                    ));
+                }
                 let flat = flatten_atomic(atomic, ftp_watts, flattened.len(), offset, None);
-                offset += flat.duration_s;
+                offset = offset
+                    .checked_add(flat.duration_s)
+                    .filter(|&tot| tot <= MAX_WORKOUT_DURATION_S)
+                    .ok_or_else(|| {
+                        format!("Workout exceeds maximum duration ({MAX_WORKOUT_DURATION_S}s)")
+                    })?;
                 flattened.push(flat);
             }
         }
@@ -154,41 +179,60 @@ pub fn flatten_workout(spec: &WorkoutSpec, ftp_watts: u16) -> Result<Vec<Flatten
 }
 
 pub fn expand_planned_power_series(flattened: &[FlattenedStep], ftp_watts: u16) -> Vec<f64> {
-    let total_seconds: usize = flattened.iter().map(|s| s.duration_s as usize).sum();
-    let mut series = Vec::with_capacity(total_seconds);
+    let mut total_seconds = 0u32;
+    for s in flattened {
+        total_seconds = total_seconds.saturating_add(s.duration_s);
+    }
+    let capped_total = (total_seconds as usize).min(MAX_WORKOUT_DURATION_S as usize);
+    let mut series = Vec::with_capacity(capped_total);
     let est = js_round(f64::from(ftp_watts) * 0.75);
 
     for step in flattened {
+        let remaining = capped_total.saturating_sub(series.len());
+        if remaining == 0 {
+            break;
+        }
+        let step_secs = (step.duration_s as usize).min(remaining);
         if step.mode == WorkoutStepMode::Erg
             && let (Some(w_start), Some(w_end)) = (step.watts_start, step.watts_end)
         {
             let denom = f64::from(step.duration_s.saturating_sub(1).max(1));
             let ws = f64::from(w_start);
             let we = f64::from(w_end);
-            for t in 0..step.duration_s {
+            for t in 0..step_secs {
                 let frac = if step.duration_s == 1 {
                     0.0
                 } else {
-                    f64::from(t) / denom
+                    f64::from(t as u32) / denom
                 };
                 series.push(js_round(ws + (we - ws) * frac));
             }
         } else {
-            for _ in 0..step.duration_s {
-                series.push(est);
-            }
+            series.resize(series.len() + step_secs, est);
         }
     }
 
     series
 }
 
-pub fn predict_workout_load(
-    spec: &WorkoutSpec,
+pub fn predict_workout_load_from_flattened(
+    flattened: &[FlattenedStep],
     ftp_watts: u16,
 ) -> Result<WorkoutLoadPrediction, String> {
-    let flattened = flatten_workout(spec, ftp_watts)?;
-    let series = expand_planned_power_series(&flattened, ftp_watts);
+    if ftp_watts == 0 {
+        return Err("ftpWatts must be a positive number".to_string());
+    }
+    let mut total_duration_s = 0u32;
+    for s in flattened {
+        total_duration_s = total_duration_s
+            .checked_add(s.duration_s)
+            .filter(|&tot| tot <= MAX_WORKOUT_DURATION_S)
+            .ok_or_else(|| {
+                format!("Workout exceeds maximum duration ({MAX_WORKOUT_DURATION_S}s)")
+            })?;
+    }
+    let _ = total_duration_s;
+    let series = expand_planned_power_series(flattened, ftp_watts);
     let duration_s = series.len() as u32;
     let ftp_f = f64::from(ftp_watts);
     let np_raw = compute_normalized_power(&series);
@@ -207,4 +251,12 @@ pub fn predict_workout_load(
         tss,
         zone_seconds,
     })
+}
+
+pub fn predict_workout_load(
+    spec: &WorkoutSpec,
+    ftp_watts: u16,
+) -> Result<WorkoutLoadPrediction, String> {
+    let flattened = flatten_workout(spec, ftp_watts)?;
+    predict_workout_load_from_flattened(&flattened, ftp_watts)
 }

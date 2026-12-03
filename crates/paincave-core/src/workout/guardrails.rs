@@ -2,7 +2,9 @@ use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 
 use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::PowerZoneSeconds;
-use crate::workout::flatten::{WorkoutLoadPrediction, flatten_workout, predict_workout_load};
+use crate::workout::flatten::{
+    WorkoutLoadPrediction, flatten_workout, predict_workout_load_from_flattened,
+};
 use crate::workout::run_schema::{
     DEFAULT_THRESHOLD_PACE_S_PER_KM, RunWorkoutSpec, predict_run_workout_load,
 };
@@ -231,7 +233,11 @@ fn check_atomic_step(step: &AtomicStep, ftp_watts: u16, path: &str, errors: &mut
             let min_frac = start_frac.min(end_frac);
             let max_frac = start_frac.max(end_frac);
             let avg_frac = (start_frac + end_frac) / 2.0;
-            if min_frac < MIN_FTP_FRACTION || max_frac > MAX_FTP_FRACTION {
+            if !start_frac.is_finite()
+                || !end_frac.is_finite()
+                || min_frac < MIN_FTP_FRACTION
+                || max_frac > MAX_FTP_FRACTION
+            {
                 errors.push(format!(
                     "{path}: ramp intensity range [{:.0}%, {:.0}%] FTP is outside safe bounds [25%, 250%]",
                     min_frac * 100.0,
@@ -292,8 +298,28 @@ pub fn validate_workout_guardrails(spec: &WorkoutSpec, ftp_watts: u16) -> Guardr
     }
 
     let safe_ftp = ftp_watts.max(50);
-    let flattened = flatten_workout(spec, safe_ftp).unwrap_or_default();
-    let total_duration: u32 = flattened.iter().map(|s| s.duration_s).sum();
+    let flattened = match flatten_workout(spec, safe_ftp) {
+        Ok(flat) => flat,
+        Err(err) => {
+            errors.push(err);
+            return GuardrailResult {
+                valid: false,
+                errors,
+                warnings,
+                predicted: WorkoutLoadPrediction {
+                    duration_s: 0,
+                    np_watts: 0,
+                    intensity_factor: 0.0,
+                    tss: 0.0,
+                    zone_seconds: Default::default(),
+                },
+            };
+        }
+    };
+    let mut total_duration: u32 = 0;
+    for s in &flattened {
+        total_duration = total_duration.saturating_add(s.duration_s);
+    }
 
     if total_duration < MIN_TOTAL_DURATION_S {
         errors.push(format!(
@@ -306,13 +332,23 @@ pub fn validate_workout_guardrails(spec: &WorkoutSpec, ftp_watts: u16) -> Guardr
         ));
     }
 
-    let predicted = predict_workout_load(spec, safe_ftp).unwrap_or(WorkoutLoadPrediction {
-        duration_s: 0,
-        np_watts: 0,
-        intensity_factor: 0.0,
-        tss: 0.0,
-        zone_seconds: Default::default(),
-    });
+    let predicted = if (1..=MAX_TOTAL_DURATION_S).contains(&total_duration) {
+        predict_workout_load_from_flattened(&flattened, safe_ftp).unwrap_or(WorkoutLoadPrediction {
+            duration_s: 0,
+            np_watts: 0,
+            intensity_factor: 0.0,
+            tss: 0.0,
+            zone_seconds: Default::default(),
+        })
+    } else {
+        WorkoutLoadPrediction {
+            duration_s: total_duration,
+            np_watts: 0,
+            intensity_factor: 0.0,
+            tss: 0.0,
+            zone_seconds: Default::default(),
+        }
+    };
 
     if predicted.tss > 120.0 {
         warnings.push(format!(

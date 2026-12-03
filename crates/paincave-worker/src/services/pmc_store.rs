@@ -277,9 +277,16 @@ pub async fn recompute_pmc_from_day(
         })
         .collect();
 
+    let max_future_day = shift_day(&today, 365).unwrap_or_else(|| today.clone());
     let max_ride_day = inputs.last().map(|i| i.day.clone());
     let end_day = match max_ride_day {
-        Some(ref d) if d.as_str() > today.as_str() => d.clone(),
+        Some(ref d) if d.as_str() > today.as_str() => {
+            if d.as_str() > max_future_day.as_str() {
+                max_future_day.clone()
+            } else {
+                d.clone()
+            }
+        }
         _ => today.clone(),
     };
 
@@ -343,8 +350,11 @@ pub async fn project_pmc_with_planned_sessions(
     target_end_day: &str,
 ) -> Result<Vec<DailyPmcPoint>, String> {
     let today = today_utc_day(rt);
+    let max_end_day = shift_day(&today, 365).unwrap_or_else(|| today.clone());
     let end_day = if target_end_day < today.as_str() {
         today.as_str()
+    } else if target_end_day > max_end_day.as_str() {
+        max_end_day.as_str()
     } else {
         target_end_day
     };

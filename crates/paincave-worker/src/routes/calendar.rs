@@ -172,38 +172,38 @@ async fn schedule_session(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
         Err(e) => return AppResponse::error(500, e),
     };
 
-    if replace {
-        let _ = rt
-            .db_run(
-                "DELETE FROM planned_sessions WHERE user_id = ? AND scheduled_date = ? AND status = 'planned'",
-                &[
-                    SqlVal::from(user_id),
-                    SqlVal::from(body.scheduled_date.as_str()),
-                ],
-            )
-            .await;
-    }
-
     let id = paincave_core::crypto::generate_uuid_v4();
     let now = now_iso_utc(rt);
     let rationale = body.coach_rationale.as_deref().unwrap_or("");
-    if let Err(e) = rt
-        .db_run(
-            "INSERT INTO planned_sessions (
+    let insert_sql = "INSERT INTO planned_sessions (
                id, user_id, scheduled_date, workout_id, status, coach_rationale, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?)",
-            &[
-                SqlVal::from(id.as_str()),
-                SqlVal::from(user_id),
-                SqlVal::from(body.scheduled_date.as_str()),
-                SqlVal::from(body.workout_id.as_str()),
-                SqlVal::from(rationale),
-                SqlVal::from(now.as_str()),
-                SqlVal::from(now),
-            ],
-        )
+             ) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?)";
+    let insert_params = vec![
+        SqlVal::from(id.as_str()),
+        SqlVal::from(user_id),
+        SqlVal::from(body.scheduled_date.as_str()),
+        SqlVal::from(body.workout_id.as_str()),
+        SqlVal::from(rationale),
+        SqlVal::from(now.as_str()),
+        SqlVal::from(now),
+    ];
+
+    let write_res = if replace {
+        rt.db_batch(vec![
+            (
+                "DELETE FROM planned_sessions WHERE user_id = ? AND scheduled_date = ? AND status = 'planned'".to_owned(),
+                vec![
+                    SqlVal::from(user_id),
+                    SqlVal::from(body.scheduled_date.as_str()),
+                ],
+            ),
+            (insert_sql.to_owned(), insert_params),
+        ])
         .await
-    {
+    } else {
+        rt.db_run(insert_sql, &insert_params).await.map(|_| ())
+    };
+    if let Err(e) = write_res {
         return AppResponse::error(500, e);
     }
 

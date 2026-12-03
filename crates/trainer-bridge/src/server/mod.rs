@@ -2,14 +2,14 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
 use tokio::sync::{broadcast, mpsc};
-use tower_http::cors::{Any, CorsLayer};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use crate::protocol::{BridgeCommand, BridgeEvent, SensorStatus, WorkoutExecutionState};
 use crate::storage::sqlite::SqliteStore;
@@ -48,33 +48,88 @@ struct RecoveredRideSummary {
     sample_count: i64,
 }
 
+fn canonical_http_origin(raw: &str) -> Option<String> {
+    let url = reqwest::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    url.host_str()?;
+    Some(url.origin().ascii_serialization())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    matches!(bare.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
 fn is_origin_allowed(origin: Option<&str>, extra_allowed: Option<&str>) -> bool {
     let Some(raw) = origin else {
         // Non-browser local clients (CLI / automated drivers) may omit Origin
         return true;
     };
-    if raw.starts_with("http://localhost:")
-        || raw == "http://localhost"
-        || raw.starts_with("http://127.0.0.1:")
-        || raw == "http://127.0.0.1"
-        || raw.starts_with("https://localhost:")
-        || raw == "https://localhost"
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    if let Some(host) = url.host_str()
+        && is_loopback_host(host)
     {
         return true;
     }
+    let Some(req_origin) = canonical_http_origin(raw) else {
+        return false;
+    };
     if let Some(allowed) = extra_allowed
         && !allowed.trim().is_empty()
     {
         return allowed
             .split(',')
-            .map(str::trim)
-            .any(|item| !item.is_empty() && item == raw);
+            .filter_map(canonical_http_origin)
+            .any(|item| item == req_origin);
     }
     false
 }
 
+fn is_host_allowed(host: Option<&str>) -> bool {
+    let Some(raw) = host else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(url) = reqwest::Url::parse(&format!("http://{trimmed}")) else {
+        return false;
+    };
+    if url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    url.host_str().is_some_and(is_loopback_host)
+}
+
 pub fn build_router(state: BridgeServerState) -> Router {
-    let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any);
+    let allowed_origin = state.allowed_origin.clone();
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _req| {
+            origin
+                .to_str()
+                .ok()
+                .is_some_and(|raw| is_origin_allowed(Some(raw), allowed_origin.as_deref()))
+        }))
+        .allow_methods([Method::GET, Method::OPTIONS]);
     Router::new()
         .route("/health", get(health_handler))
         .route("/ws", get(ws_handler))
@@ -114,24 +169,32 @@ async fn health_handler(State(state): State<BridgeServerState>) -> Json<HealthRe
 }
 
 async fn ws_handler(
-    ws: WebSocketUpgrade,
     headers: HeaderMap,
     State(state): State<BridgeServerState>,
+    ws: WebSocketUpgrade,
 ) -> Response {
     let origin = headers
         .get(axum::http::header::ORIGIN)
         .and_then(|v| v.to_str().ok());
-    if !is_origin_allowed(origin, state.allowed_origin.as_deref()) {
-        return (StatusCode::FORBIDDEN, "Origin not allowed").into_response();
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    if !is_origin_allowed(origin, state.allowed_origin.as_deref()) || !is_host_allowed(host) {
+        return (StatusCode::FORBIDDEN, "Origin or Host not allowed").into_response();
     }
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+    ws.max_message_size(256 * 1024)
+        .max_frame_size(256 * 1024)
+        .on_upgrade(move |socket| handle_ws_connection(socket, state))
 }
 
 async fn handle_ws_connection(socket: WebSocket, state: BridgeServerState) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut event_rx = state.event_tx.subscribe();
+    let (local_tx, mut local_rx) = mpsc::channel::<BridgeEvent>(16);
     let initial_session = state.latest_session.read().await.clone();
     let initial_telemetry = state.latest_telemetry.read().await.clone();
+    let latest_session = Arc::clone(&state.latest_session);
+    let latest_telemetry = Arc::clone(&state.latest_telemetry);
 
     let send_task = tokio::spawn(async move {
         if let Ok(text) = serde_json::to_string(&initial_session)
@@ -145,12 +208,44 @@ async fn handle_ws_connection(socket: WebSocket, state: BridgeServerState) {
         {
             return;
         }
-        while let Ok(ev) = event_rx.recv().await {
-            let Ok(text) = serde_json::to_string(&ev) else {
-                continue;
-            };
-            if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                local_ev = local_rx.recv() => {
+                    let Some(ev) = local_ev else { break; };
+                    if let Ok(text) = serde_json::to_string(&ev)
+                        && ws_tx.send(Message::Text(text.into())).await.is_err()
+                    {
+                        break;
+                    }
+                }
+                res = event_rx.recv() => {
+                    match res {
+                        Ok(ev) => {
+                            let Ok(text) = serde_json::to_string(&ev) else {
+                                continue;
+                            };
+                            if ws_tx.send(Message::Text(text.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            tracing::warn!(skipped, "WebSocket client lagged behind bridge event broadcast");
+                            let sess = latest_session.read().await.clone();
+                            if let Ok(text) = serde_json::to_string(&sess)
+                                && ws_tx.send(Message::Text(text.into())).await.is_err()
+                            {
+                                break;
+                            }
+                            if let Some(tel) = latest_telemetry.read().await.clone()
+                                && let Ok(text) = serde_json::to_string(&tel)
+                                && ws_tx.send(Message::Text(text.into())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
         }
     });
@@ -160,7 +255,7 @@ async fn handle_ws_connection(socket: WebSocket, state: BridgeServerState) {
             Message::Text(text) => match serde_json::from_str::<BridgeCommand>(&text) {
                 Ok(cmd) => {
                     if let Err(err) = cmd.validate() {
-                        let _ = state.event_tx.send(BridgeEvent::Error {
+                        let _ = local_tx.try_send(BridgeEvent::Error {
                             code: "INVALID_COMMAND".to_string(),
                             message: err,
                         });
@@ -171,7 +266,7 @@ async fn handle_ws_connection(socket: WebSocket, state: BridgeServerState) {
                     }
                 }
                 Err(err) => {
-                    let _ = state.event_tx.send(BridgeEvent::Error {
+                    let _ = local_tx.try_send(BridgeEvent::Error {
                         code: "INVALID_COMMAND".to_string(),
                         message: err.to_string(),
                     });
@@ -183,4 +278,42 @@ async fn handle_ws_connection(socket: WebSocket, state: BridgeServerState) {
     }
 
     send_task.abort();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_host_allowed, is_origin_allowed};
+
+    #[test]
+    fn origin_and_host_validation_blocks_spoofing_and_dns_rebinding() {
+        assert!(is_origin_allowed(None, None));
+        assert!(is_origin_allowed(Some("http://localhost:8787"), None));
+        assert!(is_origin_allowed(Some("http://127.0.0.1:8787"), None));
+        assert!(is_origin_allowed(Some("http://[::1]:8787"), None));
+        assert!(is_origin_allowed(
+            Some("https://paincave.example.workers.dev"),
+            Some("https://paincave.example.workers.dev")
+        ));
+
+        // Prefix spoofing / credentials / non-allowed origins must be rejected
+        assert!(!is_origin_allowed(Some("http://localhost.evil.com"), None));
+        assert!(!is_origin_allowed(Some("http://127.0.0.1.evil.com"), None));
+        assert!(!is_origin_allowed(
+            Some("http://user:pass@localhost:8787"),
+            None
+        ));
+        assert!(!is_origin_allowed(Some("https://evil.example"), None));
+        assert!(!is_origin_allowed(
+            Some("https://paincave.example.workers.dev.evil.com"),
+            Some("https://paincave.example.workers.dev")
+        ));
+
+        assert!(is_host_allowed(None));
+        assert!(is_host_allowed(Some("127.0.0.1:8765")));
+        assert!(is_host_allowed(Some("localhost:18765")));
+        assert!(is_host_allowed(Some("[::1]:8765")));
+        assert!(!is_host_allowed(Some("")));
+        assert!(!is_host_allowed(Some("evil.example:8765")));
+        assert!(!is_host_allowed(Some("127.0.0.1.evil.com:8765")));
+    }
 }

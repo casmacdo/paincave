@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::physiology::{js_round, to_fixed_dp};
@@ -17,22 +19,24 @@ const CP_MAX_DURATION_S: u32 = 1200;
 /// 2-parameter Critical Power & W' estimation via linear regression on
 /// Total Work W(d) = W' + CP * d over available MMP points in [120s, 1200s].
 pub fn estimate_critical_power(peaks: &[MmpPoint]) -> Option<CriticalPowerEstimate> {
-    let pts: Vec<(f64, f64)> = peaks
-        .iter()
-        .filter(|p| {
-            p.duration_s >= CP_MIN_DURATION_S && p.duration_s <= CP_MAX_DURATION_S && p.watts > 0
-        })
-        .map(|p| {
-            (
-                f64::from(p.duration_s),
-                f64::from(p.watts) * f64::from(p.duration_s),
-            )
-        })
-        .collect();
+    let mut deduped: BTreeMap<u32, u16> = BTreeMap::new();
+    for p in peaks {
+        if (CP_MIN_DURATION_S..=CP_MAX_DURATION_S).contains(&p.duration_s) && p.watts > 0 {
+            deduped
+                .entry(p.duration_s)
+                .and_modify(|cur| *cur = (*cur).max(p.watts))
+                .or_insert(p.watts);
+        }
+    }
 
-    if pts.len() < 3 {
+    if deduped.len() < 3 {
         return None;
     }
+
+    let pts: Vec<(f64, f64)> = deduped
+        .iter()
+        .map(|(&dur_s, &watts)| (f64::from(dur_s), f64::from(watts) * f64::from(dur_s)))
+        .collect();
 
     let n = pts.len() as f64;
     let sum_x: f64 = pts.iter().map(|(x, _)| *x).sum();
@@ -61,9 +65,9 @@ pub fn estimate_critical_power(peaks: &[MmpPoint]) -> Option<CriticalPowerEstima
         return None;
     }
 
-    let mmp20 = peaks.iter().find(|p| p.duration_s == 1200);
+    let mmp20 = deduped.get(&1200).copied();
     let eftp = mmp20
-        .map(|p| js_round(f64::from(p.watts) * 0.95) as u16)
+        .map(|w| js_round(f64::from(w) * 0.95) as u16)
         .unwrap_or_else(|| js_round(cp) as u16);
 
     Some(CriticalPowerEstimate {

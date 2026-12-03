@@ -17,7 +17,7 @@ use crate::services::pmc_store::{
 };
 use crate::services::rides_service::{format_interval_row, format_ride_row};
 use crate::services::workouts_service::format_workout_row;
-use paincave_core::fit::{downsample_records, parse_fit_records, unwrap_fit_zip_bytes};
+use paincave_core::fit::{downsample_records, parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::physiology::to_fixed_dp;
 
 /// Tool descriptor returned by MCP `tools/list`.
@@ -729,7 +729,7 @@ async fn tool_ride_timeseries(
         .await?
         .filter(|b| !b.is_empty())
         .ok_or_else(|| "FIT telemetry not available in storage".to_owned())?;
-    let fit_bytes = unwrap_fit_zip_bytes(&raw);
+    let fit_bytes = unwrap_fit_zip_bytes_checked(&raw)?;
     let parsed = parse_fit_records(&fit_bytes)?;
     let points = downsample_records(&parsed.samples, bucket_s);
 

@@ -126,6 +126,17 @@ pub async fn run_uploader_loop(
     notify: Arc<Notify>,
     event_tx: broadcast::Sender<BridgeEvent>,
 ) {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    run_uploader_loop_with_shutdown(store, config, notify, event_tx, rx).await;
+}
+
+pub async fn run_uploader_loop_with_shutdown(
+    store: SqliteStore,
+    config: UploaderConfig,
+    notify: Arc<Notify>,
+    event_tx: broadcast::Sender<BridgeEvent>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
@@ -138,6 +149,9 @@ pub async fn run_uploader_loop(
     };
 
     loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
         if let Err(err) =
             process_pending_uploads_once(&client, &store, &config, Some(&event_tx)).await
         {
@@ -146,6 +160,11 @@ pub async fn run_uploader_loop(
         tokio::select! {
             _ = notify.notified() => {}
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
         }
     }
 }
