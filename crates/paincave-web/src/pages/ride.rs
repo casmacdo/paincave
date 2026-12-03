@@ -967,11 +967,7 @@ pub fn RidePage(
                         <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{step_lbl}</div>
                             <div class="pc-hud-value">
-                                {if open_ended_route {
-                                    tr(loc, "ride.open_ended").to_owned()
-                                } else {
-                                    format_duration_clock(rem)
-                                }}
+                                {format_duration_clock(if open_ended_route { elapsed } else { rem })}
                             </div>
                             <div class="pc-muted" style="font-size: 0.8rem;">{format!("{} {}", tr(loc, "ride.elapsed"), format_duration_clock(elapsed))}</div>
                         </div>
