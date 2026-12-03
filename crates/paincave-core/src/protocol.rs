@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::physiology::mmp::MMP_DURATIONS;
 
+/// Sentinel duration (`u32::MAX`) used for open-ended route simulation/ERG steps.
+pub const OPEN_ENDED_STEP_DURATION_S: u32 = u32::MAX;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkoutStepMode {

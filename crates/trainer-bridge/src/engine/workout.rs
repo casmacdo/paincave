@@ -10,8 +10,9 @@ use crate::engine::erg_guard::{ErgGuard, ErgGuardOutcome};
 use crate::fit::encoder::encode_cycling_fit;
 use crate::physiology::compute_ride_metrics;
 use crate::protocol::{
-    BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, RideUploadSummary, RoutePayload,
-    TelemetrySample, UploadStatus, WorkoutExecutionState, WorkoutStepMode,
+    BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, OPEN_ENDED_STEP_DURATION_S,
+    RideUploadSummary, RoutePayload, TelemetrySample, UploadStatus, WorkoutExecutionState,
+    WorkoutStepMode,
 };
 use crate::route::{SyntheticRoute, SyntheticRoutePosition};
 use crate::storage::sqlite::SqliteStore;
@@ -783,7 +784,7 @@ impl WorkoutEngine {
                         step_index: 0,
                         label: format!("SIM: {}", route.name),
                         start_offset_s: 0,
-                        duration_s: u32::MAX,
+                        duration_s: OPEN_ENDED_STEP_DURATION_S,
                         mode: WorkoutStepMode::Slope,
                         watts_start: None,
                         watts_end: None,
@@ -799,7 +800,7 @@ impl WorkoutEngine {
                         step_index: 0,
                         label: format!("Route: {}", route.name),
                         start_offset_s: 0,
-                        duration_s: u32::MAX,
+                        duration_s: OPEN_ENDED_STEP_DURATION_S,
                         mode: WorkoutStepMode::Erg,
                         watts_start: Some(endurance_w),
                         watts_end: Some(endurance_w),
@@ -934,9 +935,19 @@ impl WorkoutEngine {
                         self.erg_guard.reset();
                         events.push(self.session_state_event());
                     }
-                } else if let Some(step) = self.steps.get_mut(self.step_index) {
-                    let updated = i64::from(step.duration_s) + i64::from(seconds);
-                    step.duration_s = updated.max(i64::from(self.step_elapsed_s) + 5) as u32;
+                } else if let Some(step) = self.steps.get_mut(self.step_index)
+                    && step.duration_s != OPEN_ENDED_STEP_DURATION_S
+                {
+                    let min_dur = i64::from(self.step_elapsed_s) + 5;
+                    let max_dur = i64::from(OPEN_ENDED_STEP_DURATION_S - 1);
+                    let updated = (i64::from(step.duration_s) + i64::from(seconds))
+                        .clamp(min_dur, max_dur) as u32;
+                    step.duration_s = updated;
+                    let mut next_offset = step.start_offset_s.saturating_add(step.duration_s);
+                    for later in self.steps.iter_mut().skip(self.step_index + 1) {
+                        later.start_offset_s = next_offset;
+                        next_offset = next_offset.saturating_add(later.duration_s);
+                    }
                     events.push(self.session_state_event());
                 }
             }
@@ -1063,6 +1074,7 @@ impl WorkoutEngine {
                                     code: "SAVE_FAILED".to_string(),
                                     message: err.to_string(),
                                 });
+                                return events;
                             } else {
                                 self.upload_notify.notify_one();
                                 events.push(BridgeEvent::RideSaved {
@@ -1077,6 +1089,7 @@ impl WorkoutEngine {
                                 code: "SERIALIZE_FAILED".to_string(),
                                 message: err.to_string(),
                             });
+                            return events;
                         }
                     }
                 }
@@ -1248,7 +1261,8 @@ impl WorkoutEngine {
                 if let Some(cur) = self.steps.get(self.step_index)
                     && self.step_elapsed_s >= cur.duration_s
                 {
-                    let open_ended_route = route_active && cur.duration_s == u32::MAX;
+                    let open_ended_route =
+                        route_active && cur.duration_s == OPEN_ENDED_STEP_DURATION_S;
                     if !open_ended_route && self.step_index + 1 < self.steps.len() {
                         self.step_index += 1;
                         self.step_elapsed_s = 0;
@@ -1267,7 +1281,7 @@ impl WorkoutEngine {
 
         let cur_step = self.steps.get(self.step_index);
         let step_remaining = cur_step.map_or(0, |s| {
-            if s.duration_s == u32::MAX {
+            if s.duration_s == OPEN_ENDED_STEP_DURATION_S {
                 0
             } else {
                 s.duration_s.saturating_sub(self.step_elapsed_s)
@@ -1768,10 +1782,15 @@ mod tests {
             BridgeEvent::SessionState { route: Some(_), .. }
         ));
         assert_eq!(engine.state(), WorkoutExecutionState::Armed);
-        assert_eq!(engine.steps[0].duration_s, u32::MAX);
+        assert_eq!(engine.steps[0].duration_s, OPEN_ENDED_STEP_DURATION_S);
 
         engine.handle_command(BridgeCommand::Start).await;
+        engine
+            .handle_command(BridgeCommand::ExtendStep { seconds: 30 })
+            .await;
+        assert_eq!(engine.steps[0].duration_s, OPEN_ENDED_STEP_DURATION_S);
         let ev = engine.tick_one_second().await;
+        assert_eq!(engine.state(), WorkoutExecutionState::Running);
 
         let (sent_mode, sent_grade) = transport.last_slope_grade_pct().await;
         assert_eq!(sent_mode, WorkoutStepMode::Slope);
@@ -2045,6 +2064,57 @@ mod tests {
             }
             other => anyhow::bail!("expected Telemetry in Resistance, got {other:?}"),
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_and_save_error_preserves_ride_samples_and_extend_shifts_offsets()
+    -> anyhow::Result<()> {
+        let transport = Arc::new(MockTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport, store.clone(), notify);
+
+        engine
+            .handle_command(BridgeCommand::LoadWorkout {
+                workout_id: None,
+                planned_session_id: None,
+                name: "Two Step".to_string(),
+                ftp_watts: 250,
+                lthr_bpm: None,
+                hrmax_bpm: None,
+                weight_kg: None,
+                steps: sample_steps(),
+                route: None,
+            })
+            .await;
+        engine.handle_command(BridgeCommand::Start).await;
+        engine
+            .handle_command(BridgeCommand::ExtendStep { seconds: 30 })
+            .await;
+        assert_eq!(engine.steps[0].duration_s, 50);
+        assert_eq!(engine.steps[1].start_offset_s, 50);
+
+        for _ in 0..3 {
+            engine.tick_one_second().await;
+        }
+        store.drop_pending_uploads_for_test()?;
+
+        let save_events = engine
+            .handle_command(BridgeCommand::StopAndSave {
+                name: None,
+                rpe: Some(7),
+                feel: None,
+                notes: None,
+                upload_strava: None,
+            })
+            .await;
+        assert!(save_events.iter().any(|ev| matches!(
+            ev,
+            BridgeEvent::Error { code, .. } if code == "SAVE_FAILED"
+        )));
+        assert_eq!(engine.state(), WorkoutExecutionState::Running);
+        assert_eq!(engine.samples.len(), 3);
         Ok(())
     }
 }

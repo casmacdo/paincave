@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::{
-    FlattenedStep, IntervalExecution, IntervalStatus, TelemetrySample, WorkoutStepMode,
+    FlattenedStep, IntervalExecution, IntervalStatus, OPEN_ENDED_STEP_DURATION_S, TelemetrySample,
+    WorkoutStepMode,
 };
 
 /// Computes per-interval execution and compliance by pairing 1Hz telemetry samples
@@ -28,6 +29,7 @@ pub fn compute_interval_executions(
                 _ => None,
             };
 
+            let open_ended = step.duration_s == OPEN_ENDED_STEP_DURATION_S;
             let step_samples = by_step.get(&step.step_index);
             let actual_duration = step_samples.map_or(0, Vec::len) as u32;
             if actual_duration == 0 {
@@ -36,7 +38,7 @@ pub fn compute_interval_executions(
                     label: step.label.clone(),
                     mode: step.mode,
                     is_work_interval: step.is_work_interval,
-                    planned_duration_s: step.duration_s,
+                    planned_duration_s: if open_ended { 0 } else { step.duration_s },
                     actual_duration_s: 0,
                     target_watts,
                     actual_avg_watts: None,
@@ -108,8 +110,9 @@ pub fn compute_interval_executions(
                 None
             };
 
-            let min_complete = (f64::from(step.duration_s) * 0.9).floor() as u32;
-            let status = if actual_duration >= min_complete {
+            let status = if open_ended
+                || actual_duration >= (f64::from(step.duration_s) * 0.9).floor() as u32
+            {
                 IntervalStatus::Completed
             } else {
                 IntervalStatus::Partial
@@ -120,7 +123,11 @@ pub fn compute_interval_executions(
                 label: step.label.clone(),
                 mode: step.mode,
                 is_work_interval: step.is_work_interval,
-                planned_duration_s: step.duration_s,
+                planned_duration_s: if open_ended {
+                    actual_duration
+                } else {
+                    step.duration_s
+                },
                 actual_duration_s: actual_duration,
                 target_watts,
                 actual_avg_watts,
@@ -146,4 +153,59 @@ pub fn compute_interval_executions(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::physiology::compute_ride_metrics;
+
+    #[test]
+    fn open_ended_route_step_completes_without_inflated_duration_or_zero_compliance() {
+        let steps = vec![FlattenedStep {
+            step_index: 0,
+            label: "Route: Mont-Royal".to_string(),
+            start_offset_s: 0,
+            duration_s: OPEN_ENDED_STEP_DURATION_S,
+            mode: WorkoutStepMode::Erg,
+            watts_start: Some(162),
+            watts_end: Some(162),
+            grade_pct: None,
+            resistance_pct: None,
+            cadence_rpm: None,
+            text_cue: None,
+            is_work_interval: true,
+        }];
+        let samples: Vec<TelemetrySample> = (0..10)
+            .map(|t_s| TelemetrySample {
+                t_s,
+                watts: Some(162),
+                hr_bpm: Some(140),
+                cadence_rpm: Some(90),
+                speed_kph: Some(30.0),
+                target_watts: Some(162),
+                step_index: Some(0),
+                erg_bias_pct: Some(100),
+                synthetic_route: true,
+                lat_deg: Some(45.5),
+                lon_deg: Some(-73.6),
+                elevation_m: Some(100.0),
+                distance_m: Some(f64::from(t_s) * 8.3),
+                grade_pct: Some(1.0),
+            })
+            .collect();
+        let metrics = compute_ride_metrics(
+            &samples,
+            250,
+            Some(170),
+            Some(190),
+            Some(72.0),
+            Some(&steps),
+        );
+        assert_eq!(metrics.intervals.len(), 1);
+        assert_eq!(metrics.intervals[0].status, IntervalStatus::Completed);
+        assert_eq!(metrics.intervals[0].planned_duration_s, 10);
+        assert_eq!(metrics.intervals[0].actual_duration_s, 10);
+        assert_eq!(metrics.compliance_pct, Some(100.0));
+    }
 }

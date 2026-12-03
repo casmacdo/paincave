@@ -52,7 +52,13 @@ pub fn LiveWorkoutChart(
         let hist = history.get();
         let st = steps.get();
         let (total_s, _) = profile.get();
-        let x_max = total_s.max(hist.last().map_or(300.0, |p| f64::from(p.t_s).max(60.0)));
+        let cur_el = f64::from(elapsed_s.get());
+        let hist_last = hist.last().map_or(0.0, |p| f64::from(p.t_s));
+        let x_max = if total_s > 0.0 {
+            total_s.max(cur_el).max(hist_last)
+        } else {
+            cur_el.max(hist_last).max(60.0)
+        };
         let step_max = workout_profile_max_watts(&st, ftp_watts.get().max(50));
         let hist_max = hist
             .iter()
@@ -271,7 +277,8 @@ pub fn LiveWorkoutChart(
                         None
                     };
                     let hover_x = active_s.get().map(|s| ((s / x_max) * 800.0).clamp(0.0, 800.0));
-                    let no_steps_no_hist = steps.get().is_empty() && watts_path.is_empty();
+                    let has_polys = profile.with(|(_, polys)| !polys.is_empty());
+                    let no_steps_no_hist = !has_polys && watts_path.is_empty();
                     let loc = locale.get();
                     view! {
                         <>

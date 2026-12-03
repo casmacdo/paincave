@@ -313,9 +313,9 @@ pub fn FinishRideModal(
                 && matches!(phase.try_get_untracked(), Some(FinishPhase::Saving))
                 && pending_saved_uuid.try_get_untracked().flatten().is_none()
             {
-                error_msg.set(Some(
+                let _ = error_msg.try_set(Some(
                     tr(
-                        locale.try_get_untracked().unwrap_or(Locale::En),
+                        locale.try_get_untracked().unwrap_or(Locale::FrCa),
                         "finish.save_timeout",
                     )
                     .to_owned(),
