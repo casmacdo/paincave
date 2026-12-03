@@ -611,7 +611,6 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "ride.mode_sim" => ("SIM", "SIM"),
         "ride.mode_res" => ("RES", "RES"),
         "ride.difficulty_short" => ("Difficulté", "Difficulty"),
-        "ride.open_ended" => ("Boucle ouverte", "Open-ended"),
         "ride.lap_loop_badge" => ("Boucle", "Loop"),
         "routes.loop_label" => ("Boucle", "Loop"),
         "routes.point_to_point" => ("Point à point", "Point-to-point"),
