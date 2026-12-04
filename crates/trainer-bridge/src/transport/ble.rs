@@ -27,6 +27,11 @@ const DEVICE_IFACE: &str = "org.bluez.Device1";
 const GATT_CHAR_IFACE: &str = "org.bluez.GattCharacteristic1";
 const SAMPLE_STALE_AFTER: Duration = Duration::from_secs(6);
 const CRANK_STALE_AFTER: Duration = Duration::from_secs(3);
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+const DEVICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const DEVICE_SERVICES_TIMEOUT: Duration = Duration::from_secs(12);
+const DEVICE_RECONNECT_INITIAL: Duration = Duration::from_secs(5);
+const DEVICE_RECONNECT_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredBleDevice {
@@ -89,6 +94,33 @@ struct NotifySubscription {
     id: u64,
     kind: NotifyKind,
     abort_handle: AbortHandle,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DeviceReconnectBackoff {
+    failures: u32,
+    next_attempt: Option<Instant>,
+}
+
+impl DeviceReconnectBackoff {
+    fn is_ready(&self, now: Instant) -> bool {
+        self.next_attempt.is_none_or(|next| now >= next)
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1).min(6);
+        let multiplier = 1u64 << self.failures.saturating_sub(1);
+        let delay = DEVICE_RECONNECT_INITIAL
+            .saturating_mul(multiplier as u32)
+            .min(DEVICE_RECONNECT_MAX);
+        self.next_attempt = Some(now + delay);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.next_attempt = None;
+    }
 }
 
 pub struct BleTransport {
@@ -311,6 +343,21 @@ fn is_device_connected_in_objects(
         .unwrap_or(false)
 }
 
+fn is_adapter_powered_in_objects(
+    objects: &zbus::fdo::ManagedObjects,
+    adapter_path: &OwnedObjectPath,
+) -> bool {
+    let Ok(adapter_iface) = zbus::names::InterfaceName::try_from(ADAPTER_IFACE) else {
+        return false;
+    };
+    objects
+        .get(adapter_path)
+        .and_then(|ifaces| ifaces.get(&adapter_iface))
+        .and_then(|props| props.get("Powered"))
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false)
+}
+
 async fn get_managed_objects_bounded(
     obj_mgr: &ObjectManagerProxy<'_>,
 ) -> anyhow::Result<zbus::fdo::ManagedObjects> {
@@ -334,15 +381,42 @@ async fn run_ble_session(
 
     let mut cycle: u32 = 0;
     let mut manual_scan_requested = false;
+    let mut next_discovery_at = Instant::now();
+    let mut adapter_recovery_until: Option<Instant> = None;
+    let mut adapter_stable = false;
+    let mut reconnect_backoff: HashMap<String, DeviceReconnectBackoff> = HashMap::new();
 
     loop {
         let mut objects = get_managed_objects_bounded(&obj_mgr).await?;
         *healthy = true;
         let Some(adapter_path) = find_first_adapter(&objects) else {
             tracing::debug!("No BlueZ adapter available yet");
+            adapter_stable = false;
+            adapter_recovery_until = None;
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
+        let now = Instant::now();
+        if !is_adapter_powered_in_objects(&objects, &adapter_path) {
+            adapter_stable = false;
+            adapter_recovery_until = None;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        if !adapter_stable {
+            if let Some(recovery_until) = adapter_recovery_until {
+                if now < recovery_until {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                adapter_stable = true;
+                adapter_recovery_until = None;
+            } else {
+                adapter_recovery_until = Some(now + Duration::from_secs(5));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        }
 
         // Reconcile actual BlueZ connection state on every cycle so disconnects are detected immediately
         let (need_trainer, need_hr) = {
@@ -371,14 +445,18 @@ async fn run_ble_session(
             let missing_trainer =
                 need_trainer && !known_before.iter().any(|d| d.is_ftms || d.is_cps);
             let missing_hr = need_hr && !known_before.iter().any(|d| d.is_hr);
-            let run_discovery =
-                manual_scan_requested || missing_trainer || missing_hr || cycle.is_multiple_of(4);
+            let run_discovery = manual_scan_requested
+                || missing_trainer
+                || missing_hr
+                || (cycle.is_multiple_of(8) && (need_trainer || need_hr));
             manual_scan_requested = false;
 
             if run_discovery
+                && Instant::now() >= next_discovery_at
                 && let Ok(adapter) =
                     zbus::Proxy::new(conn, BLUEZ_SERVICE, adapter_path.clone(), ADAPTER_IFACE).await
             {
+                next_discovery_at = Instant::now() + DISCOVERY_INTERVAL;
                 let discovery_started = adapter
                     .call::<_, _, ()>("StartDiscovery", &())
                     .await
@@ -404,15 +482,37 @@ async fn run_ble_session(
                 if !want_trainer && !want_hr {
                     continue;
                 }
+                let reconnect_key = if dev.address.is_empty() {
+                    dev.object_path.clone()
+                } else {
+                    dev.address.clone()
+                };
+                let now = Instant::now();
+                let retry_ready = reconnect_backoff
+                    .entry(reconnect_key.clone())
+                    .or_default()
+                    .is_ready(now);
+                if !retry_ready {
+                    continue;
+                }
                 if let Err(err) = ensure_device_connected(conn, &dev).await {
+                    let retry_delay = reconnect_backoff
+                        .entry(reconnect_key)
+                        .or_default()
+                        .record_failure(now);
                     tracing::warn!(
                         device = %dev.name,
                         address = %dev.address,
                         error = %err,
+                        retry_in_s = retry_delay.as_secs(),
                         "BLE connect failed"
                     );
                     continue;
                 }
+                reconnect_backoff
+                    .entry(reconnect_key)
+                    .or_default()
+                    .record_success();
                 let post_connect_objects = get_managed_objects_bounded(&obj_mgr).await?;
                 bind_device_characteristics(
                     conn,
@@ -431,6 +531,7 @@ async fn run_ble_session(
             _ = scan_notify.notified() => {
                 tracing::info!("Manual BLE sensor rescan requested");
                 manual_scan_requested = true;
+                next_discovery_at = Instant::now();
             }
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
@@ -447,6 +548,8 @@ async fn ensure_device_connected(
         .build()
         .await?;
     let iface_name: zbus::names::InterfaceName<'_> = DEVICE_IFACE.try_into()?;
+    let dev_proxy =
+        zbus::Proxy::new(conn, BLUEZ_SERVICE, dev.object_path.as_str(), DEVICE_IFACE).await?;
 
     let already_connected = props
         .get(iface_name.clone(), "Connected")
@@ -456,16 +559,29 @@ async fn ensure_device_connected(
         .unwrap_or(dev.connected);
 
     if !already_connected {
-        let dev_proxy =
-            zbus::Proxy::new(conn, BLUEZ_SERVICE, dev.object_path.as_str(), DEVICE_IFACE).await?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
+        match tokio::time::timeout(
+            DEVICE_CONNECT_TIMEOUT,
             dev_proxy.call::<_, _, ()>("Connect", &()),
         )
-        .await??;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let message = err.to_string();
+                if bluez_in_progress_error(&message) {
+                    let _ = disconnect_device_for_recovery(&dev_proxy).await;
+                }
+                anyhow::bail!("Connect failed: {message}");
+            }
+            Err(_) => {
+                let _ = disconnect_device_for_recovery(&dev_proxy).await;
+                anyhow::bail!("Timed out waiting for BlueZ Connect");
+            }
+        }
     }
 
-    for _ in 0..30 {
+    let service_deadline = tokio::time::Instant::now() + DEVICE_SERVICES_TIMEOUT;
+    loop {
         let is_conn = props
             .get(iface_name.clone(), "Connected")
             .await
@@ -484,10 +600,33 @@ async fn ensure_device_connected(
         if resolved {
             return Ok(());
         }
+        if tokio::time::Instant::now() >= service_deadline {
+            let _ = disconnect_device_for_recovery(&dev_proxy).await;
+            anyhow::bail!("Timed out waiting for BlueZ ServicesResolved=true");
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
+}
 
-    anyhow::bail!("Timed out waiting for BlueZ ServicesResolved=true");
+fn bluez_in_progress_error(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("in progress")
+}
+
+async fn disconnect_device_for_recovery(dev_proxy: &zbus::Proxy<'_>) -> anyhow::Result<()> {
+    let result = match tokio::time::timeout(
+        Duration::from_secs(3),
+        dev_proxy.call::<_, _, ()>("Disconnect", &()),
+    )
+    .await
+    {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(anyhow::anyhow!(err.to_string())),
+        Err(_) => Err(anyhow::anyhow!("Timed out waiting for BlueZ Disconnect")),
+    };
+    if result.is_ok() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    result
 }
 
 async fn bind_device_characteristics(
@@ -985,8 +1124,9 @@ mod tests {
     use tokio::sync::{Notify, RwLock, watch};
 
     use super::{
-        BleSharedState, BleTransport, CRANK_STALE_AFTER, NotifyKind, SAMPLE_STALE_AFTER,
-        apply_notify_bytes_to_state, clear_hr_state, clear_trainer_state, extract_byte_array,
+        BleSharedState, BleTransport, CRANK_STALE_AFTER, DeviceReconnectBackoff, NotifyKind,
+        SAMPLE_STALE_AFTER, apply_notify_bytes_to_state, bluez_in_progress_error, clear_hr_state,
+        clear_trainer_state, extract_byte_array,
     };
     use zbus::zvariant::Value;
 
@@ -1005,6 +1145,40 @@ mod tests {
             Err(err) => assert!(err.to_string().contains("control point")),
         }
         assert!(cp_rx.borrow_and_update().is_none());
+    }
+
+    #[test]
+    fn bluez_in_progress_error_is_detected() {
+        assert!(bluez_in_progress_error(
+            "org.bluez.Error.InProgress: In Progress"
+        ));
+        assert!(!bluez_in_progress_error("not connected"));
+    }
+
+    #[test]
+    fn reconnect_backoff_caps_and_resets() {
+        let now = Instant::now();
+        let mut backoff = DeviceReconnectBackoff::default();
+        assert!(backoff.is_ready(now));
+
+        assert_eq!(backoff.record_failure(now), Duration::from_secs(5));
+        assert!(!backoff.is_ready(now));
+        assert!(backoff.is_ready(now + Duration::from_secs(5)));
+
+        assert_eq!(
+            backoff.record_failure(now + Duration::from_secs(5)),
+            Duration::from_secs(10)
+        );
+        for _ in 0..8 {
+            backoff.record_failure(now + Duration::from_secs(100));
+        }
+        assert_eq!(
+            backoff.record_failure(now + Duration::from_secs(100)),
+            Duration::from_secs(60)
+        );
+
+        backoff.record_success();
+        assert!(backoff.is_ready(now));
     }
 
     #[test]
