@@ -391,6 +391,7 @@ async fn run_ble_session(
         *healthy = true;
         let Some(adapter_path) = find_first_adapter(&objects) else {
             tracing::debug!("No BlueZ adapter available yet");
+            adapter_stable = false;
             adapter_recovery_until = None;
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
@@ -612,7 +613,7 @@ fn bluez_in_progress_error(message: &str) -> bool {
 }
 
 async fn disconnect_device_for_recovery(dev_proxy: &zbus::Proxy<'_>) -> anyhow::Result<()> {
-    match tokio::time::timeout(
+    let result = match tokio::time::timeout(
         Duration::from_secs(3),
         dev_proxy.call::<_, _, ()>("Disconnect", &()),
     )
@@ -621,7 +622,11 @@ async fn disconnect_device_for_recovery(dev_proxy: &zbus::Proxy<'_>) -> anyhow::
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(anyhow::anyhow!(err.to_string())),
         Err(_) => Err(anyhow::anyhow!("Timed out waiting for BlueZ Disconnect")),
+    };
+    if result.is_ok() {
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
+    result
 }
 
 async fn bind_device_characteristics(
