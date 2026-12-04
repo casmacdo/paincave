@@ -10,6 +10,16 @@ pub const DEFAULT_BRIDGE_WS_URL: &str = "ws://127.0.0.1:8765/ws";
 pub const SESSION_STORAGE_PREFIX: &str = "paincave_bridge_session_v1:";
 pub const MAX_HISTORY_POINTS: usize = 7200;
 
+fn normalize_saved_bridge_url(saved: Option<&str>) -> String {
+    match saved
+        .map(str::trim)
+        .filter(|url| url.starts_with("ws://") || url.starts_with("wss://"))
+    {
+        Some(url) if url != "ws://127.0.0.1:18765/ws" => url.to_owned(),
+        _ => DEFAULT_BRIDGE_WS_URL.to_owned(),
+    }
+}
+
 /// Extracted telemetry frame stored inside reactive frontend state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TelemetryView {
@@ -472,12 +482,17 @@ pub mod wasm {
     const BRIDGE_URL_STORAGE_KEY: &str = "paincave_bridge_ws_url_v1";
 
     pub fn load_saved_bridge_url() -> String {
-        web_sys::window()
+        let saved = web_sys::window()
             .and_then(|w| w.local_storage().ok().flatten())
-            .and_then(|s| s.get_item(BRIDGE_URL_STORAGE_KEY).ok().flatten())
-            .map(|v| v.trim().to_owned())
-            .filter(|v| v.starts_with("ws://") || v.starts_with("wss://"))
-            .unwrap_or_else(|| DEFAULT_BRIDGE_WS_URL.to_owned())
+            .and_then(|s| s.get_item(BRIDGE_URL_STORAGE_KEY).ok().flatten());
+        let normalized = normalize_saved_bridge_url(saved.as_deref());
+        if saved.as_deref().is_some_and(|url| url.trim() != normalized) {
+            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+            {
+                let _ = storage.set_item(BRIDGE_URL_STORAGE_KEY, &normalized);
+            }
+        }
+        normalized
     }
 
     pub fn save_bridge_url(url: &str) {
@@ -850,6 +865,19 @@ pub mod wasm {
 mod tests {
     use super::*;
     use paincave_core::protocol::SensorConnectionState;
+
+    #[test]
+    fn saved_mock_bridge_url_falls_back_to_real_ble_bridge() {
+        assert_eq!(
+            normalize_saved_bridge_url(Some("ws://127.0.0.1:18765/ws")),
+            "ws://127.0.0.1:8765/ws"
+        );
+        assert_eq!(
+            normalize_saved_bridge_url(Some("ws://127.0.0.1:8765/ws")),
+            "ws://127.0.0.1:8765/ws"
+        );
+        assert_eq!(normalize_saved_bridge_url(None), "ws://127.0.0.1:8765/ws");
+    }
 
     #[test]
     fn ignores_legacy_optional_command_errors() {
