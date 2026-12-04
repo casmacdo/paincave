@@ -1,8 +1,9 @@
 //! Persistent WebSocket client for local `trainer-bridge` daemon (`ws://127.0.0.1:8765/ws`).
 
 use paincave_core::protocol::{
-    BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, RideUploadSummary, RoutePayload,
-    SensorStatus, UploadStatus, WorkoutExecutionState, WorkoutStepMode,
+    BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, OPEN_ENDED_STEP_DURATION_S,
+    RideUploadSummary, RoutePayload, SensorStatus, UploadStatus, WorkoutExecutionState,
+    WorkoutStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -436,6 +437,56 @@ impl BridgeStateMachine {
                 self.snapshot.summary_preview = None;
                 persist_dirty = true;
             }
+            BridgeCommand::Pause => {
+                if let Some(ref mut telemetry) = self.snapshot.telemetry {
+                    telemetry.state = WorkoutExecutionState::Paused;
+                    persist_dirty = true;
+                }
+            }
+            BridgeCommand::Resume => {
+                if let Some(ref mut telemetry) = self.snapshot.telemetry {
+                    telemetry.state = WorkoutExecutionState::Running;
+                    persist_dirty = true;
+                }
+            }
+            BridgeCommand::SkipStep => {
+                if let Some(ref mut telemetry) = self.snapshot.telemetry
+                    && telemetry.step_index + 1 < self.snapshot.loaded_steps.len()
+                {
+                    telemetry.step_index += 1;
+                    telemetry.step_elapsed_s = 0;
+                    if let Some(step) = self.snapshot.loaded_steps.get(telemetry.step_index) {
+                        telemetry.step_label = Some(step.label.clone());
+                        telemetry.step_remaining_s =
+                            if step.duration_s == OPEN_ENDED_STEP_DURATION_S {
+                                0
+                            } else {
+                                step.duration_s
+                            };
+                    }
+                    telemetry.total_steps = self.snapshot.loaded_steps.len();
+                    persist_dirty = true;
+                }
+            }
+            BridgeCommand::PrevStep => {
+                if let Some(ref mut telemetry) = self.snapshot.telemetry {
+                    if telemetry.step_elapsed_s <= 5 && telemetry.step_index > 0 {
+                        telemetry.step_index -= 1;
+                    }
+                    telemetry.step_elapsed_s = 0;
+                    if let Some(step) = self.snapshot.loaded_steps.get(telemetry.step_index) {
+                        telemetry.step_label = Some(step.label.clone());
+                        telemetry.step_remaining_s =
+                            if step.duration_s == OPEN_ENDED_STEP_DURATION_S {
+                                0
+                            } else {
+                                step.duration_s
+                            };
+                    }
+                    telemetry.total_steps = self.snapshot.loaded_steps.len();
+                    persist_dirty = true;
+                }
+            }
             _ => {}
         }
 
@@ -850,6 +901,97 @@ pub mod wasm {
 mod tests {
     use super::*;
     use paincave_core::protocol::SensorConnectionState;
+
+    #[test]
+    fn prev_step_updates_live_step_snapshot_immediately() {
+        let mut machine = BridgeStateMachine::new(None);
+        machine.snapshot.loaded_steps = vec![
+            FlattenedStep {
+                step_index: 0,
+                label: "Warmup".to_string(),
+                start_offset_s: 0,
+                duration_s: 20,
+                mode: WorkoutStepMode::Erg,
+                watts_start: Some(150),
+                watts_end: Some(150),
+                grade_pct: None,
+                resistance_pct: None,
+                cadence_rpm: Some(90),
+                text_cue: None,
+                is_work_interval: false,
+            },
+            FlattenedStep {
+                step_index: 1,
+                label: "Threshold".to_string(),
+                start_offset_s: 20,
+                duration_s: 15,
+                mode: WorkoutStepMode::Erg,
+                watts_start: Some(260),
+                watts_end: Some(260),
+                grade_pct: None,
+                resistance_pct: None,
+                cadence_rpm: Some(90),
+                text_cue: None,
+                is_work_interval: true,
+            },
+        ];
+        machine.snapshot.telemetry = Some(TelemetryView {
+            ts_ms: 21000,
+            ride_uuid: Some("ride-prev".to_string()),
+            workout_name: Some("Prev Regression".to_string()),
+            state: WorkoutExecutionState::Paused,
+            elapsed_s: 21,
+            step_index: 1,
+            total_steps: 2,
+            step_label: Some("Threshold".to_string()),
+            step_elapsed_s: 1,
+            step_remaining_s: 14,
+            mode: WorkoutStepMode::Erg,
+            target_watts: Some(260),
+            target_grade_pct: None,
+            erg_bias_pct: 100,
+            target_cadence_rpm: Some(90),
+            watts: Some(250),
+            watts_3s: Some(250),
+            cadence_rpm: Some(90),
+            hr_bpm: Some(150),
+            speed_kph: Some(35.0),
+            synthetic_route: false,
+            lat_deg: None,
+            lon_deg: None,
+            elevation_m: None,
+            distance_m: None,
+            grade_pct: None,
+            text_cue: None,
+            sensors: SensorStatus {
+                trainer: SensorConnectionState::Connected,
+                hr: SensorConnectionState::Connected,
+                transport: "mock".to_string(),
+            },
+            pending_uploads: 0,
+        });
+
+        assert!(machine.prepare_send(&BridgeCommand::PrevStep, true, 22000.0));
+        let telemetry = machine
+            .snapshot
+            .telemetry
+            .as_ref()
+            .expect("telemetry snapshot");
+        assert_eq!(telemetry.step_index, 0);
+        assert_eq!(telemetry.step_elapsed_s, 0);
+        assert_eq!(telemetry.step_remaining_s, 20);
+        assert_eq!(telemetry.step_label.as_deref(), Some("Warmup"));
+
+        assert!(machine.prepare_send(&BridgeCommand::Resume, true, 22001.0));
+        assert_eq!(
+            machine
+                .snapshot
+                .telemetry
+                .as_ref()
+                .map(|telemetry| telemetry.state),
+            Some(WorkoutExecutionState::Running)
+        );
+    }
 
     #[test]
     fn ignores_legacy_optional_command_errors() {
