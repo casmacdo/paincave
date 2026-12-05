@@ -27,6 +27,13 @@ const DEVICE_IFACE: &str = "org.bluez.Device1";
 const GATT_CHAR_IFACE: &str = "org.bluez.GattCharacteristic1";
 const SAMPLE_STALE_AFTER: Duration = Duration::from_secs(6);
 const CRANK_STALE_AFTER: Duration = Duration::from_secs(3);
+const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
+const DEVICE_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const DEVICE_SERVICES_TIMEOUT: Duration = Duration::from_secs(12);
+const DEVICE_RECONNECT_INITIAL: Duration = Duration::from_secs(5);
+const DEVICE_RECONNECT_MAX: Duration = Duration::from_secs(60);
+const HR_FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(15);
+const HR_NOTIFICATION_STALE_AFTER: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredBleDevice {
@@ -39,17 +46,34 @@ pub struct DiscoveredBleDevice {
     pub is_hr: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum HrConnectionPhase {
+    #[default]
+    Disconnected,
+    Resolving,
+    Subscribed,
+    Receiving,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HrWatchdogReason {
+    NoFirstPacket,
+    StalePackets,
+}
+
 #[derive(Debug, Default)]
 struct BleSharedState {
     sample: RawSensorSample,
     trainer_last_seen: Option<Instant>,
     hr_last_seen: Option<Instant>,
+    hr_subscription_started_at: Option<Instant>,
     last_crank_event: Option<(u16, u16)>,
     last_crank_changed_at: Option<Instant>,
     trainer_connected: bool,
-    hr_connected: bool,
     trainer_device_path: Option<String>,
     hr_device_path: Option<String>,
+    hr_device_address: Option<String>,
+    hr_phase: HrConnectionPhase,
     control_point: Option<(Connection, OwnedObjectPath)>,
     subscribed_chars: HashMap<String, NotifySubscription>,
     next_subscription_id: u64,
@@ -73,14 +97,42 @@ impl BleSharedState {
             out.cadence_rpm = Some(0);
         }
 
-        let hr_stale = match self.hr_last_seen {
-            Some(ts) => now.saturating_duration_since(ts) > SAMPLE_STALE_AFTER,
-            None => trainer_stale,
+        let hr_stale = match self.hr_phase {
+            HrConnectionPhase::Receiving => self
+                .hr_last_seen
+                .is_none_or(|ts| now.saturating_duration_since(ts) > SAMPLE_STALE_AFTER),
+            HrConnectionPhase::Disconnected => trainer_stale,
+            HrConnectionPhase::Resolving | HrConnectionPhase::Subscribed => true,
         };
         if hr_stale {
             out.hr_bpm = None;
         }
         out
+    }
+
+    fn hr_status_is_connected(&self, now: Instant) -> bool {
+        self.hr_phase == HrConnectionPhase::Receiving
+            && self
+                .hr_last_seen
+                .is_some_and(|ts| now.saturating_duration_since(ts) <= SAMPLE_STALE_AFTER)
+    }
+
+    fn hr_watchdog_reason(&self, now: Instant) -> Option<HrWatchdogReason> {
+        match self.hr_phase {
+            HrConnectionPhase::Subscribed | HrConnectionPhase::Resolving => self
+                .hr_subscription_started_at
+                .is_some_and(|started| {
+                    now.saturating_duration_since(started) >= HR_FIRST_PACKET_TIMEOUT
+                })
+                .then_some(HrWatchdogReason::NoFirstPacket),
+            HrConnectionPhase::Receiving => self
+                .hr_last_seen
+                .is_some_and(|seen| {
+                    now.saturating_duration_since(seen) >= HR_NOTIFICATION_STALE_AFTER
+                })
+                .then_some(HrWatchdogReason::StalePackets),
+            HrConnectionPhase::Disconnected => None,
+        }
     }
 }
 
@@ -89,6 +141,33 @@ struct NotifySubscription {
     id: u64,
     kind: NotifyKind,
     abort_handle: AbortHandle,
+}
+
+#[derive(Debug, Clone, Default)]
+struct DeviceReconnectBackoff {
+    failures: u32,
+    next_attempt: Option<Instant>,
+}
+
+impl DeviceReconnectBackoff {
+    fn is_ready(&self, now: Instant) -> bool {
+        self.next_attempt.is_none_or(|next| now >= next)
+    }
+
+    fn record_failure(&mut self, now: Instant) -> Duration {
+        self.failures = self.failures.saturating_add(1).min(6);
+        let multiplier = 1u64 << self.failures.saturating_sub(1);
+        let delay = DEVICE_RECONNECT_INITIAL
+            .saturating_mul(multiplier as u32)
+            .min(DEVICE_RECONNECT_MAX);
+        self.next_attempt = Some(now + delay);
+        delay
+    }
+
+    fn record_success(&mut self) {
+        self.failures = 0;
+        self.next_attempt = None;
+    }
 }
 
 pub struct BleTransport {
@@ -184,13 +263,14 @@ impl TrainerTransport for BleTransport {
 
     async fn read_sample(&self) -> (RawSensorSample, SensorStatus) {
         let guard = self.state.read().await;
+        let now = Instant::now();
         let status = SensorStatus {
             trainer: if guard.trainer_connected {
                 SensorConnectionState::Connected
             } else {
                 SensorConnectionState::Disconnected
             },
-            hr: if guard.hr_connected {
+            hr: if guard.hr_status_is_connected(now) {
                 SensorConnectionState::Connected
             } else {
                 SensorConnectionState::Disconnected
@@ -198,7 +278,7 @@ impl TrainerTransport for BleTransport {
             transport: "ble".to_string(),
         };
 
-        (guard.snapshot_sample(Instant::now()), status)
+        (guard.snapshot_sample(now), status)
     }
 
     async fn set_erg_watts(&self, watts: u16) -> anyhow::Result<()> {
@@ -311,6 +391,42 @@ fn is_device_connected_in_objects(
         .unwrap_or(false)
 }
 
+fn is_device_services_resolved_in_objects(
+    objects: &zbus::fdo::ManagedObjects,
+    device_path: Option<&str>,
+) -> bool {
+    let Some(path_str) = device_path else {
+        return false;
+    };
+    let Ok(obj_path) = OwnedObjectPath::try_from(path_str) else {
+        return false;
+    };
+    let Ok(dev_iface) = zbus::names::InterfaceName::try_from(DEVICE_IFACE) else {
+        return false;
+    };
+    objects
+        .get(&obj_path)
+        .and_then(|ifaces| ifaces.get(&dev_iface))
+        .and_then(|props| props.get("ServicesResolved"))
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false)
+}
+
+fn is_adapter_powered_in_objects(
+    objects: &zbus::fdo::ManagedObjects,
+    adapter_path: &OwnedObjectPath,
+) -> bool {
+    let Ok(adapter_iface) = zbus::names::InterfaceName::try_from(ADAPTER_IFACE) else {
+        return false;
+    };
+    objects
+        .get(adapter_path)
+        .and_then(|ifaces| ifaces.get(&adapter_iface))
+        .and_then(|props| props.get("Powered"))
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false)
+}
+
 async fn get_managed_objects_bounded(
     obj_mgr: &ObjectManagerProxy<'_>,
 ) -> anyhow::Result<zbus::fdo::ManagedObjects> {
@@ -334,15 +450,52 @@ async fn run_ble_session(
 
     let mut cycle: u32 = 0;
     let mut manual_scan_requested = false;
+    let mut next_discovery_at = Instant::now();
+    let mut adapter_recovery_until: Option<Instant> = None;
+    let mut adapter_stable = false;
+    let mut adapter_was_powered: Option<bool> = None;
+    let mut reconnect_backoff: HashMap<String, DeviceReconnectBackoff> = HashMap::new();
 
     loop {
         let mut objects = get_managed_objects_bounded(&obj_mgr).await?;
         *healthy = true;
         let Some(adapter_path) = find_first_adapter(&objects) else {
             tracing::debug!("No BlueZ adapter available yet");
+            adapter_stable = false;
+            adapter_recovery_until = None;
             tokio::time::sleep(Duration::from_secs(5)).await;
             continue;
         };
+        let now = Instant::now();
+        let adapter_powered = is_adapter_powered_in_objects(&objects, &adapter_path);
+        if !adapter_powered {
+            if adapter_was_powered != Some(false) {
+                reconnect_backoff.clear();
+            }
+            adapter_was_powered = Some(false);
+            adapter_stable = false;
+            adapter_recovery_until = None;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        if adapter_was_powered != Some(true) {
+            reconnect_backoff.clear();
+        }
+        adapter_was_powered = Some(true);
+        if !adapter_stable {
+            if let Some(recovery_until) = adapter_recovery_until {
+                if now < recovery_until {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                adapter_stable = true;
+                adapter_recovery_until = None;
+            } else {
+                adapter_recovery_until = Some(now + Duration::from_secs(5));
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        }
 
         // Reconcile actual BlueZ connection state on every cycle so disconnects are detected immediately
         let (need_trainer, need_hr) = {
@@ -355,30 +508,87 @@ async fn run_ble_session(
                 clear_device_subscriptions(&mut guard, device_path.as_deref(), true);
                 clear_trainer_state(&mut guard);
             }
-            if guard.hr_connected
-                && !is_device_connected_in_objects(&objects, guard.hr_device_path.as_deref())
+            if guard.hr_phase != HrConnectionPhase::Disconnected
+                && (!is_device_connected_in_objects(&objects, guard.hr_device_path.as_deref())
+                    || !is_device_services_resolved_in_objects(
+                        &objects,
+                        guard.hr_device_path.as_deref(),
+                    ))
             {
-                tracing::info!("BLE Heart Rate sensor disconnected in BlueZ");
+                tracing::info!(
+                    device_connected =
+                        is_device_connected_in_objects(&objects, guard.hr_device_path.as_deref()),
+                    gatt_resolved = is_device_services_resolved_in_objects(
+                        &objects,
+                        guard.hr_device_path.as_deref(),
+                    ),
+                    "BLE Heart Rate GATT readiness lost"
+                );
                 let device_path = guard.hr_device_path.clone();
                 clear_device_subscriptions(&mut guard, device_path.as_deref(), false);
                 clear_hr_state(&mut guard);
             }
-            (!guard.trainer_connected, !guard.hr_connected)
+            (
+                !guard.trainer_connected,
+                guard.hr_phase == HrConnectionPhase::Disconnected,
+            )
         };
+
+        let hr_watchdog = {
+            let guard = state.read().await;
+            guard.hr_watchdog_reason(now).map(|reason| {
+                (
+                    reason,
+                    guard.hr_device_path.clone(),
+                    guard.hr_device_address.clone(),
+                )
+            })
+        };
+        if let Some((reason, device_path, device_address)) = hr_watchdog {
+            tracing::warn!(
+                reason = ?reason,
+                "Heart Rate GATT watchdog recovery triggered"
+            );
+            {
+                let mut guard = state.write().await;
+                clear_device_subscriptions(&mut guard, device_path.as_deref(), false);
+                clear_hr_state(&mut guard);
+            }
+            if let Some(path) = device_path
+                && let Ok(dev_proxy) =
+                    zbus::Proxy::new(conn, BLUEZ_SERVICE, path.as_str(), DEVICE_IFACE).await
+            {
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    dev_proxy.call::<_, _, ()>("Disconnect", &()),
+                )
+                .await;
+            }
+            if let Some(reconnect_key) = device_address.filter(|key| !key.is_empty()) {
+                reconnect_backoff
+                    .entry(reconnect_key)
+                    .or_default()
+                    .record_failure(now);
+            }
+        }
 
         if need_trainer || need_hr {
             let known_before = extract_relevant_devices(&objects);
             let missing_trainer =
                 need_trainer && !known_before.iter().any(|d| d.is_ftms || d.is_cps);
             let missing_hr = need_hr && !known_before.iter().any(|d| d.is_hr);
-            let run_discovery =
-                manual_scan_requested || missing_trainer || missing_hr || cycle.is_multiple_of(4);
+            let run_discovery = manual_scan_requested
+                || missing_trainer
+                || missing_hr
+                || (cycle.is_multiple_of(8) && (need_trainer || need_hr));
             manual_scan_requested = false;
 
             if run_discovery
+                && Instant::now() >= next_discovery_at
                 && let Ok(adapter) =
                     zbus::Proxy::new(conn, BLUEZ_SERVICE, adapter_path.clone(), ADAPTER_IFACE).await
             {
+                next_discovery_at = Instant::now() + DISCOVERY_INTERVAL;
                 let discovery_started = adapter
                     .call::<_, _, ()>("StartDiscovery", &())
                     .await
@@ -397,22 +607,46 @@ async fn run_ble_session(
             for dev in candidates {
                 let (still_need_trainer, still_need_hr) = {
                     let guard = state.read().await;
-                    (!guard.trainer_connected, !guard.hr_connected)
+                    (
+                        !guard.trainer_connected,
+                        guard.hr_phase == HrConnectionPhase::Disconnected,
+                    )
                 };
                 let want_trainer = still_need_trainer && (dev.is_ftms || dev.is_cps);
                 let want_hr = still_need_hr && dev.is_hr;
                 if !want_trainer && !want_hr {
                     continue;
                 }
+                let reconnect_key = if dev.address.is_empty() {
+                    dev.object_path.clone()
+                } else {
+                    dev.address.clone()
+                };
+                let retry_ready = reconnect_backoff
+                    .entry(reconnect_key.clone())
+                    .or_default()
+                    .is_ready(now);
+                if !retry_ready {
+                    continue;
+                }
                 if let Err(err) = ensure_device_connected(conn, &dev).await {
+                    let retry_delay = reconnect_backoff
+                        .entry(reconnect_key.clone())
+                        .or_default()
+                        .record_failure(now);
                     tracing::warn!(
                         device = %dev.name,
                         address = %dev.address,
                         error = %err,
+                        retry_in_s = retry_delay.as_secs(),
                         "BLE connect failed"
                     );
                     continue;
                 }
+                reconnect_backoff
+                    .entry(reconnect_key)
+                    .or_default()
+                    .record_success();
                 let post_connect_objects = get_managed_objects_bounded(&obj_mgr).await?;
                 bind_device_characteristics(
                     conn,
@@ -431,6 +665,8 @@ async fn run_ble_session(
             _ = scan_notify.notified() => {
                 tracing::info!("Manual BLE sensor rescan requested");
                 manual_scan_requested = true;
+                next_discovery_at = Instant::now();
+                reconnect_backoff.clear();
             }
             _ = tokio::time::sleep(Duration::from_secs(5)) => {}
         }
@@ -447,6 +683,8 @@ async fn ensure_device_connected(
         .build()
         .await?;
     let iface_name: zbus::names::InterfaceName<'_> = DEVICE_IFACE.try_into()?;
+    let dev_proxy =
+        zbus::Proxy::new(conn, BLUEZ_SERVICE, dev.object_path.as_str(), DEVICE_IFACE).await?;
 
     let already_connected = props
         .get(iface_name.clone(), "Connected")
@@ -455,17 +693,31 @@ async fn ensure_device_connected(
         .and_then(|v| bool::try_from(v).ok())
         .unwrap_or(dev.connected);
 
-    if !already_connected {
-        let dev_proxy =
-            zbus::Proxy::new(conn, BLUEZ_SERVICE, dev.object_path.as_str(), DEVICE_IFACE).await?;
-        tokio::time::timeout(
-            Duration::from_secs(10),
+    if already_connected {
+        let resolved = props
+            .get(iface_name.clone(), "ServicesResolved")
+            .await
+            .ok()
+            .and_then(|v| bool::try_from(v).ok())
+            .unwrap_or(false);
+        if resolved {
+            return Ok(());
+        }
+    } else {
+        match tokio::time::timeout(
+            DEVICE_CONNECT_TIMEOUT,
             dev_proxy.call::<_, _, ()>("Connect", &()),
         )
-        .await??;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => anyhow::bail!("Connect failed: {err}"),
+            Err(_) => anyhow::bail!("Timed out waiting for BlueZ Connect"),
+        }
     }
 
-    for _ in 0..30 {
+    let service_deadline = tokio::time::Instant::now() + DEVICE_SERVICES_TIMEOUT;
+    loop {
         let is_conn = props
             .get(iface_name.clone(), "Connected")
             .await
@@ -484,10 +736,16 @@ async fn ensure_device_connected(
         if resolved {
             return Ok(());
         }
+        if tokio::time::Instant::now() >= service_deadline {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                dev_proxy.call::<_, _, ()>("Disconnect", &()),
+            )
+            .await;
+            anyhow::bail!("Timed out waiting for BlueZ ServicesResolved=true");
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-
-    anyhow::bail!("Timed out waiting for BlueZ ServicesResolved=true");
 }
 
 async fn bind_device_characteristics(
@@ -551,19 +809,36 @@ async fn bind_device_characteristics(
         }
     }
 
-    if want_hr
-        && dev.is_hr
-        && let Some(hr_path) = chars.get(HR_MEASUREMENT_UUID)
-    {
-        spawn_notify_listener(
-            conn.clone(),
-            hr_path.clone(),
-            dev.object_path.clone(),
-            dev.name.clone(),
-            NotifyKind::HeartRate,
-            Arc::clone(state),
-        )
-        .await;
+    if want_hr && dev.is_hr {
+        if let Some(hr_path) = chars.get(HR_MEASUREMENT_UUID) {
+            let now = Instant::now();
+            {
+                let mut guard = state.write().await;
+                guard.hr_phase = HrConnectionPhase::Resolving;
+                guard.hr_device_path = Some(dev.object_path.clone());
+                guard.hr_device_address = Some(dev.address.clone());
+                guard.hr_subscription_started_at = Some(now);
+                guard.hr_last_seen = None;
+                guard.sample.hr_bpm = None;
+            }
+            spawn_notify_listener(
+                conn.clone(),
+                hr_path.clone(),
+                dev.object_path.clone(),
+                dev.name.clone(),
+                NotifyKind::HeartRate,
+                Arc::clone(state),
+            )
+            .await;
+        } else {
+            let mut guard = state.write().await;
+            clear_hr_state(&mut guard);
+            tracing::warn!(
+                device = %dev.name,
+                address = %dev.address,
+                "Heart Rate GATT characteristic missing after resolved connection"
+            );
+        }
     }
 }
 
@@ -593,9 +868,11 @@ fn clear_trainer_state(state: &mut BleSharedState) {
 }
 
 fn clear_hr_state(state: &mut BleSharedState) {
-    state.hr_connected = false;
+    state.hr_phase = HrConnectionPhase::Disconnected;
     state.hr_device_path = None;
+    state.hr_device_address = None;
     state.hr_last_seen = None;
+    state.hr_subscription_started_at = None;
     state.sample.hr_bpm = None;
 }
 
@@ -761,7 +1038,7 @@ fn apply_notify_bytes_to_state(
             if let Some(hr) = parse_heart_rate_measurement(bytes) {
                 guard.sample.hr_bpm = Some(hr);
                 guard.hr_last_seen = Some(now);
-                guard.hr_connected = true;
+                guard.hr_phase = HrConnectionPhase::Receiving;
                 if !*logged_first {
                     *logged_first = true;
                     tracing::info!(
@@ -819,9 +1096,10 @@ async fn run_notify_listener(
             guard.trainer_device_path = Some(device_path.to_string());
             guard.trainer_last_seen = Some(Instant::now());
         } else {
-            guard.hr_connected = true;
+            guard.hr_phase = HrConnectionPhase::Subscribed;
             guard.hr_device_path = Some(device_path.to_string());
-            guard.hr_last_seen = Some(Instant::now());
+            guard.hr_subscription_started_at = Some(Instant::now());
+            guard.hr_last_seen = None;
         }
     }
     tracing::info!(
@@ -985,8 +1263,10 @@ mod tests {
     use tokio::sync::{Notify, RwLock, watch};
 
     use super::{
-        BleSharedState, BleTransport, CRANK_STALE_AFTER, NotifyKind, SAMPLE_STALE_AFTER,
-        apply_notify_bytes_to_state, clear_hr_state, clear_trainer_state, extract_byte_array,
+        BleSharedState, BleTransport, CRANK_STALE_AFTER, DeviceReconnectBackoff,
+        HR_FIRST_PACKET_TIMEOUT, HR_NOTIFICATION_STALE_AFTER, HrConnectionPhase, HrWatchdogReason,
+        NotifyKind, SAMPLE_STALE_AFTER, apply_notify_bytes_to_state, clear_hr_state,
+        clear_trainer_state, extract_byte_array,
     };
     use zbus::zvariant::Value;
 
@@ -1017,10 +1297,84 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_backoff_caps_and_resets() {
+        let now = Instant::now();
+        let mut backoff = DeviceReconnectBackoff::default();
+        assert!(backoff.is_ready(now));
+
+        assert_eq!(backoff.record_failure(now), Duration::from_secs(5));
+        assert!(!backoff.is_ready(now));
+        assert!(backoff.is_ready(now + Duration::from_secs(5)));
+
+        assert_eq!(
+            backoff.record_failure(now + Duration::from_secs(5)),
+            Duration::from_secs(10)
+        );
+        for _ in 0..8 {
+            backoff.record_failure(now + Duration::from_secs(100));
+        }
+        assert_eq!(
+            backoff.record_failure(now + Duration::from_secs(100)),
+            Duration::from_secs(60)
+        );
+
+        backoff.record_success();
+        assert!(backoff.is_ready(now));
+    }
+
+    #[test]
+    fn heart_rate_watchdog_requires_a_valid_first_packet_and_fresh_packets() {
+        let t0 = Instant::now();
+        let mut state = BleSharedState {
+            hr_phase: HrConnectionPhase::Subscribed,
+            hr_subscription_started_at: Some(t0),
+            ..BleSharedState::default()
+        };
+        assert_eq!(state.hr_watchdog_reason(t0), None);
+        assert_eq!(
+            state.hr_watchdog_reason(t0 + HR_FIRST_PACKET_TIMEOUT),
+            Some(HrWatchdogReason::NoFirstPacket)
+        );
+
+        state.hr_phase = HrConnectionPhase::Receiving;
+        state.hr_subscription_started_at = None;
+        state.hr_last_seen = Some(t0);
+        assert_eq!(state.hr_watchdog_reason(t0), None);
+        assert_eq!(
+            state.hr_watchdog_reason(t0 + HR_NOTIFICATION_STALE_AFTER),
+            Some(HrWatchdogReason::StalePackets)
+        );
+    }
+
+    #[test]
+    fn valid_heart_rate_packet_is_the_only_hr_connected_transition() {
+        let t0 = Instant::now();
+        let mut state = BleSharedState {
+            hr_phase: HrConnectionPhase::Subscribed,
+            hr_subscription_started_at: Some(t0),
+            ..BleSharedState::default()
+        };
+
+        assert!(!state.hr_status_is_connected(t0));
+        let mut logged_first = false;
+        apply_notify_bytes_to_state(
+            &mut state,
+            NotifyKind::HeartRate,
+            &[0x06, 152],
+            &mut logged_first,
+            "Polar H10",
+            t0,
+        );
+        assert_eq!(state.hr_phase, HrConnectionPhase::Receiving);
+        assert!(state.hr_status_is_connected(t0));
+        assert_eq!(state.sample.hr_bpm, Some(152));
+    }
+
+    #[test]
     fn disconnect_clears_stale_sensor_samples() {
         let mut state = BleSharedState {
             trainer_connected: true,
-            hr_connected: true,
+            hr_phase: HrConnectionPhase::Receiving,
             ..BleSharedState::default()
         };
         state.sample.watts = Some(240);
@@ -1036,7 +1390,7 @@ mod tests {
         assert_eq!(state.sample.hr_bpm, Some(158));
 
         clear_hr_state(&mut state);
-        assert!(!state.hr_connected);
+        assert_eq!(state.hr_phase, HrConnectionPhase::Disconnected);
         assert_eq!(state.sample.hr_bpm, None);
     }
 
@@ -1096,10 +1450,10 @@ mod tests {
         let mut state = BleSharedState {
             trainer_last_seen: Some(t0),
             hr_last_seen: Some(t0 + Duration::from_secs(4)),
+            hr_phase: HrConnectionPhase::Receiving,
             last_crank_event: Some((10, 0)),
             last_crank_changed_at: Some(t0),
             trainer_connected: true,
-            hr_connected: true,
             ..BleSharedState::default()
         };
         state.sample.watts = Some(210);
