@@ -1263,6 +1263,30 @@ pub mod client {
             .ok()
     }
 
+    pub async fn save_polar_hrv(
+        day: Option<&str>,
+        hrv_rmssd_ms: u32,
+        average_hr_bpm: Option<u8>,
+        rr_count: u32,
+        duration_s: u32,
+    ) -> Result<(), String> {
+        let mut payload = serde_json::Map::new();
+        if let Some(day) = day {
+            payload.insert("day".into(), Value::String(day.to_owned()));
+        }
+        payload.insert("hrv_rmssd_ms".into(), Value::from(hrv_rmssd_ms as f64));
+        payload.insert(
+            "average_hr_bpm".into(),
+            average_hr_bpm.map_or(Value::Null, Value::from),
+        );
+        payload.insert("rr_count".into(), Value::from(rr_count));
+        payload.insert("duration_s".into(), Value::from(duration_s));
+        let body = Value::Object(payload).to_string();
+        let _: OkResponse =
+            request_json("/api/fitness/biometrics/polar", "POST", Some(body)).await?;
+        Ok(())
+    }
+
     pub async fn get_routes() -> Result<Vec<RouteRecord>, String> {
         let res: RoutesResponse = request_json("/api/routes", "GET", None).await?;
         Ok(res.routes)

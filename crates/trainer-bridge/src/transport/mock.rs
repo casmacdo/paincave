@@ -3,7 +3,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
-use crate::protocol::{SensorConnectionState, SensorStatus, WorkoutStepMode};
+use crate::protocol::{
+    HrvMeasurementPhase, HrvMeasurementStatus, SensorConnectionState, SensorStatus, WorkoutStepMode,
+};
 use crate::transport::{RawSensorSample, TrainerTransport};
 
 #[derive(Debug)]
@@ -16,6 +18,10 @@ struct MockState {
     current_hr: f64,
     tick: u32,
     cadence_zero_ticks_remaining: u32,
+    hrv_phase: HrvMeasurementPhase,
+    hrv_elapsed_s: u32,
+    hrv_duration_s: u32,
+    hrv_rr_count: u32,
 }
 
 impl Default for MockState {
@@ -29,6 +35,10 @@ impl Default for MockState {
             current_hr: 112.0,
             tick: 0,
             cadence_zero_ticks_remaining: 0,
+            hrv_phase: HrvMeasurementPhase::Idle,
+            hrv_elapsed_s: 0,
+            hrv_duration_s: 0,
+            hrv_rr_count: 0,
         }
     }
 }
@@ -89,6 +99,14 @@ impl TrainerTransport for MockTransport {
             trainer: SensorConnectionState::Connected,
             hr: SensorConnectionState::Connected,
             transport: "mock".to_string(),
+            hrv: HrvMeasurementStatus {
+                phase: guard.hrv_phase,
+                elapsed_s: guard.hrv_elapsed_s,
+                remaining_s: guard.hrv_duration_s.saturating_sub(guard.hrv_elapsed_s),
+                rr_count: guard.hrv_rr_count,
+                rmssd_ms: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(52),
+                average_hr_bpm: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(58),
+            },
         };
         (sample, status)
     }
@@ -124,9 +142,50 @@ impl TrainerTransport for MockTransport {
         Ok(())
     }
 
+    async fn start_hrv_measurement(&self, duration_s: u32) -> anyhow::Result<()> {
+        let mut guard = self.state.lock().await;
+        guard.hrv_phase = HrvMeasurementPhase::Measuring;
+        guard.hrv_elapsed_s = 0;
+        guard.hrv_duration_s = duration_s;
+        guard.hrv_rr_count = 0;
+        Ok(())
+    }
+
+    async fn cancel_hrv_measurement(&self) -> anyhow::Result<()> {
+        let mut guard = self.state.lock().await;
+        guard.hrv_phase = HrvMeasurementPhase::Cancelled;
+        guard.hrv_elapsed_s = 0;
+        guard.hrv_rr_count = 0;
+        Ok(())
+    }
+
+    async fn read_hrv_status(&self) -> HrvMeasurementStatus {
+        let guard = self.state.lock().await;
+        HrvMeasurementStatus {
+            phase: guard.hrv_phase,
+            elapsed_s: guard.hrv_elapsed_s,
+            remaining_s: guard.hrv_duration_s.saturating_sub(guard.hrv_elapsed_s),
+            rr_count: guard.hrv_rr_count,
+            rmssd_ms: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(52),
+            average_hr_bpm: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(58),
+        }
+    }
+
     async fn advance_simulated_second(&self) {
         let mut guard = self.state.lock().await;
         guard.tick = guard.tick.saturating_add(1);
+
+        if guard.hrv_phase == HrvMeasurementPhase::Measuring {
+            guard.hrv_elapsed_s = guard.hrv_elapsed_s.saturating_add(1);
+            guard.hrv_rr_count = guard.hrv_rr_count.saturating_add(1);
+            if guard.hrv_elapsed_s >= guard.hrv_duration_s {
+                guard.hrv_phase = if guard.hrv_rr_count >= 120 {
+                    HrvMeasurementPhase::Complete
+                } else {
+                    HrvMeasurementPhase::InsufficientData
+                };
+            }
+        }
 
         let desired_watts = if guard.cadence_zero_ticks_remaining > 0 {
             guard.cadence_zero_ticks_remaining -= 1;

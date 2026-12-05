@@ -242,6 +242,7 @@ pub fn App() -> impl IntoView {
                             AppRoute::Settings => view! {
                                 <SettingsPage
                                     locale=locale
+                                    bridge=bridge
                                     on_profile_refresh=refresh_profile
                                     on_signed_out=handle_signed_out
                                 />

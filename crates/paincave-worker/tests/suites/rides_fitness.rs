@@ -348,3 +348,47 @@ fn ingests_ride_even_when_workout_or_session_deleted_and_decodes_timeseries() {
         assert_eq!(ts_val["points"][0]["hr_bpm"], json!(148));
     });
 }
+
+#[test]
+fn stores_polar_resting_hrv_as_daily_biometrics() {
+    run_local(|rt| async move {
+        let cookie =
+            create_test_session(&rt, "Polar Owner", "polar-owner@example.com", true, true).await;
+        let today = today_utc_day(rt.as_ref());
+
+        let res = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/api/fitness/biometrics/polar",
+                vec![("Cookie", &cookie)],
+                &json!({
+                    "day": today,
+                    "hrv_rmssd_ms": 52.4,
+                    "average_hr_bpm": 58,
+                    "rr_count": 300,
+                    "duration_s": 300
+                }),
+            )
+            .await;
+        assert_eq!(res.status, 200);
+        assert_eq!(resp_val(&res)["ok"], json!(true));
+
+        let row = rt
+            .db_first(
+                "SELECT hrv_rmssd_ms, hrv_status, resting_hr_bpm, source, raw_json
+                 FROM daily_biometrics
+                 WHERE user_id = (SELECT id FROM user ORDER BY createdAt ASC LIMIT 1)
+                   AND day = ?",
+                &[SqlVal::from(today)],
+            )
+            .await
+            .ok()
+            .flatten();
+        assert!(row.as_ref().is_some_and(|r| {
+            r["hrv_rmssd_ms"] == json!(52.4)
+                && r["hrv_status"] == json!("polar_resting")
+                && r["resting_hr_bpm"] == json!(58)
+                && r["source"] == json!("polar_h10")
+        }));
+    });
+}

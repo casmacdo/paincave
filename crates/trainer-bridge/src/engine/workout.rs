@@ -745,6 +745,26 @@ impl WorkoutEngine {
                     });
                 }
             }
+            BridgeCommand::StartHrvMeasurement { duration_s } => {
+                if let Err(err) = self.transport.start_hrv_measurement(duration_s).await {
+                    events.push(BridgeEvent::Error {
+                        code: "HRV_START_FAILED".to_string(),
+                        message: err.to_string(),
+                    });
+                } else {
+                    events.push(self.snapshot_telemetry_event().await);
+                }
+            }
+            BridgeCommand::CancelHrvMeasurement => {
+                if let Err(err) = self.transport.cancel_hrv_measurement().await {
+                    events.push(BridgeEvent::Error {
+                        code: "HRV_CANCEL_FAILED".to_string(),
+                        message: err.to_string(),
+                    });
+                } else {
+                    events.push(self.snapshot_telemetry_event().await);
+                }
+            }
             BridgeCommand::LoadWorkout {
                 workout_id,
                 planned_session_id,

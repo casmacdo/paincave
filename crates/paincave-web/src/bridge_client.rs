@@ -1,9 +1,9 @@
 //! Persistent WebSocket client for local `trainer-bridge` daemon (`ws://127.0.0.1:8765/ws`).
 
 use paincave_core::protocol::{
-    BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, OPEN_ENDED_STEP_DURATION_S,
-    RideUploadSummary, RoutePayload, SensorStatus, UploadStatus, WorkoutExecutionState,
-    WorkoutStepMode,
+    BridgeCommand, BridgeEvent, FlattenedStep, HrvMeasurementPhase, HrvMeasurementStatus,
+    LiveHistoryPoint, OPEN_ENDED_STEP_DURATION_S, RideUploadSummary, RoutePayload, SensorStatus,
+    UploadStatus, WorkoutExecutionState, WorkoutStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +91,7 @@ pub struct PersistedBridgeSession {
 pub struct BridgeClientSnapshot {
     pub connected: bool,
     pub telemetry: Option<TelemetryView>,
+    pub hrv_measurement: HrvMeasurementStatus,
     pub summary_preview: Option<RideSummaryPreviewView>,
     pub last_saved: Option<RideSavedView>,
     pub last_upload_update: Option<UploadStatusUpdateView>,
@@ -250,6 +251,7 @@ impl BridgeStateMachine {
                 sensors,
                 pending_uploads,
             } => {
+                self.snapshot.hrv_measurement = sensors.hrv;
                 if state != WorkoutExecutionState::Idle {
                     self.saw_non_idle_state = true;
                     self.local_load_at_ms = 0.0;
@@ -446,6 +448,24 @@ impl BridgeStateMachine {
                 self.snapshot.loaded_route = None;
                 self.snapshot.live_history.clear();
                 self.snapshot.summary_preview = None;
+                persist_dirty = true;
+            }
+            BridgeCommand::StartHrvMeasurement { duration_s } => {
+                self.snapshot.hrv_measurement = HrvMeasurementStatus {
+                    phase: HrvMeasurementPhase::Measuring,
+                    elapsed_s: 0,
+                    remaining_s: *duration_s,
+                    rr_count: 0,
+                    rmssd_ms: None,
+                    average_hr_bpm: None,
+                };
+                persist_dirty = true;
+            }
+            BridgeCommand::CancelHrvMeasurement => {
+                self.snapshot.hrv_measurement = HrvMeasurementStatus {
+                    phase: HrvMeasurementPhase::Cancelled,
+                    ..HrvMeasurementStatus::default()
+                };
                 persist_dirty = true;
             }
             BridgeCommand::Pause => {
@@ -918,6 +938,27 @@ mod tests {
     use paincave_core::protocol::SensorConnectionState;
 
     #[test]
+    fn polar_hrv_start_and_cancel_update_snapshot_immediately() {
+        let mut machine = BridgeStateMachine::new(None);
+        assert!(machine.prepare_send(
+            &BridgeCommand::StartHrvMeasurement { duration_s: 300 },
+            true,
+            1000.0,
+        ));
+        assert_eq!(
+            machine.snapshot.hrv_measurement.phase,
+            HrvMeasurementPhase::Measuring
+        );
+        assert_eq!(machine.snapshot.hrv_measurement.remaining_s, 300);
+
+        assert!(machine.prepare_send(&BridgeCommand::CancelHrvMeasurement, true, 1001.0,));
+        assert_eq!(
+            machine.snapshot.hrv_measurement.phase,
+            HrvMeasurementPhase::Cancelled
+        );
+    }
+
+    #[test]
     fn prev_step_updates_live_step_snapshot_immediately() {
         let mut machine = BridgeStateMachine::new(None);
         machine.snapshot.loaded_steps = vec![
@@ -982,6 +1023,7 @@ mod tests {
                 trainer: SensorConnectionState::Connected,
                 hr: SensorConnectionState::Connected,
                 transport: "mock".to_string(),
+                hrv: Default::default(),
             },
             pending_uploads: 0,
         });
@@ -1143,6 +1185,7 @@ mod tests {
                     trainer: SensorConnectionState::Connected,
                     hr: SensorConnectionState::Connected,
                     transport: "mock".into(),
+                    hrv: Default::default(),
                 },
                 pending_uploads: 0,
             },
@@ -1189,6 +1232,7 @@ mod tests {
                     trainer: SensorConnectionState::Connected,
                     hr: SensorConnectionState::Connected,
                     transport: "mock".into(),
+                    hrv: Default::default(),
                 },
                 pending_uploads: 1,
             },
