@@ -22,6 +22,9 @@ struct MockState {
     hrv_elapsed_s: u32,
     hrv_duration_s: u32,
     hrv_rr_count: u32,
+    hrv_hr_history_bpm: Vec<u8>,
+    hrv_rr_history_ms: Vec<u16>,
+    hrv_ecg_samples_uv: Vec<i32>,
 }
 
 impl Default for MockState {
@@ -39,6 +42,9 @@ impl Default for MockState {
             hrv_elapsed_s: 0,
             hrv_duration_s: 0,
             hrv_rr_count: 0,
+            hrv_hr_history_bpm: Vec::new(),
+            hrv_rr_history_ms: Vec::new(),
+            hrv_ecg_samples_uv: Vec::new(),
         }
     }
 }
@@ -106,6 +112,11 @@ impl TrainerTransport for MockTransport {
                 rr_count: guard.hrv_rr_count,
                 rmssd_ms: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(52),
                 average_hr_bpm: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(58),
+                recent_hr_bpm: guard.hrv_hr_history_bpm.clone(),
+                recent_rr_ms: guard.hrv_rr_history_ms.clone(),
+                recent_ecg_uv: guard.hrv_ecg_samples_uv.clone(),
+                ecg_available: guard.hrv_phase == HrvMeasurementPhase::Measuring
+                    || guard.hrv_phase == HrvMeasurementPhase::Complete,
             },
         };
         (sample, status)
@@ -148,6 +159,9 @@ impl TrainerTransport for MockTransport {
         guard.hrv_elapsed_s = 0;
         guard.hrv_duration_s = duration_s;
         guard.hrv_rr_count = 0;
+        guard.hrv_hr_history_bpm.clear();
+        guard.hrv_rr_history_ms.clear();
+        guard.hrv_ecg_samples_uv.clear();
         Ok(())
     }
 
@@ -156,6 +170,9 @@ impl TrainerTransport for MockTransport {
         guard.hrv_phase = HrvMeasurementPhase::Cancelled;
         guard.hrv_elapsed_s = 0;
         guard.hrv_rr_count = 0;
+        guard.hrv_hr_history_bpm.clear();
+        guard.hrv_rr_history_ms.clear();
+        guard.hrv_ecg_samples_uv.clear();
         Ok(())
     }
 
@@ -168,6 +185,11 @@ impl TrainerTransport for MockTransport {
             rr_count: guard.hrv_rr_count,
             rmssd_ms: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(52),
             average_hr_bpm: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(58),
+            recent_hr_bpm: guard.hrv_hr_history_bpm.clone(),
+            recent_rr_ms: guard.hrv_rr_history_ms.clone(),
+            recent_ecg_uv: guard.hrv_ecg_samples_uv.clone(),
+            ecg_available: guard.hrv_phase == HrvMeasurementPhase::Measuring
+                || guard.hrv_phase == HrvMeasurementPhase::Complete,
         }
     }
 
@@ -209,5 +231,42 @@ impl TrainerTransport for MockTransport {
             1.0 / 32.0
         };
         guard.current_hr += (target_hr - guard.current_hr) * hr_alpha;
+
+        if guard.hrv_phase == HrvMeasurementPhase::Measuring {
+            let hr_sample = guard.current_hr.round().clamp(55.0, 205.0) as u8;
+            let rr_sample = 900 + (guard.tick % 201) as u16;
+            let mut ecg_samples = Vec::with_capacity(130);
+            for sample_index in 0..130usize {
+                let angle = (sample_index as f64 / 130.0) * std::f64::consts::TAU;
+                let baseline = (angle * 1.0).sin() * 35.0;
+                let beat_phase = sample_index % 65;
+                let spike = if beat_phase == 10 {
+                    900.0
+                } else if beat_phase == 11 {
+                    -300.0
+                } else if (38..=42).contains(&beat_phase) {
+                    180.0
+                } else {
+                    0.0
+                };
+                ecg_samples.push((baseline + spike).round() as i32);
+            }
+
+            guard.hrv_hr_history_bpm.push(hr_sample);
+            if guard.hrv_hr_history_bpm.len() > 240 {
+                let excess = guard.hrv_hr_history_bpm.len() - 240;
+                guard.hrv_hr_history_bpm.drain(0..excess);
+            }
+            guard.hrv_rr_history_ms.push(rr_sample);
+            if guard.hrv_rr_history_ms.len() > 300 {
+                let excess = guard.hrv_rr_history_ms.len() - 300;
+                guard.hrv_rr_history_ms.drain(0..excess);
+            }
+            guard.hrv_ecg_samples_uv.extend(ecg_samples);
+            if guard.hrv_ecg_samples_uv.len() > 2600 {
+                let excess = guard.hrv_ecg_samples_uv.len() - 2600;
+                guard.hrv_ecg_samples_uv.drain(0..excess);
+            }
+        }
     }
 }

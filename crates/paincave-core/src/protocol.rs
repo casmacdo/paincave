@@ -36,7 +36,7 @@ pub enum HrvMeasurementPhase {
     InsufficientData,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HrvMeasurementStatus {
     #[serde(default)]
     pub phase: HrvMeasurementPhase,
@@ -50,6 +50,14 @@ pub struct HrvMeasurementStatus {
     pub rmssd_ms: Option<u32>,
     #[serde(default)]
     pub average_hr_bpm: Option<u8>,
+    #[serde(default)]
+    pub recent_hr_bpm: Vec<u8>,
+    #[serde(default)]
+    pub recent_rr_ms: Vec<u16>,
+    #[serde(default)]
+    pub recent_ecg_uv: Vec<i32>,
+    #[serde(default)]
+    pub ecg_available: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

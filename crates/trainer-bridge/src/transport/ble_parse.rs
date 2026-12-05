@@ -195,6 +195,33 @@ pub fn parse_heart_rate_measurement(bytes: &[u8]) -> Option<u8> {
     parse_heart_rate_measurement_with_rr(bytes).map(|measurement| measurement.bpm)
 }
 
+pub fn parse_polar_ecg_frame(bytes: &[u8]) -> Option<Vec<i32>> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    if (bytes[0] & 0x3f) != 0 {
+        return None;
+    }
+    let frame_type = bytes[9];
+    if (frame_type & 0x80) != 0 || (frame_type & 0x7f) != 0 {
+        return None;
+    }
+    let content = &bytes[10..];
+    if !content.len().is_multiple_of(3) {
+        return None;
+    }
+    let mut samples = Vec::with_capacity(content.len() / 3);
+    for chunk in content.as_chunks::<3>().0 {
+        let mut raw = [0u8; 4];
+        raw[..3].copy_from_slice(chunk);
+        if (chunk[2] & 0x80) != 0 {
+            raw[3] = 0xff;
+        }
+        samples.push(i32::from_le_bytes(raw));
+    }
+    Some(samples)
+}
+
 fn encode_control_payload(
     req: ControlRequest,
     options: ControlOptions,
@@ -337,6 +364,17 @@ mod tests {
                 rr_intervals_ms: vec![1000, 500],
             })
         );
+    }
+
+    #[test]
+    fn parses_polar_ecg_samples_in_microvolts() {
+        let mut frame = vec![0u8; 10];
+        frame.extend_from_slice(&[
+            0xe8, 0x03, 0x00, // 1000 uV
+            0xff, 0xff, 0xff, // -1 uV
+            0xd0, 0x07, 0x00, // 2000 uV
+        ]);
+        assert_eq!(parse_polar_ecg_frame(&frame), Some(vec![1000, -1, 2000]));
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::components::trainer_menu::TrainerMenu;
 use crate::i18n::{Locale, load_initial_locale, persist_locale, tr};
 use crate::pages::analytics::AnalyticsPage;
 use crate::pages::calendar::CalendarPage;
+use crate::pages::measurements::MeasurementsPage;
 use crate::pages::overview::OverviewPage;
 use crate::pages::settings::SettingsPage;
 use crate::pages::trainer_workspace::TrainerWorkspacePage;
@@ -150,6 +151,7 @@ pub fn App() -> impl IntoView {
                                         (AppRoute::Calendar, "nav.calendar"),
                                         (AppRoute::Workouts, "nav.workouts"),
                                         (AppRoute::Trends, "nav.trends"),
+                                        (AppRoute::Measurements, "nav.measurements"),
                                         (AppRoute::Settings, "nav.settings"),
                                     ].into_iter().map(|(tab, key)| {
                                         view! {
@@ -236,6 +238,12 @@ pub fn App() -> impl IntoView {
                                 <AnalyticsPage
                                     locale=locale
                                     latest_thresholds=latest_thresholds
+                                    on_navigate=navigate
+                                />
+                            }.into_any(),
+                            AppRoute::Measurements => view! {
+                                <MeasurementsPage
+                                    locale=locale
                                     bridge=bridge
                                     on_navigate=navigate
                                 />
