@@ -229,6 +229,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "measurements.last_rr" => ("Dernier RR", "Latest RR"),
         "measurements.rr_count" => ("intervalles RR", "RR intervals"),
         "measurements.ecg_streaming" => ("Flux actif", "Streaming"),
+        "measurements.ecg_captured" => ("Données captées", "Data captured"),
         "measurements.ecg_unavailable" => ("Non disponible", "Unavailable"),
         "measurements.start" => ("Commencer la mesure", "Start measurement"),
         "measurements.hr_chart" => ("Fréquence cardiaque", "Heart Rate"),

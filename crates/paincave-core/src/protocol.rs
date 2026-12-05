@@ -58,6 +58,8 @@ pub struct HrvMeasurementStatus {
     pub recent_ecg_uv: Vec<i32>,
     #[serde(default)]
     pub ecg_available: bool,
+    #[serde(default)]
+    pub ecg_running: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

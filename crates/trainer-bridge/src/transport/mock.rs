@@ -117,6 +117,7 @@ impl TrainerTransport for MockTransport {
                 recent_ecg_uv: guard.hrv_ecg_samples_uv.clone(),
                 ecg_available: guard.hrv_phase == HrvMeasurementPhase::Measuring
                     || guard.hrv_phase == HrvMeasurementPhase::Complete,
+                ecg_running: guard.hrv_phase == HrvMeasurementPhase::Measuring,
             },
         };
         (sample, status)
@@ -190,6 +191,7 @@ impl TrainerTransport for MockTransport {
             recent_ecg_uv: guard.hrv_ecg_samples_uv.clone(),
             ecg_available: guard.hrv_phase == HrvMeasurementPhase::Measuring
                 || guard.hrv_phase == HrvMeasurementPhase::Complete,
+            ecg_running: guard.hrv_phase == HrvMeasurementPhase::Measuring,
         }
     }
 

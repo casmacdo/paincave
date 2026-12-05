@@ -207,6 +207,7 @@ impl BleSharedState {
                 recent_rr_ms: measurement.rr_intervals_ms.clone(),
                 recent_ecg_uv: measurement.ecg_samples_uv.clone(),
                 ecg_available: measurement.ecg_available,
+                ecg_running: measurement.ecg_running,
             },
             HrvMeasurementPhase::InsufficientData => HrvMeasurementStatus {
                 phase: HrvMeasurementPhase::InsufficientData,
@@ -219,6 +220,7 @@ impl BleSharedState {
                 recent_rr_ms: measurement.rr_intervals_ms.clone(),
                 recent_ecg_uv: measurement.ecg_samples_uv.clone(),
                 ecg_available: measurement.ecg_available,
+                ecg_running: measurement.ecg_running,
             },
             HrvMeasurementPhase::Measuring => {
                 let elapsed = measurement.started_at.map_or(0, |started| {
@@ -262,6 +264,7 @@ impl BleSharedState {
                             recent_rr_ms: rr.clone(),
                             recent_ecg_uv: measurement.ecg_samples_uv.clone(),
                             ecg_available: measurement.ecg_available,
+                            ecg_running: measurement.ecg_running,
                         }
                     } else {
                         measurement.phase = HrvMeasurementPhase::InsufficientData;
@@ -276,6 +279,7 @@ impl BleSharedState {
                             recent_rr_ms: rr.clone(),
                             recent_ecg_uv: measurement.ecg_samples_uv.clone(),
                             ecg_available: measurement.ecg_available,
+                            ecg_running: measurement.ecg_running,
                         }
                     }
                 } else {
@@ -290,6 +294,7 @@ impl BleSharedState {
                         recent_rr_ms: measurement.rr_intervals_ms.clone(),
                         recent_ecg_uv: measurement.ecg_samples_uv.clone(),
                         ecg_available: measurement.ecg_available,
+                        ecg_running: measurement.ecg_running,
                     }
                 }
             }
@@ -426,8 +431,10 @@ impl TrainerTransport for BleTransport {
         let now = Instant::now();
         let mut guard = self.state.write().await;
         let hrv = guard.hrv_status(now);
-        let should_stop_pmd =
-            hrv.phase == HrvMeasurementPhase::Complete && guard.hrv_measurement.ecg_running;
+        let should_stop_pmd = matches!(
+            hrv.phase,
+            HrvMeasurementPhase::Complete | HrvMeasurementPhase::InsufficientData
+        ) && guard.hrv_measurement.ecg_running;
         let pmd_control = should_stop_pmd
             .then(|| guard.pmd_control_point.clone())
             .flatten();
