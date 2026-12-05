@@ -2,7 +2,7 @@
 
 use chrono::Utc;
 use leptos::prelude::*;
-use paincave_core::protocol::{BridgeCommand, HrvMeasurementPhase};
+use paincave_core::protocol::{BridgeCommand, HrvMeasurementPhase, LiveStreamKind};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -132,12 +132,16 @@ pub fn MeasurementsPage(
     let polar_hrv_saved = RwSignal::new(false);
     let polar_hrv_save_error = RwSignal::new(Option::<String>::None);
     let polar_hrv_duration_s = RwSignal::new(300_u32);
+    let stream_hr = RwSignal::new(true);
+    let stream_rr = RwSignal::new(true);
+    let stream_ecg = RwSignal::new(true);
+    let stream_acc = RwSignal::new(false);
 
     let hr_values_sig = Signal::derive(move || {
         bridge
             .snapshot
             .get()
-            .hrv_measurement
+            .live_stream
             .recent_hr_bpm
             .into_iter()
             .map(f64::from)
@@ -147,7 +151,7 @@ pub fn MeasurementsPage(
         bridge
             .snapshot
             .get()
-            .hrv_measurement
+            .live_stream
             .recent_rr_ms
             .into_iter()
             .map(f64::from)
@@ -157,10 +161,40 @@ pub fn MeasurementsPage(
         bridge
             .snapshot
             .get()
-            .hrv_measurement
+            .live_stream
             .recent_ecg_uv
             .into_iter()
             .map(f64::from)
+            .collect::<Vec<_>>()
+    });
+    let acc_x_sig = Signal::derive(move || {
+        bridge
+            .snapshot
+            .get()
+            .live_stream
+            .recent_acc
+            .into_iter()
+            .map(|sample| f64::from(sample.x_mg))
+            .collect::<Vec<_>>()
+    });
+    let acc_y_sig = Signal::derive(move || {
+        bridge
+            .snapshot
+            .get()
+            .live_stream
+            .recent_acc
+            .into_iter()
+            .map(|sample| f64::from(sample.y_mg))
+            .collect::<Vec<_>>()
+    });
+    let acc_z_sig = Signal::derive(move || {
+        bridge
+            .snapshot
+            .get()
+            .live_stream
+            .recent_acc
+            .into_iter()
+            .map(|sample| f64::from(sample.z_mg))
             .collect::<Vec<_>>()
     });
 
@@ -235,14 +269,13 @@ pub fn MeasurementsPage(
             <div class="pc-grid pc-grid-4">
                 {move || {
                     let status = bridge.snapshot.get().hrv_measurement;
+                    let live = bridge.snapshot.get().live_stream;
                     let loc = locale.get();
-                    let hr = status.recent_hr_bpm.last().map(|v| format!("{v} bpm")).unwrap_or_else(|| "--".to_owned());
-                    let rr = status.recent_rr_ms.last().map(|v| format!("{v} ms")).unwrap_or_else(|| "--".to_owned());
+                    let hr = live.recent_hr_bpm.last().map(|v| format!("{v} bpm")).unwrap_or_else(|| "--".to_owned());
+                    let rr = live.recent_rr_ms.last().map(|v| format!("{v} ms")).unwrap_or_else(|| "--".to_owned());
                     let rmssd = status.rmssd_ms.map(|v| format!("{v} ms")).unwrap_or_else(|| "--".to_owned());
-                    let ecg = if status.ecg_running {
+                    let ecg = if live.ecg_running {
                         tr(loc, "measurements.ecg_streaming")
-                    } else if status.ecg_available {
-                        tr(loc, "measurements.ecg_captured")
                     } else {
                         tr(loc, "measurements.ecg_unavailable")
                     };
@@ -252,6 +285,7 @@ pub fn MeasurementsPage(
                             <div class="pc-inset"><div class="pc-kpi-label">{tr(loc, "measurements.last_rr")}</div><div class="pc-kpi-value">{rr}</div></div>
                             <div class="pc-inset"><div class="pc-kpi-label">"RMSSD"</div><div class="pc-kpi-value">{rmssd}</div></div>
                             <div class="pc-inset"><div class="pc-kpi-label">"ECG"</div><div class="pc-kpi-value" style="font-size: 0.9rem;">{ecg}</div></div>
+                            <div class="pc-inset"><div class="pc-kpi-label">{tr(loc, "measurements.battery")}</div><div class="pc-kpi-value">{live.battery_pct.map_or_else(|| "--".to_owned(), |v| format!("{v}%"))}</div></div>
                         </>
                     }.into_any()
                 }}
@@ -274,6 +308,45 @@ pub fn MeasurementsPage(
                     <option value="600">"10 min"</option>
                     <option value="900">"15 min"</option>
                 </select>
+                <label class="pc-row" style="gap: 0.35rem;">
+                    <input type="checkbox" prop:checked=move || stream_hr.get() on:change=move |ev| stream_hr.set(event_target_checked(&ev)) />
+                    <span class="pc-muted" style="font-size: 0.78rem;">"HR"</span>
+                </label>
+                <label class="pc-row" style="gap: 0.35rem;">
+                    <input type="checkbox" prop:checked=move || stream_rr.get() on:change=move |ev| stream_rr.set(event_target_checked(&ev)) />
+                    <span class="pc-muted" style="font-size: 0.78rem;">"RR"</span>
+                </label>
+                <label class="pc-row" style="gap: 0.35rem;">
+                    <input type="checkbox" prop:checked=move || stream_ecg.get() on:change=move |ev| stream_ecg.set(event_target_checked(&ev)) />
+                    <span class="pc-muted" style="font-size: 0.78rem;">"ECG"</span>
+                </label>
+                <label class="pc-row" style="gap: 0.35rem;">
+                    <input type="checkbox" prop:checked=move || stream_acc.get() on:change=move |ev| stream_acc.set(event_target_checked(&ev)) />
+                    <span class="pc-muted" style="font-size: 0.78rem;">"ACC"</span>
+                </label>
+                <button
+                    class="pc-btn"
+                    on:click=move |_| {
+                        let mut streams = Vec::new();
+                        if stream_hr.get_untracked() { streams.push(LiveStreamKind::HeartRate); }
+                        if stream_rr.get_untracked() { streams.push(LiveStreamKind::RrIntervals); }
+                        if stream_ecg.get_untracked() { streams.push(LiveStreamKind::Ecg); }
+                        if stream_acc.get_untracked() { streams.push(LiveStreamKind::Accelerometer); }
+                        let _ = bridge.send(BridgeCommand::StartLiveStreams { streams });
+                    }
+                >{move || tr(locale.get(), "measurements.stream_selected")}</button>
+                <button
+                    class="pc-btn"
+                    on:click=move |_| {
+                        let streams = vec![
+                            LiveStreamKind::HeartRate,
+                            LiveStreamKind::RrIntervals,
+                            LiveStreamKind::Ecg,
+                            LiveStreamKind::Accelerometer,
+                        ];
+                        let _ = bridge.send(BridgeCommand::StopLiveStreams { streams });
+                    }
+                >{move || tr(locale.get(), "measurements.stop_streams")}</button>
                 {move || {
                     let status = bridge.snapshot.get().hrv_measurement;
                     match status.phase {
@@ -335,6 +408,29 @@ pub fn MeasurementsPage(
                 title_key="measurements.ecg_chart"
                 unit="uV"
                 color="var(--pc-accent)"
+                locale=locale.into()
+            />
+        </div>
+        <div class="pc-grid pc-grid-3 pc-sec">
+            <LiveLineChart
+                values=acc_x_sig
+                title_key="measurements.acc_x"
+                unit="mG"
+                color="var(--pc-rust)"
+                locale=locale.into()
+            />
+            <LiveLineChart
+                values=acc_y_sig
+                title_key="measurements.acc_y"
+                unit="mG"
+                color="var(--pc-accent)"
+                locale=locale.into()
+            />
+            <LiveLineChart
+                values=acc_z_sig
+                title_key="measurements.acc_z"
+                unit="mG"
+                color="var(--pc-ochre)"
                 locale=locale.into()
             />
         </div>

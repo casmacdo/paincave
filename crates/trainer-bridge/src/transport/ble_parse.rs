@@ -222,6 +222,85 @@ pub fn parse_polar_ecg_frame(bytes: &[u8]) -> Option<Vec<i32>> {
     Some(samples)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolarAccelerometerSample {
+    pub x_mg: i16,
+    pub y_mg: i16,
+    pub z_mg: i16,
+}
+
+pub fn parse_polar_acc_frame(bytes: &[u8]) -> Option<Vec<PolarAccelerometerSample>> {
+    if bytes.len() < 10 {
+        return None;
+    }
+    if (bytes[0] & 0x3f) != 0x02 {
+        return None;
+    }
+    let frame_type = bytes[9];
+    if (frame_type & 0x80) != 0 {
+        return None;
+    }
+    let content = &bytes[10..];
+    match frame_type & 0x7f {
+        0x00 => {
+            if !content.len().is_multiple_of(3) {
+                return None;
+            }
+            let mut samples = Vec::with_capacity(content.len() / 3);
+            for chunk in content.as_chunks::<3>().0 {
+                samples.push(PolarAccelerometerSample {
+                    x_mg: i16::from(chunk[0] as i8),
+                    y_mg: i16::from(chunk[1] as i8),
+                    z_mg: i16::from(chunk[2] as i8),
+                });
+            }
+            Some(samples)
+        }
+        0x01 => {
+            if !content.len().is_multiple_of(6) {
+                return None;
+            }
+            let mut samples = Vec::with_capacity(content.len() / 6);
+            for chunk in content.as_chunks::<6>().0 {
+                samples.push(PolarAccelerometerSample {
+                    x_mg: i16::from_le_bytes([chunk[0], chunk[1]]),
+                    y_mg: i16::from_le_bytes([chunk[2], chunk[3]]),
+                    z_mg: i16::from_le_bytes([chunk[4], chunk[5]]),
+                });
+            }
+            Some(samples)
+        }
+        0x02 => {
+            if !content.len().is_multiple_of(9) {
+                return None;
+            }
+            let mut samples = Vec::with_capacity(content.len() / 9);
+            for chunk in content.as_chunks::<9>().0 {
+                samples.push(PolarAccelerometerSample {
+                    x_mg: i24_mg_to_i16(&chunk[0..3])?,
+                    y_mg: i24_mg_to_i16(&chunk[3..6])?,
+                    z_mg: i24_mg_to_i16(&chunk[6..9])?,
+                });
+            }
+            Some(samples)
+        }
+        _ => None,
+    }
+}
+
+fn i24_mg_to_i16(bytes: &[u8]) -> Option<i16> {
+    if bytes.len() != 3 {
+        return None;
+    }
+    let mut raw = [0u8; 4];
+    raw[..3].copy_from_slice(bytes);
+    if (bytes[2] & 0x80) != 0 {
+        raw[3] = 0xff;
+    }
+    let value = i32::from_le_bytes(raw).clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+    Some(value as i16)
+}
+
 fn encode_control_payload(
     req: ControlRequest,
     options: ControlOptions,
@@ -375,6 +454,26 @@ mod tests {
             0xd0, 0x07, 0x00, // 2000 uV
         ]);
         assert_eq!(parse_polar_ecg_frame(&frame), Some(vec![1000, -1, 2000]));
+    }
+
+    #[test]
+    fn parses_polar_acc_xyz_in_milligravity() {
+        let mut frame = vec![0u8; 10];
+        frame[0] = 0x02;
+        frame[9] = 0x01;
+        frame.extend_from_slice(&[
+            0xe8, 0xfc, // x = -800
+            0xd0, 0x07, // y = 2000
+            0x64, 0x00, // z = 100
+        ]);
+        assert_eq!(
+            parse_polar_acc_frame(&frame),
+            Some(vec![PolarAccelerometerSample {
+                x_mg: -792,
+                y_mg: 2000,
+                z_mg: 100,
+            }])
+        );
     }
 
     #[test]
