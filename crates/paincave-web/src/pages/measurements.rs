@@ -3,6 +3,7 @@
 use chrono::Utc;
 use leptos::prelude::*;
 use paincave_core::protocol::{BridgeCommand, HrvMeasurementPhase};
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::client::save_polar_hrv;
@@ -18,6 +19,7 @@ fn LiveLineChart(
     color: &'static str,
     locale: Signal<Locale>,
 ) -> impl IntoView {
+    let hover_idx = RwSignal::new(Option::<usize>::None);
     view! {
         {move || {
             let loc = locale.get();
@@ -40,6 +42,7 @@ fn LiveLineChart(
             };
             let span = (max_val - min_val).max(1.0);
             let count = values.len();
+            let raw_values = values.clone();
             let points: Vec<(f64, f64)> = values
                 .into_iter()
                 .enumerate()
@@ -73,13 +76,47 @@ fn LiveLineChart(
                         class="pc-svg-responsive"
                         role="img"
                         aria-label=title_key
+                        on:mousemove=move |ev| {
+                            let Some(target) = ev.current_target() else {
+                                return;
+                            };
+                            let Ok(el) = target.dyn_into::<web_sys::Element>() else {
+                                return;
+                            };
+                            let rect = el.get_bounding_client_rect();
+                            if rect.width() <= 0.0 {
+                                return;
+                            }
+                            let rel = ((f64::from(ev.client_x()) - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                            let index = if count == 1 {
+                                0
+                            } else {
+                                (rel * (count - 1) as f64).round() as usize
+                            };
+                            hover_idx.set(Some(index));
+                        }
+                        on:mouseleave=move |_| hover_idx.set(None)
                     >
+                        <text x="38" y="10" fill="var(--pc-muted)" font-size="10">{unit}</text>
                         <line x1="36" y1="14" x2="748" y2="14" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="102" x2="748" y2="102" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="190" x2="748" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="14" x2="36" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
+                        <text x="38" y="27" fill="var(--pc-muted)" font-size="9">{format!("{max_val:.0}")}</text>
+                        <text x="38" y="188" fill="var(--pc-muted)" font-size="9">{format!("{min_val:.0}")}</text>
+                        <text x="392" y="208" fill="var(--pc-muted)" font-size="10" text-anchor="middle">{tr(loc, "measurements.recent_samples")}</text>
                         <path d=path fill="none" stroke=color stroke-width="2.2" />
                     </svg>
+                    <div class="pc-hover-bar">
+                        {match hover_idx.get().and_then(|index| raw_values.get(index).copied()) {
+                            Some(value) => view! {
+                                <span class="pc-pill">{format!("{value:.0} {unit}")}</span>
+                            }.into_any(),
+                            None => view! {
+                                <span class="pc-muted">{format!("{}: {:.0} {unit}", tr(loc, "measurements.latest"), raw_values.last().copied().unwrap_or_default())}</span>
+                            }.into_any(),
+                        }}
+                    </div>
                 </div>
             }.into_any()
         }}
