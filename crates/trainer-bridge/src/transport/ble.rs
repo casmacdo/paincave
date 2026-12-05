@@ -1318,6 +1318,13 @@ fn clear_hr_state(state: &mut BleSharedState) {
     state.hr_last_seen = None;
     state.hr_subscription_started_at = None;
     state.sample.hr_bpm = None;
+    state.live_stream.battery_pct = None;
+    state.live_stream.ecg_running = false;
+    state.live_stream.acc_running = false;
+    state.live_stream.recent_hr_bpm.clear();
+    state.live_stream.recent_rr_ms.clear();
+    state.live_stream.recent_ecg_uv.clear();
+    state.live_stream.recent_acc.clear();
 }
 
 fn clear_device_subscriptions(
@@ -2112,6 +2119,7 @@ mod tests {
         state.sample.cadence_rpm = Some(92);
         state.sample.speed_kph = Some(33.5);
         state.sample.hr_bpm = Some(158);
+        state.live_stream.battery_pct = Some(100);
 
         clear_trainer_state(&mut state);
         assert!(!state.trainer_connected);
@@ -2123,6 +2131,7 @@ mod tests {
         clear_hr_state(&mut state);
         assert_eq!(state.hr_phase, HrConnectionPhase::Disconnected);
         assert_eq!(state.sample.hr_bpm, None);
+        assert_eq!(state.live_stream.battery_pct, None);
     }
 
     #[test]

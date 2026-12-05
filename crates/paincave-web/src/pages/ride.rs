@@ -463,7 +463,7 @@ pub fn RidePage(
                                     <span class=if hr_ok { "pc-pill pc-pill-green" } else { "pc-pill" }>
                                         {if hr_ok { tr(loc, "ride.hr_connected") } else { tr(loc, "ride.hr_waiting") }}
                                     </span>
-                                    {battery_pct.map(|pct| view! {
+                                    {(hr_ok).then_some(battery_pct).flatten().map(|pct| view! {
                                         <span class="pc-pill pc-pill-blue">
                                             {format!("{}: {pct}%", tr(loc, "measurements.battery"))}
                                         </span>
