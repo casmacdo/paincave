@@ -11,6 +11,7 @@ pub const DEFAULT_BRIDGE_WS_URL: &str = "ws://127.0.0.1:8765/ws";
 pub const SESSION_STORAGE_PREFIX: &str = "paincave_bridge_session_v1:";
 pub const MAX_HISTORY_POINTS: usize = 7200;
 
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn normalize_saved_bridge_url(saved: Option<&str>) -> String {
     match saved
         .map(str::trim)
@@ -987,11 +988,9 @@ mod tests {
         });
 
         assert!(machine.prepare_send(&BridgeCommand::PrevStep, true, 22000.0));
-        let telemetry = machine
-            .snapshot
-            .telemetry
-            .as_ref()
-            .expect("telemetry snapshot");
+        let Some(telemetry) = machine.snapshot.telemetry.as_ref() else {
+            panic!("telemetry snapshot");
+        };
         assert_eq!(telemetry.step_index, 0);
         assert_eq!(telemetry.step_elapsed_s, 0);
         assert_eq!(telemetry.step_remaining_s, 20);

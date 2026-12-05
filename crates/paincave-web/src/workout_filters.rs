@@ -585,7 +585,10 @@ mod tests {
             sport: Some("cycling".to_owned()),
             name: spec.name.clone(),
             duration_s: 2700,
-            spec: Some(serde_json::to_value(AnyWorkoutSpec::Cycling(spec)).unwrap()),
+            spec: match serde_json::to_value(AnyWorkoutSpec::Cycling(spec)) {
+                Ok(spec) => Some(spec),
+                Err(error) => panic!("failed to serialize workout spec: {error}"),
+            },
             ..WorkoutRecord::default()
         };
 
