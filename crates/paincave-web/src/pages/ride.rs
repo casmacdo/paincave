@@ -446,6 +446,7 @@ pub fn RidePage(
                             let t = snap.telemetry;
                             let tr_ok = t.as_ref().is_some_and(|v| v.sensors.trainer == SensorConnectionState::Connected);
                             let hr_ok = t.as_ref().is_some_and(|v| v.sensors.hr == SensorConnectionState::Connected);
+                            let battery_pct = t.as_ref().and_then(|v| v.sensors.live_stream.battery_pct);
                             let mode_pill = t.as_ref().map(|v| match v.mode {
                                 WorkoutStepMode::Erg => tr(loc, "ride.mode_erg"),
                                 WorkoutStepMode::Slope => tr(loc, "ride.mode_sim"),
@@ -462,6 +463,11 @@ pub fn RidePage(
                                     <span class=if hr_ok { "pc-pill pc-pill-green" } else { "pc-pill" }>
                                         {if hr_ok { tr(loc, "ride.hr_connected") } else { tr(loc, "ride.hr_waiting") }}
                                     </span>
+                                    {battery_pct.map(|pct| view! {
+                                        <span class="pc-pill pc-pill-blue">
+                                            {format!("{}: {pct}%", tr(loc, "measurements.battery"))}
+                                        </span>
+                                    })}
                                 </>
                             }
                         }}
