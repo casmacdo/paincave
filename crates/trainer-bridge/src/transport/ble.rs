@@ -29,6 +29,7 @@ const BLUEZ_SERVICE: &str = "org.bluez";
 const ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const DEVICE_IFACE: &str = "org.bluez.Device1";
 const GATT_CHAR_IFACE: &str = "org.bluez.GattCharacteristic1";
+const BATTERY_IFACE: &str = "org.bluez.Battery1";
 const SAMPLE_STALE_AFTER: Duration = Duration::from_secs(6);
 const CRANK_STALE_AFTER: Duration = Duration::from_secs(3);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(30);
@@ -794,6 +795,22 @@ fn is_device_connected_in_objects(
         .unwrap_or(false)
 }
 
+fn battery_percentage_in_objects(
+    objects: &zbus::fdo::ManagedObjects,
+    device_path: Option<&str>,
+) -> Option<u8> {
+    let path_str = device_path?;
+    let obj_path = OwnedObjectPath::try_from(path_str).ok()?;
+    let battery_iface = zbus::names::InterfaceName::try_from(BATTERY_IFACE).ok()?;
+    let percentage = objects
+        .get(&obj_path)?
+        .get(&battery_iface)?
+        .get("Percentage")?
+        .downcast_ref::<u8>()
+        .ok();
+    percentage.map(|value| value.min(100))
+}
+
 fn is_device_services_resolved_in_objects(
     objects: &zbus::fdo::ManagedObjects,
     device_path: Option<&str>,
@@ -903,6 +920,11 @@ async fn run_ble_session(
         // Reconcile actual BlueZ connection state on every cycle so disconnects are detected immediately
         let (need_trainer, need_hr) = {
             let mut guard = state.write().await;
+            if let Some(percentage) =
+                battery_percentage_in_objects(&objects, guard.hr_device_path.as_deref())
+            {
+                guard.live_stream.battery_pct = Some(percentage);
+            }
             if guard.trainer_connected
                 && !is_device_connected_in_objects(&objects, guard.trainer_device_path.as_deref())
             {
