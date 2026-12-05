@@ -12,7 +12,8 @@ use zbus::fdo::{ObjectManagerProxy, PropertiesProxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use crate::protocol::{
-    HrvMeasurementPhase, HrvMeasurementStatus, SensorConnectionState, SensorStatus,
+    HrvMeasurementPhase, HrvMeasurementStatus, LiveStreamKind, LiveStreamStatus,
+    PolarAccelerometerSample as ProtocolAccelerometerSample, SensorConnectionState, SensorStatus,
 };
 use crate::transport::ble_parse::{
     CYCLING_POWER_MEASUREMENT_UUID, CYCLING_POWER_SERVICE_UUID, FTMS_CONTROL_POINT_UUID,
@@ -20,7 +21,7 @@ use crate::transport::ble_parse::{
     cadence_from_crank_events, encode_request_control, encode_set_indoor_bike_simulation,
     encode_set_resistance_pct, encode_set_target_power, encode_start_or_resume,
     parse_cycling_power_measurement, parse_heart_rate_measurement_with_rr, parse_indoor_bike_data,
-    parse_polar_ecg_frame,
+    parse_polar_acc_frame, parse_polar_ecg_frame,
 };
 use crate::transport::{RawSensorSample, TrainerTransport};
 
@@ -39,6 +40,7 @@ const HR_FIRST_PACKET_TIMEOUT: Duration = Duration::from_secs(15);
 const HR_NOTIFICATION_STALE_AFTER: Duration = Duration::from_secs(12);
 const PMD_CONTROL_POINT_UUID: &str = "fb005c81-02e7-f387-1cad-8acd2d8df0c8";
 const PMD_DATA_UUID: &str = "fb005c82-02e7-f387-1cad-8acd2d8df0c8";
+const BATTERY_LEVEL_UUID: &str = "00002a19-0000-1000-8000-00805f9b34fb";
 const ECG_SAMPLE_RATE_HZ: u32 = 130;
 const LIVE_ECG_HISTORY_SAMPLES: usize = 2600;
 const LIVE_HR_HISTORY_SAMPLES: usize = 240;
@@ -67,6 +69,21 @@ struct HrvMeasurementRuntime {
     ecg_running: bool,
     rmssd_ms: Option<u32>,
     average_hr_bpm: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct LiveStreamState {
+    hr_requested: bool,
+    rr_requested: bool,
+    ecg_requested: bool,
+    acc_requested: bool,
+    ecg_running: bool,
+    acc_running: bool,
+    battery_pct: Option<u8>,
+    recent_hr_bpm: Vec<u8>,
+    recent_rr_ms: Vec<u16>,
+    recent_ecg_uv: Vec<i32>,
+    recent_acc: Vec<ProtocolAccelerometerSample>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -98,6 +115,7 @@ struct BleSharedState {
     hr_device_address: Option<String>,
     hr_phase: HrConnectionPhase,
     hrv_measurement: HrvMeasurementRuntime,
+    live_stream: LiveStreamState,
     pmd_control_point: Option<(Connection, OwnedObjectPath)>,
     pmd_data_path: Option<OwnedObjectPath>,
     control_point: Option<(Connection, OwnedObjectPath)>,
@@ -300,6 +318,33 @@ impl BleSharedState {
             }
         }
     }
+
+    fn set_live_streams(&mut self, streams: &[LiveStreamKind], active: bool) {
+        for stream in streams {
+            match stream {
+                LiveStreamKind::HeartRate => self.live_stream.hr_requested = active,
+                LiveStreamKind::RrIntervals => self.live_stream.rr_requested = active,
+                LiveStreamKind::Ecg => self.live_stream.ecg_requested = active,
+                LiveStreamKind::Accelerometer => self.live_stream.acc_requested = active,
+            }
+        }
+    }
+
+    fn live_stream_status(&self) -> LiveStreamStatus {
+        LiveStreamStatus {
+            hr_running: self.live_stream.hr_requested
+                && self.hr_phase == HrConnectionPhase::Receiving,
+            rr_running: self.live_stream.rr_requested
+                && self.hr_phase == HrConnectionPhase::Receiving,
+            ecg_running: self.live_stream.ecg_running,
+            acc_running: self.live_stream.acc_running,
+            battery_pct: self.live_stream.battery_pct,
+            recent_hr_bpm: self.live_stream.recent_hr_bpm.clone(),
+            recent_rr_ms: self.live_stream.recent_rr_ms.clone(),
+            recent_ecg_uv: self.live_stream.recent_ecg_uv.clone(),
+            recent_acc: self.live_stream.recent_acc.clone(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -431,14 +476,22 @@ impl TrainerTransport for BleTransport {
         let now = Instant::now();
         let mut guard = self.state.write().await;
         let hrv = guard.hrv_status(now);
+        let live_stream = guard.live_stream_status();
         let should_stop_pmd = matches!(
             hrv.phase,
             HrvMeasurementPhase::Complete | HrvMeasurementPhase::InsufficientData
-        ) && guard.hrv_measurement.ecg_running;
+        ) && guard.hrv_measurement.ecg_running
+            && !guard.live_stream.ecg_requested;
         let pmd_control = should_stop_pmd
             .then(|| guard.pmd_control_point.clone())
             .flatten();
         if should_stop_pmd {
+            guard.hrv_measurement.ecg_running = false;
+            guard.live_stream.ecg_running = false;
+        } else if matches!(
+            hrv.phase,
+            HrvMeasurementPhase::Complete | HrvMeasurementPhase::InsufficientData
+        ) {
             guard.hrv_measurement.ecg_running = false;
         }
         let status = SensorStatus {
@@ -454,6 +507,7 @@ impl TrainerTransport for BleTransport {
             },
             transport: "ble".to_string(),
             hrv,
+            live_stream,
         };
         let sample = guard.snapshot_sample(now);
         drop(guard);
@@ -491,25 +545,36 @@ impl TrainerTransport for BleTransport {
             (guard.pmd_control_point.clone(), guard.pmd_data_path.clone())
         };
         if let Some((conn, control_path)) = control {
-            let stop_payload = [0x03, 0x00];
-            let _ = gatt_write_value(&conn, &control_path, &stop_payload).await;
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let start_payload = [
-                0x02,
-                0x00,
-                0x00,
-                0x01,
-                (ECG_SAMPLE_RATE_HZ & 0xff) as u8,
-                ((ECG_SAMPLE_RATE_HZ >> 8) & 0xff) as u8,
-                0x01,
-                0x01,
-                0x0e,
-                0x00,
-            ];
-            if gatt_write_value(&conn, &control_path, &start_payload)
-                .await
-                .is_ok()
-            {
+            let already_running = {
+                let guard = self.state.read().await;
+                guard.live_stream.ecg_running
+            };
+            if !already_running {
+                let stop_payload = [0x03, 0x00];
+                let _ = gatt_write_value(&conn, &control_path, &stop_payload).await;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let start_payload = [
+                    0x02,
+                    0x00,
+                    0x00,
+                    0x01,
+                    (ECG_SAMPLE_RATE_HZ & 0xff) as u8,
+                    ((ECG_SAMPLE_RATE_HZ >> 8) & 0xff) as u8,
+                    0x01,
+                    0x01,
+                    0x0e,
+                    0x00,
+                ];
+                if gatt_write_value(&conn, &control_path, &start_payload)
+                    .await
+                    .is_ok()
+                {
+                    let mut guard = self.state.write().await;
+                    guard.hrv_measurement.ecg_available = true;
+                    guard.hrv_measurement.ecg_running = true;
+                    guard.live_stream.ecg_running = true;
+                }
+            } else {
                 let mut guard = self.state.write().await;
                 guard.hrv_measurement.ecg_available = true;
                 guard.hrv_measurement.ecg_running = true;
@@ -524,9 +589,11 @@ impl TrainerTransport for BleTransport {
     async fn cancel_hrv_measurement(&self) -> anyhow::Result<()> {
         let mut guard = self.state.write().await;
         guard.cancel_hrv_measurement();
-        if let Some((conn, control_path)) = guard.pmd_control_point.clone() {
+        let keep_ecg = guard.live_stream.ecg_requested || guard.live_stream.ecg_running;
+        if !keep_ecg && let Some((conn, control_path)) = guard.pmd_control_point.clone() {
             let stop_payload = [0x03, 0x00];
             let _ = gatt_write_value(&conn, &control_path, &stop_payload).await;
+            guard.live_stream.ecg_running = false;
         }
         Ok(())
     }
@@ -534,6 +601,107 @@ impl TrainerTransport for BleTransport {
     async fn read_hrv_status(&self) -> HrvMeasurementStatus {
         let mut guard = self.state.write().await;
         guard.hrv_status(Instant::now())
+    }
+
+    async fn start_live_streams(&self, streams: &[LiveStreamKind]) -> anyhow::Result<()> {
+        let (control, wants_ecg, wants_acc) = {
+            let mut guard = self.state.write().await;
+            guard.set_live_streams(streams, true);
+            let wants_ecg = streams.contains(&LiveStreamKind::Ecg);
+            let wants_acc = streams.contains(&LiveStreamKind::Accelerometer);
+            (guard.pmd_control_point.clone(), wants_ecg, wants_acc)
+        };
+        let mut ecg_started = false;
+        let mut acc_started = false;
+        if let Some((conn, control_path)) = control {
+            if wants_ecg {
+                let already_running = {
+                    let guard = self.state.read().await;
+                    guard.live_stream.ecg_running || guard.hrv_measurement.ecg_running
+                };
+                if !already_running {
+                    let stop_payload = [0x03, 0x00];
+                    let _ = gatt_write_value(&conn, &control_path, &stop_payload).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let start_payload = [
+                        0x02,
+                        0x00,
+                        0x00,
+                        0x01,
+                        (ECG_SAMPLE_RATE_HZ & 0xff) as u8,
+                        ((ECG_SAMPLE_RATE_HZ >> 8) & 0xff) as u8,
+                        0x01,
+                        0x01,
+                        0x0e,
+                        0x00,
+                    ];
+                    ecg_started = gatt_write_value(&conn, &control_path, &start_payload)
+                        .await
+                        .is_ok();
+                } else {
+                    ecg_started = true;
+                }
+            }
+            if wants_acc {
+                let already_running = {
+                    let guard = self.state.read().await;
+                    guard.live_stream.acc_running
+                };
+                if !already_running {
+                    let stop_payload = [0x03, 0x02];
+                    let _ = gatt_write_value(&conn, &control_path, &stop_payload).await;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    let start_payload = [
+                        0x02, 0x02, 0x00, 0x01, 0x64, 0x00, 0x01, 0x01, 0x10, 0x00, 0x02, 0x01,
+                        0x08, 0x00,
+                    ];
+                    acc_started = gatt_write_value(&conn, &control_path, &start_payload)
+                        .await
+                        .is_ok();
+                } else {
+                    acc_started = true;
+                }
+            }
+        }
+        let mut guard = self.state.write().await;
+        if wants_ecg {
+            guard.live_stream.ecg_running = ecg_started;
+        }
+        if wants_acc {
+            guard.live_stream.acc_running = acc_started;
+        }
+        Ok(())
+    }
+
+    async fn stop_live_streams(&self, streams: &[LiveStreamKind]) -> anyhow::Result<()> {
+        let (control, wants_ecg, wants_acc) = {
+            let mut guard = self.state.write().await;
+            guard.set_live_streams(streams, false);
+            let wants_ecg = streams.contains(&LiveStreamKind::Ecg);
+            let wants_acc = streams.contains(&LiveStreamKind::Accelerometer);
+            (guard.pmd_control_point.clone(), wants_ecg, wants_acc)
+        };
+        if let Some((conn, control_path)) = control {
+            if wants_ecg {
+                let keep_ecg = {
+                    let guard = self.state.read().await;
+                    guard.hrv_measurement.ecg_running || guard.live_stream.ecg_requested
+                };
+                if !keep_ecg {
+                    let stop_payload = [0x03, 0x00];
+                    let _ = gatt_write_value(&conn, &control_path, &stop_payload).await;
+                    let mut guard = self.state.write().await;
+                    guard.live_stream.ecg_running = false;
+                }
+            }
+            if wants_acc {
+                let stop_payload = [0x03, 0x02];
+                let _ = gatt_write_value(&conn, &control_path, &stop_payload).await;
+                let mut guard = self.state.write().await;
+                guard.live_stream.acc_running = false;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1090,6 +1258,9 @@ async fn bind_device_characteristics(
         if let Some(data_path) = chars.get(PMD_DATA_UUID) {
             spawn_pmd_data_listener(conn.clone(), data_path.clone(), Arc::clone(state)).await;
         }
+        if let Some(battery_path) = chars.get(BATTERY_LEVEL_UUID) {
+            spawn_battery_listener(conn.clone(), battery_path.clone(), Arc::clone(state)).await;
+        }
     }
 }
 
@@ -1290,6 +1461,24 @@ fn apply_notify_bytes_to_state(
                 guard.sample.hr_bpm = Some(measurement.bpm);
                 guard.hr_last_seen = Some(now);
                 guard.hr_phase = HrConnectionPhase::Receiving;
+                if guard.live_stream.hr_requested {
+                    guard.live_stream.recent_hr_bpm.push(measurement.bpm);
+                    if guard.live_stream.recent_hr_bpm.len() > LIVE_HR_HISTORY_SAMPLES {
+                        let excess =
+                            guard.live_stream.recent_hr_bpm.len() - LIVE_HR_HISTORY_SAMPLES;
+                        guard.live_stream.recent_hr_bpm.drain(0..excess);
+                    }
+                }
+                if guard.live_stream.rr_requested && !measurement.rr_intervals_ms.is_empty() {
+                    guard
+                        .live_stream
+                        .recent_rr_ms
+                        .extend(measurement.rr_intervals_ms.iter().copied());
+                    if guard.live_stream.recent_rr_ms.len() > LIVE_RR_HISTORY_SAMPLES {
+                        let excess = guard.live_stream.recent_rr_ms.len() - LIVE_RR_HISTORY_SAMPLES;
+                        guard.live_stream.recent_rr_ms.drain(0..excess);
+                    }
+                }
                 if guard.hrv_measurement.phase == HrvMeasurementPhase::Measuring {
                     guard.hrv_measurement.hr_history_bpm.push(measurement.bpm);
                     if guard.hrv_measurement.hr_history_bpm.len() > LIVE_HR_HISTORY_SAMPLES {
@@ -1482,18 +1671,109 @@ async fn spawn_pmd_data_listener(
                 continue;
             };
             let bytes = extract_byte_array(val);
-            let Some(samples) = parse_polar_ecg_frame(&bytes) else {
-                continue;
-            };
             let mut guard = state.write().await;
-            if guard.hrv_measurement.phase != HrvMeasurementPhase::Measuring {
+            if let Some(samples) = parse_polar_ecg_frame(&bytes) {
+                guard.live_stream.ecg_running =
+                    guard.live_stream.ecg_requested || guard.hrv_measurement.ecg_running;
+                if guard.live_stream.ecg_requested
+                    || guard.hrv_measurement.phase == HrvMeasurementPhase::Measuring
+                {
+                    guard
+                        .live_stream
+                        .recent_ecg_uv
+                        .extend(samples.iter().copied());
+                    if guard.live_stream.recent_ecg_uv.len() > LIVE_ECG_HISTORY_SAMPLES {
+                        let excess =
+                            guard.live_stream.recent_ecg_uv.len() - LIVE_ECG_HISTORY_SAMPLES;
+                        guard.live_stream.recent_ecg_uv.drain(0..excess);
+                    }
+                }
+                if guard.hrv_measurement.phase == HrvMeasurementPhase::Measuring {
+                    guard.hrv_measurement.ecg_available = true;
+                    guard.hrv_measurement.ecg_samples_uv.extend(samples);
+                    if guard.hrv_measurement.ecg_samples_uv.len() > LIVE_ECG_HISTORY_SAMPLES {
+                        let excess =
+                            guard.hrv_measurement.ecg_samples_uv.len() - LIVE_ECG_HISTORY_SAMPLES;
+                        guard.hrv_measurement.ecg_samples_uv.drain(0..excess);
+                    }
+                }
                 continue;
             }
-            guard.hrv_measurement.ecg_available = true;
-            guard.hrv_measurement.ecg_samples_uv.extend(samples);
-            if guard.hrv_measurement.ecg_samples_uv.len() > LIVE_ECG_HISTORY_SAMPLES {
-                let excess = guard.hrv_measurement.ecg_samples_uv.len() - LIVE_ECG_HISTORY_SAMPLES;
-                guard.hrv_measurement.ecg_samples_uv.drain(0..excess);
+            if let Some(samples) = parse_polar_acc_frame(&bytes) {
+                guard.live_stream.acc_running = guard.live_stream.acc_requested;
+                if guard.live_stream.acc_requested {
+                    guard
+                        .live_stream
+                        .recent_acc
+                        .extend(
+                            samples
+                                .into_iter()
+                                .map(|sample| ProtocolAccelerometerSample {
+                                    x_mg: sample.x_mg,
+                                    y_mg: sample.y_mg,
+                                    z_mg: sample.z_mg,
+                                }),
+                        );
+                    if guard.live_stream.recent_acc.len() > 300 {
+                        let excess = guard.live_stream.recent_acc.len() - 300;
+                        guard.live_stream.recent_acc.drain(0..excess);
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn spawn_battery_listener(
+    conn: Connection,
+    char_path: OwnedObjectPath,
+    state: Arc<RwLock<BleSharedState>>,
+) {
+    let props_builder = match PropertiesProxy::builder(&conn).destination(BLUEZ_SERVICE) {
+        Ok(builder) => builder,
+        Err(_) => return,
+    };
+    let props_builder = match props_builder.path(char_path.clone()) {
+        Ok(builder) => builder,
+        Err(_) => return,
+    };
+    let props = match props_builder.build().await {
+        Ok(props) => props,
+        Err(_) => return,
+    };
+    let mut stream = match props.receive_properties_changed().await {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let char_proxy =
+        match zbus::Proxy::new(&conn, BLUEZ_SERVICE, char_path.clone(), GATT_CHAR_IFACE).await {
+            Ok(proxy) => proxy,
+            Err(_) => return,
+        };
+    let _ = char_proxy.call::<_, _, ()>("StartNotify", &()).await;
+
+    if let Ok(char_iface) = zbus::names::InterfaceName::try_from(GATT_CHAR_IFACE)
+        && let Ok(initial_val) = props.get(char_iface, "Value").await
+    {
+        let bytes = extract_byte_array(&Value::from(initial_val));
+        if let Some(&battery_pct) = bytes.first() {
+            let mut guard = state.write().await;
+            guard.live_stream.battery_pct = Some(battery_pct.min(100));
+        }
+    }
+
+    tokio::spawn(async move {
+        while let Some(signal) = stream.next().await {
+            let Ok(args) = signal.args() else {
+                continue;
+            };
+            let Some(val) = args.changed_properties().get("Value") else {
+                continue;
+            };
+            let bytes = extract_byte_array(val);
+            if let Some(&battery_pct) = bytes.first() {
+                let mut guard = state.write().await;
+                guard.live_stream.battery_pct = Some(battery_pct.min(100));
             }
         }
     });
@@ -1628,7 +1908,7 @@ mod tests {
     use super::{
         BleSharedState, BleTransport, CRANK_STALE_AFTER, DeviceReconnectBackoff,
         HR_FIRST_PACKET_TIMEOUT, HR_NOTIFICATION_STALE_AFTER, HrConnectionPhase, HrWatchdogReason,
-        HrvMeasurementPhase, HrvMeasurementRuntime, NotifyKind, SAMPLE_STALE_AFTER,
+        HrvMeasurementPhase, HrvMeasurementRuntime, LiveStreamKind, NotifyKind, SAMPLE_STALE_AFTER,
         apply_notify_bytes_to_state, clear_hr_state, clear_trainer_state, extract_byte_array,
     };
     use zbus::zvariant::Value;
@@ -1760,6 +2040,19 @@ mod tests {
         assert_eq!(status.rr_count, 120);
         assert_eq!(status.rmssd_ms, Some(100));
         assert_eq!(status.average_hr_bpm, Some(63));
+    }
+
+    #[test]
+    fn live_ecg_stream_and_hrv_ecg_share_pm_demand() {
+        let mut state = BleSharedState::default();
+        state.set_live_streams(&[LiveStreamKind::Ecg], true);
+        state.hrv_measurement.ecg_running = true;
+        assert!(state.live_stream.ecg_requested);
+        assert!(state.hrv_measurement.ecg_running);
+
+        state.set_live_streams(&[LiveStreamKind::Ecg], false);
+        assert!(!state.live_stream.ecg_requested);
+        assert!(state.hrv_measurement.ecg_running);
     }
 
     #[test]
