@@ -251,7 +251,7 @@ impl BridgeStateMachine {
                 sensors,
                 pending_uploads,
             } => {
-                self.snapshot.hrv_measurement = sensors.hrv;
+                self.snapshot.hrv_measurement = sensors.hrv.clone();
                 if state != WorkoutExecutionState::Idle {
                     self.saw_non_idle_state = true;
                     self.local_load_at_ms = 0.0;
@@ -458,6 +458,7 @@ impl BridgeStateMachine {
                     rr_count: 0,
                     rmssd_ms: None,
                     average_hr_bpm: None,
+                    ..HrvMeasurementStatus::default()
                 };
                 persist_dirty = true;
             }

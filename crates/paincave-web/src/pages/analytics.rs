@@ -1,16 +1,13 @@
 //! Health & Load Trends page: interactive charts + sport filters + full ActivityDetailPanel review.
 
-use chrono::Utc;
 use leptos::prelude::*;
 use paincave_core::physiology::js_round;
-use paincave_core::protocol::{BridgeCommand, HrvMeasurementPhase};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
-use crate::api::client::{get_biometrics, get_fitness_overview, get_rides_page, save_polar_hrv};
+use crate::api::client::{get_biometrics, get_fitness_overview, get_rides_page};
 use crate::api::{AthleteThreshold, BiometricsResponse, FitnessOverviewResponse, RideRecord};
-use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::activity_detail_modal::ActivityDetailPanel;
 use crate::components::analytics_charts::{HrvChart, MmpChart, PmcChart, WeeklyLoadBars};
 use crate::i18n::{Locale, tr};
@@ -21,7 +18,6 @@ use crate::state_helpers::{AppRoute, format_duration_clock, format_pace_per_km};
 pub fn AnalyticsPage(
     locale: RwSignal<Locale>,
     latest_thresholds: Signal<Option<AthleteThreshold>>,
-    bridge: BridgeHandle,
     on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
     let days = RwSignal::new(42_u32);
@@ -35,9 +31,6 @@ pub fn AnalyticsPage(
     let rides_total = RwSignal::new(0_usize);
     let status_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
-    let polar_hrv_saved = RwSignal::new(false);
-    let polar_hrv_save_error = RwSignal::new(Option::<String>::None);
-    let polar_hrv_duration_s = RwSignal::new(300_u32);
     let refresh_tick = RwSignal::new(0_u32);
     let fitness_loading = RwSignal::new(true);
     let biometrics_loading = RwSignal::new(true);
@@ -120,44 +113,6 @@ pub fn AnalyticsPage(
         });
     });
 
-    Effect::new(move |_| {
-        let status = bridge.snapshot.get().hrv_measurement;
-        if status.phase == HrvMeasurementPhase::Complete
-            && status.rmssd_ms.is_some()
-            && !polar_hrv_saved.get_untracked()
-        {
-            polar_hrv_saved.set(true);
-            polar_hrv_save_error.set(None);
-            let rmssd_ms = status.rmssd_ms.unwrap_or_default();
-            let average_hr_bpm = status.average_hr_bpm;
-            let rr_count = status.rr_count;
-            let duration_s = status.elapsed_s;
-            let day = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-            let loc_now = locale.get_untracked();
-            spawn_local(async move {
-                match save_polar_hrv(
-                    Some(day.as_str()),
-                    rmssd_ms,
-                    average_hr_bpm,
-                    rr_count,
-                    duration_s,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        let _ = status_msg
-                            .try_set(Some(tr(loc_now, "trends.polar_hrv_saved").to_owned()));
-                        let _ = refresh_tick.try_update(|tick| *tick = tick.saturating_add(1));
-                    }
-                    Err(error) => {
-                        polar_hrv_saved.set(false);
-                        let _ = polar_hrv_save_error.try_set(Some(error));
-                    }
-                }
-            });
-        }
-    });
-
     let on_upload_fit = move |ev: web_sys::Event| {
         let Some(target) = ev.target() else { return };
         let Ok(input) = target.dyn_into::<HtmlInputElement>() else {
@@ -228,143 +183,6 @@ pub fn AnalyticsPage(
         {move || error_msg.get().map(|e| view! { <div class="pc-alert pc-alert-error">{e}</div> })}
         {move || status_msg.get().map(|m| view! { <div class="pc-alert pc-alert-ok">{m}</div> })}
 
-        <div class="pc-card pc-stack pc-sec">
-            <div class="pc-between">
-                <h2 class="pc-h2" style="margin: 0;">{move || tr(locale.get(), "trends.polar_hrv_title")}</h2>
-                {move || {
-                    let status = bridge.snapshot.get().hrv_measurement;
-                    let loc = locale.get();
-                    let label = match status.phase {
-                        HrvMeasurementPhase::Measuring => tr(loc, "trends.polar_hrv_measuring"),
-                        HrvMeasurementPhase::Complete => tr(loc, "trends.polar_hrv_complete"),
-                        HrvMeasurementPhase::Cancelled => tr(loc, "trends.polar_hrv_cancelled"),
-                        HrvMeasurementPhase::InsufficientData => tr(loc, "trends.polar_hrv_insufficient"),
-                        HrvMeasurementPhase::Idle => tr(loc, "trends.polar_hrv_ready"),
-                    };
-                    let pill = if status.phase == HrvMeasurementPhase::Complete {
-                        "pc-pill pc-pill-green"
-                    } else {
-                        "pc-pill"
-                    };
-                    view! { <span class=pill>{label}</span> }.into_any()
-                }}
-            </div>
-            <p class="pc-muted" style="margin: 0; font-size: 0.84rem;">
-                {move || tr(locale.get(), "trends.polar_hrv_desc")}
-            </p>
-
-            <div class="pc-grid pc-grid-2" style="align-items: stretch;">
-                <div class="pc-stack">
-                    <div class="pc-row">
-                        <label class="pc-muted" style="font-size: 0.78rem;">
-                            {tr(locale.get(), "trends.polar_hrv_duration")}
-                        </label>
-                        <select
-                            class="pc-input"
-                            prop:value=move || polar_hrv_duration_s.get().to_string()
-                            on:change=move |ev| {
-                                if let Ok(duration) = event_target_value(&ev).parse::<u32>() {
-                                    polar_hrv_duration_s.set(duration);
-                                }
-                            }
-                        >
-                            <option value="60">"1 min"</option>
-                            <option value="120">"2 min"</option>
-                            <option value="300" selected>"5 min"</option>
-                            <option value="600">"10 min"</option>
-                            <option value="900">"15 min"</option>
-                        </select>
-                    </div>
-
-                    {move || {
-                        let status = bridge.snapshot.get().hrv_measurement;
-                        let loc = locale.get();
-                        match status.phase {
-                            HrvMeasurementPhase::Measuring => view! {
-                                <div class="pc-row">
-                                    <strong>{format!("{} s", status.remaining_s)}</strong>
-                                    <span class="pc-muted">{format!("{} {}", status.rr_count, tr(loc, "trends.polar_hrv_rr"))}</span>
-                                    <button
-                                        class="pc-btn pc-btn-danger"
-                                        on:click=move |_| {
-                                            let _ = bridge.send(BridgeCommand::CancelHrvMeasurement);
-                                        }
-                                    >
-                                        {tr(loc, "common.cancel")}
-                                    </button>
-                                </div>
-                            }.into_any(),
-                            HrvMeasurementPhase::Complete => view! {
-                                <div class="pc-row">
-                                    <span class="pc-pill pc-pill-green">
-                                        {format!("RMSSD {} ms", status.rmssd_ms.unwrap_or_default())}
-                                    </span>
-                                    {status.average_hr_bpm.map(|hr| view! {
-                                        <span class="pc-pill pc-pill-red">{format!("{hr} bpm")}</span>
-                                    })}
-                                    <button
-                                        class="pc-btn"
-                                        on:click=move |_| {
-                                            polar_hrv_saved.set(false);
-                                            polar_hrv_save_error.set(None);
-                                            let duration = polar_hrv_duration_s.get_untracked();
-                                            let _ = bridge.send(BridgeCommand::StartHrvMeasurement { duration_s: duration });
-                                        }
-                                    >
-                                        {tr(loc, "trends.polar_hrv_measure_again")}
-                                    </button>
-                                </div>
-                            }.into_any(),
-                            HrvMeasurementPhase::InsufficientData => view! {
-                                <div class="pc-row">
-                                    <span>{tr(loc, "trends.polar_hrv_insufficient")}</span>
-                                    <button
-                                        class="pc-btn pc-btn-primary"
-                                        on:click=move |_| {
-                                            polar_hrv_saved.set(false);
-                                            polar_hrv_save_error.set(None);
-                                            let duration = polar_hrv_duration_s.get_untracked();
-                                            let _ = bridge.send(BridgeCommand::StartHrvMeasurement { duration_s: duration });
-                                        }
-                                    >
-                                        {tr(loc, "trends.polar_hrv_retry")}
-                                    </button>
-                                </div>
-                            }.into_any(),
-                            HrvMeasurementPhase::Idle | HrvMeasurementPhase::Cancelled => view! {
-                                <button
-                                    class="pc-btn pc-btn-primary"
-                                    on:click=move |_| {
-                                        polar_hrv_saved.set(false);
-                                        polar_hrv_save_error.set(None);
-                                        let duration = polar_hrv_duration_s.get_untracked();
-                                        let _ = bridge.send(BridgeCommand::StartHrvMeasurement { duration_s: duration });
-                                    }
-                                >
-                                    {tr(loc, "trends.polar_hrv_start")}
-                                </button>
-                            }.into_any(),
-                        }
-                    }}
-
-                    {move || polar_hrv_save_error.get().map(|error| view! {
-                        <div class="pc-alert pc-alert-error">{error}</div>
-                    })}
-                    {move || polar_hrv_saved.get().then(|| view! {
-                        <div class="pc-alert pc-alert-ok">{tr(locale.get(), "trends.polar_hrv_saved")}</div>
-                    })}
-                </div>
-
-                <div class="pc-card" style="padding: 0.75rem;">
-                    <h3 class="pc-h2" style="font-size: 1rem; margin-top: 0;">{move || tr(locale.get(), "trends.polar_hrv_chart")}</h3>
-                    <Show when=move || biometrics_loading.get()>
-                        <p class="pc-muted" style="margin: 0.5rem;">{tr(locale.get(), "common.loading")}</p>
-                    </Show>
-                    <HrvChart points=hrv_points_sig locale=loc_sig />
-                </div>
-            </div>
-        </div>
-
         <div class="pc-card pc-sec">
             <h2 class="pc-h2">{move || tr(locale.get(), "trends.pmc_title")}</h2>
             <Show when=move || fitness_loading.get()>
@@ -407,6 +225,9 @@ pub fn AnalyticsPage(
                             <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.hrv_7d"), b.summary.hrv_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} ms")))}</span>
                             <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.rhr_7d"), b.summary.resting_hr_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.0} bpm")))}</span>
                             <span class="pc-pill">{format!("{}: {}", tr(loc, "overview.sleep_7d"), b.summary.sleep_hours_7d_avg.map_or_else(|| "--".to_owned(), |v| format!("{v:.1} h")))}</span>
+                        </div>
+                        <div style="margin-top: 0.75rem;">
+                            <HrvChart points=hrv_points_sig locale=loc_sig />
                         </div>
                     </div>
                 }.into_any(),
