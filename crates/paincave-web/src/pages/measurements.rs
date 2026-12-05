@@ -202,7 +202,7 @@ pub fn MeasurementsPage(
                     let hr = status.recent_hr_bpm.last().map(|v| format!("{v} bpm")).unwrap_or_else(|| "--".to_owned());
                     let rr = status.recent_rr_ms.last().map(|v| format!("{v} ms")).unwrap_or_else(|| "--".to_owned());
                     let rmssd = status.rmssd_ms.map(|v| format!("{v} ms")).unwrap_or_else(|| "--".to_owned());
-                    let ecg = if status.ecg_available { tr(loc, "measurements.ecg_streaming") } else { tr(loc, "measurements.ecg_unavailable") };
+                    let ecg = if status.ecg_running { tr(loc, "measurements.ecg_streaming") } else { tr(loc, "measurements.ecg_unavailable") };
                     view! {
                         <>
                             <div class="pc-inset"><div class="pc-kpi-label">{tr(loc, "measurements.current_hr")}</div><div class="pc-kpi-value">{hr}</div></div>
