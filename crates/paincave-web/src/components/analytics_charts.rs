@@ -38,6 +38,7 @@ pub fn HrvChart(
     #[prop(into)] points: Signal<Vec<BiometricsDayRow>>,
     #[prop(into, default = Signal::derive(|| Locale::FrCa))] locale: Signal<Locale>,
 ) -> impl IntoView {
+    let hover_idx = RwSignal::new(Option::<usize>::None);
     view! {
         {move || {
             let loc = locale.get();
@@ -85,8 +86,17 @@ pub fn HrvChart(
                 .collect::<Vec<_>>()
                 .join(" ");
             let first_day = coords.first().map(|point| point.0.clone()).unwrap_or_default();
+            let mid_day = coords
+                .get(coords.len() / 2)
+                .map(|point| point.0.clone())
+                .unwrap_or_default();
             let last_day = coords.last().map(|point| point.0.clone()).unwrap_or_default();
             let latest = coords.last().map(|point| point.3).unwrap_or_default();
+            let xs: Vec<f64> = coords.iter().map(|point| point.1).collect();
+            let xs_move = xs.clone();
+            let active_hover = hover_idx
+                .get()
+                .and_then(|index| coords.get(index).cloned());
 
             view! {
                 <>
@@ -102,12 +112,22 @@ pub fn HrvChart(
                         class="pc-svg-responsive"
                         role="img"
                         aria-label="RMSSD HRV Trend"
+                        on:mousemove=move |ev| {
+                            if let Some(px) = svg_pointer_x(&ev, 760.0) {
+                                hover_idx.set(find_nearest_x_index(&xs_move, px));
+                            }
+                        }
+                        on:mouseleave=move |_| hover_idx.set(None)
                     >
+                        <text x="38" y="10" fill="var(--pc-muted)" font-size="10">{tr(loc, "chart.hrv_axis")}</text>
                         <line x1="36" y1="14" x2="748" y2="14" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="102" x2="748" y2="102" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="190" x2="748" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="14" x2="36" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
+                        <text x="38" y="27" fill="var(--pc-muted)" font-size="9">{format!("{max_val:.0}")}</text>
+                        <text x="38" y="188" fill="var(--pc-muted)" font-size="9">{format!("{min_val:.0}")}</text>
                         <text x="38" y="208" fill="var(--pc-muted)" font-size="11">{first_day}</text>
+                        <text x="392" y="208" fill="var(--pc-muted)" font-size="11" text-anchor="middle">{mid_day}</text>
                         <text x="748" y="208" fill="var(--pc-muted)" font-size="11" text-anchor="end">{last_day}</text>
                         <path d=path fill="none" stroke="var(--pc-accent)" stroke-width="2.4" />
                         {coords.into_iter().map(|(day, x, y, value, source)| {
@@ -130,6 +150,20 @@ pub fn HrvChart(
                             }
                         }).collect_view()}
                     </svg>
+                    <div class="pc-hover-bar">
+                        {match active_hover {
+                            Some((day, _x, _y, value, source)) => view! {
+                                <div class="pc-row">
+                                    <strong>{day}</strong>
+                                    <span class="pc-pill pc-pill-green">{format!("{value:.0} ms")}</span>
+                                    <span class="pc-muted">{if source.as_deref() == Some("polar_h10") { "Polar H10" } else { "Garmin / Other" }}</span>
+                                </div>
+                            }.into_any(),
+                            None => view! {
+                                <span class="pc-muted">{tr(loc, "chart.hrv_hover_hint")}</span>
+                            }.into_any(),
+                        }}
+                    </div>
                 </>
             }.into_any()
         }}

@@ -239,6 +239,8 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "En attente de données du Polar H10...",
             "Waiting for Polar H10 data...",
         ),
+        "measurements.recent_samples" => ("Échantillons récents", "Recent samples"),
+        "measurements.latest" => ("Dernière valeur", "Latest"),
         "nav.bridge_connected" => ("Base connectée", "Bridge Connected"),
         "nav.bridge_offline" => ("Base hors ligne", "Bridge Offline"),
         "nav.loaded" => ("Chargé", "Loaded"),
@@ -492,6 +494,12 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "chart.no_hrv" => (
             "Aucune mesure VFC enregistrée.",
             "No HRV measurements recorded.",
+        ),
+        "chart.hrv_axis" => ("RMSSD (ms)", "RMSSD (ms)"),
+        "chart.hrv_x_axis" => ("Date", "Date"),
+        "chart.hrv_hover_hint" => (
+            "Survolez un point pour voir la date et la source.",
+            "Hover a point to inspect date and source.",
         ),
         "finish.title" => ("Terminer et enregistrer", "Finish & Save Ride"),
         "finish.workout_title" => ("Titre de la séance", "Workout Title"),
