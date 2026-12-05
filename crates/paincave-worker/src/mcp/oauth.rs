@@ -316,16 +316,19 @@ fn browser_same_origin_fallback(req: &AppRequest, public_origin: &str) -> bool {
     if !sec_fetch_same_origin {
         return false;
     }
-    let Some(referer_origin) = req
+    if let Some(referer_origin) = req
         .header("Referer")
         .and_then(normalized_http_referer_origin)
-    else {
-        return false;
-    };
-    normalized_http_origin(public_origin)
-        .is_some_and(|expected| referer_origin.eq_ignore_ascii_case(&expected))
-        || normalized_http_origin(&req.origin())
-            .is_some_and(|expected| referer_origin.eq_ignore_ascii_case(&expected))
+    {
+        let public_matches = normalized_http_origin(public_origin)
+            .is_some_and(|expected| referer_origin.eq_ignore_ascii_case(&expected));
+        let request_matches = normalized_http_origin(&req.origin())
+            .is_some_and(|expected| referer_origin.eq_ignore_ascii_case(&expected));
+        if !public_matches && !request_matches {
+            return false;
+        }
+    }
+    true
 }
 
 fn compute_oauth_csrf_token(
