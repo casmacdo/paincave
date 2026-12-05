@@ -296,6 +296,38 @@ fn normalized_http_origin(raw: &str) -> Option<String> {
     Some(parsed.origin().ascii_serialization())
 }
 
+fn normalized_http_referer_origin(raw: &str) -> Option<String> {
+    let parsed = Url::parse(raw.trim()).ok()?;
+    if (parsed.scheme() != "http" && parsed.scheme() != "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+fn browser_same_origin_fallback(req: &AppRequest, public_origin: &str) -> bool {
+    let sec_fetch_same_origin = req
+        .header("Sec-Fetch-Site")
+        .map(|value| value.trim().eq_ignore_ascii_case("same-origin"))
+        .unwrap_or(false);
+    if !sec_fetch_same_origin {
+        return false;
+    }
+    let Some(referer_origin) = req
+        .header("Referer")
+        .and_then(normalized_http_referer_origin)
+    else {
+        return false;
+    };
+    normalized_http_origin(public_origin)
+        .is_some_and(|expected| referer_origin.eq_ignore_ascii_case(&expected))
+        || normalized_http_origin(&req.origin())
+            .is_some_and(|expected| referer_origin.eq_ignore_ascii_case(&expected))
+}
+
 fn compute_oauth_csrf_token(
     secret: &str,
     session_token: &str,
@@ -411,14 +443,18 @@ async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             Ok(o) => o,
             Err(msg) => return AppResponse::error(500, msg),
         };
-        let Some(origin) = normalized_http_origin(origin) else {
-            return AppResponse::error(403, "Cross-origin OAuth approval rejected");
-        };
-        let public_origin_matches = normalized_http_origin(&public_origin)
-            .is_some_and(|expected| origin.eq_ignore_ascii_case(&expected));
-        let request_origin_matches = normalized_http_origin(&req.origin())
-            .is_some_and(|expected| origin.eq_ignore_ascii_case(&expected));
-        if !public_origin_matches && !request_origin_matches {
+        if let Some(origin) = normalized_http_origin(origin) {
+            let public_origin_matches = normalized_http_origin(&public_origin)
+                .is_some_and(|expected| origin.eq_ignore_ascii_case(&expected));
+            let request_origin_matches = normalized_http_origin(&req.origin())
+                .is_some_and(|expected| origin.eq_ignore_ascii_case(&expected));
+            if !public_origin_matches
+                && !request_origin_matches
+                && !browser_same_origin_fallback(req, &public_origin)
+            {
+                return AppResponse::error(403, "Cross-origin OAuth approval rejected");
+            }
+        } else if !browser_same_origin_fallback(req, &public_origin) {
             return AppResponse::error(403, "Cross-origin OAuth approval rejected");
         }
     }
