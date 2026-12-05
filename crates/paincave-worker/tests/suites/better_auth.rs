@@ -175,6 +175,22 @@ fn accepts_google_session_and_approves_mcp_oauth() {
             .await;
         assert_eq!(cross_origin_post.status, 403);
 
+        let evil_origin_browser_metadata_post = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/oauth/authorize",
+                vec![
+                    ("Origin", "https://evil.example"),
+                    ("Referer", "https://paincave.test/oauth/authorize"),
+                    ("Sec-Fetch-Site", "same-origin"),
+                    ("Cookie", &cookie),
+                    ("Content-Type", "application/x-www-form-urlencoded"),
+                ],
+                form_body.as_bytes().to_vec(),
+            )
+            .await;
+        assert_eq!(evil_origin_browser_metadata_post.status, 403);
+
         let missing_csrf_post = rt
             .req(
                 HttpMethod::Post,

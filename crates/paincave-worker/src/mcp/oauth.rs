@@ -448,10 +448,7 @@ async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 .is_some_and(|expected| origin.eq_ignore_ascii_case(&expected));
             let request_origin_matches = normalized_http_origin(&req.origin())
                 .is_some_and(|expected| origin.eq_ignore_ascii_case(&expected));
-            if !public_origin_matches
-                && !request_origin_matches
-                && !browser_same_origin_fallback(req, &public_origin)
-            {
+            if !public_origin_matches && !request_origin_matches {
                 return AppResponse::error(403, "Cross-origin OAuth approval rejected");
             }
         } else if !browser_same_origin_fallback(req, &public_origin) {
