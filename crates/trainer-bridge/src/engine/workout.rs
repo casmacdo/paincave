@@ -1516,7 +1516,10 @@ mod tests {
     #[tokio::test]
     async fn pause_prev_resume_updates_step_telemetry_synchronously() {
         let transport = Arc::new(MockTransport::new());
-        let store = SqliteStore::open_in_memory().expect("in-memory SQLite");
+        let store = match SqliteStore::open_in_memory() {
+            Ok(store) => store,
+            Err(error) => panic!("failed to open in-memory SQLite: {error}"),
+        };
         let notify = Arc::new(Notify::new());
         let mut engine = WorkoutEngine::new(transport, store, notify);
 
