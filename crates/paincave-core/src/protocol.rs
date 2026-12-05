@@ -25,6 +25,33 @@ pub enum SensorConnectionState {
     Connected,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HrvMeasurementPhase {
+    #[default]
+    Idle,
+    Measuring,
+    Complete,
+    Cancelled,
+    InsufficientData,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HrvMeasurementStatus {
+    #[serde(default)]
+    pub phase: HrvMeasurementPhase,
+    #[serde(default)]
+    pub elapsed_s: u32,
+    #[serde(default)]
+    pub remaining_s: u32,
+    #[serde(default)]
+    pub rr_count: u32,
+    #[serde(default)]
+    pub rmssd_ms: Option<u32>,
+    #[serde(default)]
+    pub average_hr_bpm: Option<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkoutExecutionState {
@@ -79,6 +106,10 @@ impl RoutePoint {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_hrv_duration_s() -> u32 {
+    300
 }
 
 fn default_trainer_difficulty_pct() -> u8 {
@@ -172,6 +203,11 @@ impl FlattenedStep {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeCommand {
     ScanSensors,
+    StartHrvMeasurement {
+        #[serde(default = "default_hrv_duration_s")]
+        duration_s: u32,
+    },
+    CancelHrvMeasurement,
     LoadWorkout {
         #[serde(default)]
         workout_id: Option<String>,
@@ -371,6 +407,11 @@ impl BridgeCommand {
                     return Err("cadence_zero_seconds must be within 1..=60".to_string());
                 }
             }
+            Self::StartHrvMeasurement { duration_s } => {
+                if !(60..=900).contains(duration_s) {
+                    return Err("duration_s must be within 60..=900".to_string());
+                }
+            }
             Self::ScanSensors
             | Self::Start
             | Self::Pause
@@ -380,6 +421,7 @@ impl BridgeCommand {
             | Self::ClearManualTarget
             | Self::RequestRideSummary
             | Self::RetryUploads
+            | Self::CancelHrvMeasurement
             | Self::Discard => {}
         }
         Ok(())
@@ -422,6 +464,8 @@ pub struct SensorStatus {
     pub trainer: SensorConnectionState,
     pub hr: SensorConnectionState,
     pub transport: String,
+    #[serde(default)]
+    pub hrv: HrvMeasurementStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -893,5 +937,25 @@ mod tests {
         assert_eq!(summary.upload_strava, None);
         assert!(summary.validate().is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn resting_hrv_commands_validate_duration_bounds() {
+        assert!(
+            BridgeCommand::StartHrvMeasurement { duration_s: 300 }
+                .validate()
+                .is_ok()
+        );
+        assert!(
+            BridgeCommand::StartHrvMeasurement { duration_s: 59 }
+                .validate()
+                .is_err()
+        );
+        assert!(
+            BridgeCommand::StartHrvMeasurement { duration_s: 901 }
+                .validate()
+                .is_err()
+        );
+        assert!(BridgeCommand::CancelHrvMeasurement.validate().is_ok());
     }
 }

@@ -136,17 +136,63 @@ pub fn cadence_from_crank_events(previous: (u16, u16), current: (u16, u16)) -> O
     Some(rpm.min(u32::from(u8::MAX)) as u8)
 }
 
-pub fn parse_heart_rate_measurement(bytes: &[u8]) -> Option<u8> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeartRateMeasurement {
+    pub bpm: u8,
+    pub rr_intervals_ms: Vec<u16>,
+}
+
+pub fn parse_heart_rate_measurement_with_rr(bytes: &[u8]) -> Option<HeartRateMeasurement> {
     let flags = *bytes.first()?;
     let is_u16 = (flags & 0x01) != 0;
-    if !is_u16 {
-        let bpm = *bytes.get(1)?;
-        return Some(bpm);
+    let has_energy = (flags & 0x08) != 0;
+    let has_rr_intervals = (flags & 0x10) != 0;
+    let mut offset = 1usize;
+
+    let bpm = if !is_u16 {
+        let value = *bytes.get(offset)?;
+        offset += 1;
+        value
+    } else {
+        let lo = *bytes.get(offset)?;
+        let hi = *bytes.get(offset + 1)?;
+        offset += 2;
+        u16::from_le_bytes([lo, hi]).min(u16::from(u8::MAX)) as u8
+    };
+
+    if has_energy {
+        if bytes.len() < offset + 2 {
+            return Some(HeartRateMeasurement {
+                bpm,
+                rr_intervals_ms: Vec::new(),
+            });
+        }
+        offset += 2;
     }
-    let lo = *bytes.get(1)?;
-    let hi = *bytes.get(2)?;
-    let bpm = u16::from_le_bytes([lo, hi]);
-    Some(bpm.min(u16::from(u8::MAX)) as u8)
+
+    let mut rr_intervals_ms = Vec::new();
+    if has_rr_intervals {
+        while offset + 1 < bytes.len() {
+            let lo = bytes[offset];
+            let hi = bytes[offset + 1];
+            offset += 2;
+            let rr_units = u16::from_le_bytes([lo, hi]);
+            if rr_units == 0 {
+                continue;
+            }
+            let rr_ms = (u32::from(rr_units) * 1000u32 / 1024u32).clamp(300, 2000) as u16;
+            rr_intervals_ms.push(rr_ms);
+        }
+    }
+
+    Some(HeartRateMeasurement {
+        bpm,
+        rr_intervals_ms,
+    })
+}
+
+pub fn parse_heart_rate_measurement(bytes: &[u8]) -> Option<u8> {
+    parse_heart_rate_measurement_with_rr(bytes).map(|measurement| measurement.bpm)
 }
 
 fn encode_control_payload(
@@ -274,6 +320,23 @@ mod tests {
         assert_eq!(parse_heart_rate_measurement(&[0x01, 188, 0x00]), Some(188));
         assert_eq!(parse_heart_rate_measurement(&[0x01, 0x10]), None);
         assert_eq!(parse_heart_rate_measurement(&[]), None);
+    }
+
+    #[test]
+    fn parses_polar_rr_intervals_from_heart_rate_measurement() {
+        let parsed = parse_heart_rate_measurement_with_rr(&[
+            0x16, // 8-bit HR + RR-interval flag
+            152,  // bpm
+            0x00, 0x04, // 1024 units = 1000 ms
+            0x00, 0x02, // 512 units = 500 ms
+        ]);
+        assert_eq!(
+            parsed,
+            Some(HeartRateMeasurement {
+                bpm: 152,
+                rr_intervals_ms: vec![1000, 500],
+            })
+        );
     }
 
     #[test]

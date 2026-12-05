@@ -11,13 +11,15 @@ use zbus::Connection;
 use zbus::fdo::{ObjectManagerProxy, PropertiesProxy};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
-use crate::protocol::{SensorConnectionState, SensorStatus};
+use crate::protocol::{
+    HrvMeasurementPhase, HrvMeasurementStatus, SensorConnectionState, SensorStatus,
+};
 use crate::transport::ble_parse::{
     CYCLING_POWER_MEASUREMENT_UUID, CYCLING_POWER_SERVICE_UUID, FTMS_CONTROL_POINT_UUID,
     FTMS_INDOOR_BIKE_DATA_UUID, FTMS_SERVICE_UUID, HR_MEASUREMENT_UUID, HR_SERVICE_UUID,
     cadence_from_crank_events, encode_request_control, encode_set_indoor_bike_simulation,
     encode_set_resistance_pct, encode_set_target_power, encode_start_or_resume,
-    parse_cycling_power_measurement, parse_heart_rate_measurement, parse_indoor_bike_data,
+    parse_cycling_power_measurement, parse_heart_rate_measurement_with_rr, parse_indoor_bike_data,
 };
 use crate::transport::{RawSensorSample, TrainerTransport};
 
@@ -44,6 +46,16 @@ pub struct DiscoveredBleDevice {
     pub is_ftms: bool,
     pub is_cps: bool,
     pub is_hr: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct HrvMeasurementRuntime {
+    phase: HrvMeasurementPhase,
+    started_at: Option<Instant>,
+    duration_s: u32,
+    rr_intervals_ms: Vec<u16>,
+    rmssd_ms: Option<u32>,
+    average_hr_bpm: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -74,6 +86,7 @@ struct BleSharedState {
     hr_device_path: Option<String>,
     hr_device_address: Option<String>,
     hr_phase: HrConnectionPhase,
+    hrv_measurement: HrvMeasurementRuntime,
     control_point: Option<(Connection, OwnedObjectPath)>,
     subscribed_chars: HashMap<String, NotifySubscription>,
     next_subscription_id: u64,
@@ -132,6 +145,113 @@ impl BleSharedState {
                 })
                 .then_some(HrWatchdogReason::StalePackets),
             HrConnectionPhase::Disconnected => None,
+        }
+    }
+
+    fn start_hrv_measurement(&mut self, duration_s: u32) {
+        self.hrv_measurement = HrvMeasurementRuntime {
+            phase: HrvMeasurementPhase::Measuring,
+            started_at: Some(Instant::now()),
+            duration_s,
+            rr_intervals_ms: Vec::new(),
+            rmssd_ms: None,
+            average_hr_bpm: None,
+        };
+    }
+
+    fn cancel_hrv_measurement(&mut self) {
+        self.hrv_measurement.phase = HrvMeasurementPhase::Cancelled;
+        self.hrv_measurement.started_at = None;
+        self.hrv_measurement.rr_intervals_ms.clear();
+        self.hrv_measurement.rmssd_ms = None;
+        self.hrv_measurement.average_hr_bpm = None;
+    }
+
+    fn hrv_status(&mut self, now: Instant) -> HrvMeasurementStatus {
+        let measurement = &mut self.hrv_measurement;
+        match measurement.phase {
+            HrvMeasurementPhase::Idle => HrvMeasurementStatus::default(),
+            HrvMeasurementPhase::Cancelled => HrvMeasurementStatus {
+                phase: HrvMeasurementPhase::Cancelled,
+                ..HrvMeasurementStatus::default()
+            },
+            HrvMeasurementPhase::Complete => HrvMeasurementStatus {
+                phase: HrvMeasurementPhase::Complete,
+                elapsed_s: measurement.duration_s,
+                remaining_s: 0,
+                rr_count: measurement.rr_intervals_ms.len() as u32,
+                rmssd_ms: measurement.rmssd_ms,
+                average_hr_bpm: measurement.average_hr_bpm,
+            },
+            HrvMeasurementPhase::InsufficientData => HrvMeasurementStatus {
+                phase: HrvMeasurementPhase::InsufficientData,
+                elapsed_s: measurement.duration_s,
+                remaining_s: 0,
+                rr_count: measurement.rr_intervals_ms.len() as u32,
+                rmssd_ms: None,
+                average_hr_bpm: None,
+            },
+            HrvMeasurementPhase::Measuring => {
+                let elapsed = measurement.started_at.map_or(0, |started| {
+                    now.saturating_duration_since(started)
+                        .as_secs()
+                        .min(u64::from(u32::MAX)) as u32
+                });
+                let elapsed = elapsed.min(measurement.duration_s);
+                if elapsed >= measurement.duration_s {
+                    let rr = &measurement.rr_intervals_ms;
+                    if rr.len() >= 120 {
+                        let mut squared_sum = 0u64;
+                        for pair in rr.windows(2) {
+                            let diff = i32::from(pair[1]) - i32::from(pair[0]);
+                            squared_sum = squared_sum.saturating_add((diff * diff) as u64);
+                        }
+                        let rmssd = if rr.len() >= 2 {
+                            ((squared_sum as f64 / (rr.len() - 1) as f64).sqrt()).round() as u32
+                        } else {
+                            0
+                        };
+                        let mean_rr =
+                            rr.iter().map(|v| u32::from(*v)).sum::<u32>() as f64 / rr.len() as f64;
+                        let average_hr = if mean_rr > 0.0 {
+                            (60000.0 / mean_rr).round() as u16
+                        } else {
+                            0
+                        };
+                        measurement.rmssd_ms = Some(rmssd);
+                        measurement.average_hr_bpm =
+                            Some(average_hr.clamp(25, u16::from(u8::MAX)) as u8);
+                        measurement.phase = HrvMeasurementPhase::Complete;
+                        HrvMeasurementStatus {
+                            phase: HrvMeasurementPhase::Complete,
+                            elapsed_s: measurement.duration_s,
+                            remaining_s: 0,
+                            rr_count: rr.len() as u32,
+                            rmssd_ms: measurement.rmssd_ms,
+                            average_hr_bpm: measurement.average_hr_bpm,
+                        }
+                    } else {
+                        measurement.phase = HrvMeasurementPhase::InsufficientData;
+                        HrvMeasurementStatus {
+                            phase: HrvMeasurementPhase::InsufficientData,
+                            elapsed_s: measurement.duration_s,
+                            remaining_s: 0,
+                            rr_count: rr.len() as u32,
+                            rmssd_ms: None,
+                            average_hr_bpm: None,
+                        }
+                    }
+                } else {
+                    HrvMeasurementStatus {
+                        phase: HrvMeasurementPhase::Measuring,
+                        elapsed_s: elapsed,
+                        remaining_s: measurement.duration_s.saturating_sub(elapsed),
+                        rr_count: measurement.rr_intervals_ms.len() as u32,
+                        rmssd_ms: None,
+                        average_hr_bpm: None,
+                    }
+                }
+            }
         }
     }
 }
@@ -262,8 +382,9 @@ impl TrainerTransport for BleTransport {
     }
 
     async fn read_sample(&self) -> (RawSensorSample, SensorStatus) {
-        let guard = self.state.read().await;
         let now = Instant::now();
+        let mut guard = self.state.write().await;
+        let hrv = guard.hrv_status(now);
         let status = SensorStatus {
             trainer: if guard.trainer_connected {
                 SensorConnectionState::Connected
@@ -276,6 +397,7 @@ impl TrainerTransport for BleTransport {
                 SensorConnectionState::Disconnected
             },
             transport: "ble".to_string(),
+            hrv,
         };
 
         (guard.snapshot_sample(now), status)
@@ -299,6 +421,23 @@ impl TrainerTransport for BleTransport {
     async fn scan_sensors(&self) -> anyhow::Result<()> {
         self.scan_notify.notify_one();
         Ok(())
+    }
+
+    async fn start_hrv_measurement(&self, duration_s: u32) -> anyhow::Result<()> {
+        let mut guard = self.state.write().await;
+        guard.start_hrv_measurement(duration_s);
+        Ok(())
+    }
+
+    async fn cancel_hrv_measurement(&self) -> anyhow::Result<()> {
+        let mut guard = self.state.write().await;
+        guard.cancel_hrv_measurement();
+        Ok(())
+    }
+
+    async fn read_hrv_status(&self) -> HrvMeasurementStatus {
+        let mut guard = self.state.write().await;
+        guard.hrv_status(Instant::now())
     }
 }
 
@@ -1035,15 +1174,27 @@ fn apply_notify_bytes_to_state(
             }
         }
         NotifyKind::HeartRate => {
-            if let Some(hr) = parse_heart_rate_measurement(bytes) {
-                guard.sample.hr_bpm = Some(hr);
+            if let Some(measurement) = parse_heart_rate_measurement_with_rr(bytes) {
+                guard.sample.hr_bpm = Some(measurement.bpm);
                 guard.hr_last_seen = Some(now);
                 guard.hr_phase = HrConnectionPhase::Receiving;
+                if guard.hrv_measurement.phase == HrvMeasurementPhase::Measuring
+                    && !measurement.rr_intervals_ms.is_empty()
+                {
+                    guard
+                        .hrv_measurement
+                        .rr_intervals_ms
+                        .extend(measurement.rr_intervals_ms);
+                    if guard.hrv_measurement.rr_intervals_ms.len() > 5000 {
+                        let excess = guard.hrv_measurement.rr_intervals_ms.len() - 5000;
+                        guard.hrv_measurement.rr_intervals_ms.drain(0..excess);
+                    }
+                }
                 if !*logged_first {
                     *logged_first = true;
                     tracing::info!(
                         device = %device_name,
-                        hr_bpm = hr,
+                        hr_bpm = measurement.bpm,
                         "Receiving BLE Heart Rate telemetry"
                     );
                 }
@@ -1265,8 +1416,8 @@ mod tests {
     use super::{
         BleSharedState, BleTransport, CRANK_STALE_AFTER, DeviceReconnectBackoff,
         HR_FIRST_PACKET_TIMEOUT, HR_NOTIFICATION_STALE_AFTER, HrConnectionPhase, HrWatchdogReason,
-        NotifyKind, SAMPLE_STALE_AFTER, apply_notify_bytes_to_state, clear_hr_state,
-        clear_trainer_state, extract_byte_array,
+        HrvMeasurementPhase, HrvMeasurementRuntime, NotifyKind, SAMPLE_STALE_AFTER,
+        apply_notify_bytes_to_state, clear_hr_state, clear_trainer_state, extract_byte_array,
     };
     use zbus::zvariant::Value;
 
@@ -1368,6 +1519,51 @@ mod tests {
         assert_eq!(state.hr_phase, HrConnectionPhase::Receiving);
         assert!(state.hr_status_is_connected(t0));
         assert_eq!(state.sample.hr_bpm, Some(152));
+    }
+
+    #[test]
+    fn resting_hrv_completes_with_rmssd_and_averages_hr() {
+        let t0 = Instant::now();
+        let rr = (0..120)
+            .map(|index| if index % 2 == 0 { 1000 } else { 900 })
+            .collect();
+        let mut state = BleSharedState {
+            hrv_measurement: HrvMeasurementRuntime {
+                phase: HrvMeasurementPhase::Measuring,
+                started_at: Some(t0),
+                duration_s: 300,
+                rr_intervals_ms: rr,
+                rmssd_ms: None,
+                average_hr_bpm: None,
+            },
+            ..BleSharedState::default()
+        };
+
+        let status = state.hrv_status(t0 + Duration::from_secs(300));
+        assert_eq!(status.phase, HrvMeasurementPhase::Complete);
+        assert_eq!(status.rr_count, 120);
+        assert_eq!(status.rmssd_ms, Some(100));
+        assert_eq!(status.average_hr_bpm, Some(63));
+    }
+
+    #[test]
+    fn resting_hrv_reports_insufficient_data_without_enough_rr_intervals() {
+        let t0 = Instant::now();
+        let mut state = BleSharedState {
+            hrv_measurement: HrvMeasurementRuntime {
+                phase: HrvMeasurementPhase::Measuring,
+                started_at: Some(t0),
+                duration_s: 300,
+                rr_intervals_ms: vec![1000; 119],
+                rmssd_ms: None,
+                average_hr_bpm: None,
+            },
+            ..BleSharedState::default()
+        };
+
+        let status = state.hrv_status(t0 + Duration::from_secs(300));
+        assert_eq!(status.phase, HrvMeasurementPhase::InsufficientData);
+        assert_eq!(status.rmssd_ms, None);
     }
 
     #[test]
