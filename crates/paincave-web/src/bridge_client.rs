@@ -469,13 +469,25 @@ impl BridgeStateMachine {
                 persist_dirty = true;
             }
             BridgeCommand::Pause => {
-                if let Some(ref mut telemetry) = self.snapshot.telemetry {
+                // Mirror the engine: only Running/AutoPaused sessions can be paused.
+                if let Some(ref mut telemetry) = self.snapshot.telemetry
+                    && matches!(
+                        telemetry.state,
+                        WorkoutExecutionState::Running | WorkoutExecutionState::AutoPaused
+                    )
+                {
                     telemetry.state = WorkoutExecutionState::Paused;
                     persist_dirty = true;
                 }
             }
             BridgeCommand::Resume => {
-                if let Some(ref mut telemetry) = self.snapshot.telemetry {
+                // Mirror the engine: only Paused/AutoPaused sessions can be resumed.
+                if let Some(ref mut telemetry) = self.snapshot.telemetry
+                    && matches!(
+                        telemetry.state,
+                        WorkoutExecutionState::Paused | WorkoutExecutionState::AutoPaused
+                    )
+                {
                     telemetry.state = WorkoutExecutionState::Running;
                     persist_dirty = true;
                 }
@@ -1045,6 +1057,22 @@ mod tests {
                 .as_ref()
                 .map(|telemetry| telemetry.state),
             Some(WorkoutExecutionState::Running)
+        );
+
+        // Pause/Resume must not optimistically flip states the engine would ignore.
+        if let Some(telemetry) = machine.snapshot.telemetry.as_mut() {
+            telemetry.state = WorkoutExecutionState::Completed;
+        }
+        // prepare_send returns whether the snapshot changed; a rejected flip changes nothing.
+        assert!(!machine.prepare_send(&BridgeCommand::Pause, true, 22002.0));
+        assert!(!machine.prepare_send(&BridgeCommand::Resume, true, 22003.0));
+        assert_eq!(
+            machine
+                .snapshot
+                .telemetry
+                .as_ref()
+                .map(|telemetry| telemetry.state),
+            Some(WorkoutExecutionState::Completed)
         );
     }
 

@@ -152,6 +152,19 @@ pub fn WorkoutsPage(
     let copy_name = RwSignal::new(String::new());
     let editing_description = RwSignal::new(String::new());
     let editing_category = RwSignal::new(WorkoutCategory::Custom);
+    // Original spec + the builder params derived from it when editing began. While the
+    // builder controls still match, the original step structure is preserved verbatim so
+    // that renaming an imported/complex workout never replaces it with a builder template.
+    let editing_original_spec = RwSignal::new(Option::<WorkoutSpec>::None);
+    let editing_builder_params = RwSignal::new(Option::<(u32, u32, u32)>::None);
+    let preserved_edit_spec = move || -> Option<WorkoutSpec> {
+        let params = (new_minutes.get(), new_target_pct.get(), new_intervals.get());
+        if editing_id.get().is_some() && editing_builder_params.get() == Some(params) {
+            editing_original_spec.get()
+        } else {
+            None
+        }
+    };
     let saving_edit = RwSignal::new(false);
     let status_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
@@ -246,14 +259,16 @@ pub fn WorkoutsPage(
         } else {
             name
         };
-        let spec = build_quick_spec(
-            label,
-            new_minutes.get(),
-            new_target_pct.get(),
-            600,
-            new_intervals.get(),
-            locale.get(),
-        );
+        let spec = preserved_edit_spec().unwrap_or_else(|| {
+            build_quick_spec(
+                label,
+                new_minutes.get(),
+                new_target_pct.get(),
+                600,
+                new_intervals.get(),
+                locale.get(),
+            )
+        });
         flatten_workout(&spec, ftp_val.get()).unwrap_or_default()
     });
 
@@ -316,14 +331,17 @@ pub fn WorkoutsPage(
             return;
         }
 
-        let mut bike = build_quick_spec(
-            name,
-            new_minutes.get_untracked().clamp(15, 240),
-            new_target_pct.get_untracked().clamp(40, 150),
-            600,
-            new_intervals.get_untracked().clamp(1, 12),
-            loc_now,
-        );
+        let mut bike = untrack(preserved_edit_spec).unwrap_or_else(|| {
+            build_quick_spec(
+                name.clone(),
+                new_minutes.get_untracked().clamp(15, 240),
+                new_target_pct.get_untracked().clamp(40, 150),
+                600,
+                new_intervals.get_untracked().clamp(1, 12),
+                loc_now,
+            )
+        });
+        bike.name = name;
         bike.description = editing_description.get_untracked();
         bike.category = editing_category.get_untracked();
         let spec = AnyWorkoutSpec::Cycling(bike);
@@ -365,6 +383,8 @@ pub fn WorkoutsPage(
                     let _ = editing_original_name.try_set(String::new());
                     let _ = editing_description.try_set(String::new());
                     let _ = editing_category.try_set(WorkoutCategory::Custom);
+                    let _ = editing_original_spec.try_set(None);
+                    let _ = editing_builder_params.try_set(None);
                     let _ = copy_name.try_set(String::new());
                     let _ = new_name.try_set("Sweet Spot 3x8m".to_owned());
                     let _ = new_minutes.try_set(45);
@@ -425,6 +445,8 @@ pub fn WorkoutsPage(
                             editing_original_name.set(String::new());
                             editing_description.set(String::new());
                             editing_category.set(WorkoutCategory::Custom);
+                            editing_original_spec.set(None);
+                            editing_builder_params.set(None);
                             copy_name.set(String::new());
                             new_name.set("Sweet Spot 3x8m".to_owned());
                             new_minutes.set(45);
@@ -887,6 +909,10 @@ pub fn WorkoutsPage(
                                                         editing_original_name.set(workout_edit.name.clone());
                                                         editing_description.set(spec.description.clone());
                                                         editing_category.set(spec.category);
+                                                        editing_builder_params.set(Some((
+                                                            minutes, target_pct, intervals,
+                                                        )));
+                                                        editing_original_spec.set(Some(spec));
                                                         new_name.set(workout_edit.name.clone());
                                                         new_minutes.set(minutes);
                                                         new_target_pct.set(target_pct);

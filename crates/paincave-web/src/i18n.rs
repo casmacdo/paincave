@@ -462,6 +462,8 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Aucune mesure VFC enregistrée.",
             "No HRV measurements recorded.",
         ),
+        "chart.hrv_source_polar" => ("Polar H10", "Polar H10"),
+        "chart.hrv_source_other" => ("Garmin / autre", "Garmin / Other"),
         "finish.title" => ("Terminer et enregistrer", "Finish & Save Ride"),
         "finish.workout_title" => ("Titre de la séance", "Workout Title"),
         "finish.strava_checkbox" => ("Envoyer aussi sur Strava", "Also upload to Strava"),

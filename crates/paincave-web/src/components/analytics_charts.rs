@@ -59,8 +59,8 @@ pub fn HrvChart(
             let values: Vec<f64> = hrv.iter().map(|(_, value, _)| *value).collect();
             let raw_min = values.iter().copied().fold(f64::INFINITY, f64::min);
             let raw_max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let min_val = ((raw_min - 5.0).floor() / 5.0 * 5.0).max(0.0);
-            let max_val = ((raw_max + 5.0).ceil() / 5.0 * 5.0).max(min_val + 10.0);
+            let min_val = (((raw_min - 5.0) / 5.0).floor() * 5.0).max(0.0);
+            let max_val = (((raw_max + 5.0) / 5.0).ceil() * 5.0).max(min_val + 10.0);
             let span = max_val - min_val;
             let count = hrv.len();
             let coords: Vec<(String, f64, f64, f64, Option<String>)> = hrv
@@ -92,8 +92,8 @@ pub fn HrvChart(
                 <>
                     <div class="pc-between" style="margin-bottom: 0.35rem; font-size: 0.78rem;">
                         <div class="pc-row">
-                            <span class="pc-pill pc-pill-green">"Polar H10"</span>
-                            <span class="pc-pill pc-pill-blue">"Garmin / Other"</span>
+                            <span class="pc-pill pc-pill-green">{tr(loc, "chart.hrv_source_polar")}</span>
+                            <span class="pc-pill pc-pill-blue">{tr(loc, "chart.hrv_source_other")}</span>
                         </div>
                         <strong>{format!("{latest:.0} ms")}</strong>
                     </div>

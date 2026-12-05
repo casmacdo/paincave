@@ -177,11 +177,13 @@ pub fn parse_heart_rate_measurement_with_rr(bytes: &[u8]) -> Option<HeartRateMea
             let hi = bytes[offset + 1];
             offset += 2;
             let rr_units = u16::from_le_bytes([lo, hi]);
-            if rr_units == 0 {
+            let rr_ms = u32::from(rr_units) * 1000u32 / 1024u32;
+            // Drop artifacts (missed/extra beats) rather than clamping them: a clamped
+            // outlier still injects a huge successive difference into RMSSD.
+            if !(300..=2000).contains(&rr_ms) {
                 continue;
             }
-            let rr_ms = (u32::from(rr_units) * 1000u32 / 1024u32).clamp(300, 2000) as u16;
-            rr_intervals_ms.push(rr_ms);
+            rr_intervals_ms.push(rr_ms as u16);
         }
     }
 
@@ -415,5 +417,24 @@ mod tests {
         assert_eq!(rej_resp.request_opcode, 0x11);
         assert_eq!(rej_resp.result_code, 0x04);
         Ok(())
+    }
+
+    #[test]
+    fn drops_out_of_range_rr_artifacts_instead_of_clamping() {
+        let parsed = parse_heart_rate_measurement_with_rr(&[
+            0x10, // 8-bit HR + RR-interval flag
+            60,   // bpm
+            0x00, 0x04, // 1024 units = 1000 ms (kept)
+            0x00, 0x0c, // 3072 units = 3000 ms (missed beat, dropped)
+            0x00, 0x01, // 256 units = 250 ms (extra beat, dropped)
+            0x00, 0x00, // 0 units (dropped)
+        ]);
+        assert_eq!(
+            parsed,
+            Some(HeartRateMeasurement {
+                bpm: 60,
+                rr_intervals_ms: vec![1000],
+            })
+        );
     }
 }
