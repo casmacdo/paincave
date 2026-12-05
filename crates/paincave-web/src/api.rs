@@ -741,10 +741,12 @@ pub struct BiometricsSummary {
 pub struct BiometricsDayRow {
     pub day: String,
     pub hrv_rmssd_ms: Option<f64>,
+    pub hrv_status: Option<String>,
     pub resting_hr_bpm: Option<f64>,
     pub sleep_duration_s: Option<f64>,
     pub sleep_score: Option<f64>,
     pub body_battery_high: Option<f64>,
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]

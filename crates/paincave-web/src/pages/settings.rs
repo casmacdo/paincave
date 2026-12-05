@@ -7,19 +7,16 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
-use paincave_core::protocol::{BridgeCommand, HrvMeasurementPhase};
-
 use crate::api::client::{
     browser_origin, connect_garmin, copy_to_clipboard, create_block, create_device_token,
     create_threshold, delete_device_token, delete_threshold, disconnect_garmin, get_blocks,
-    get_garmin_status, get_strava_status, get_thresholds, logout, rebuild_pmc, save_polar_hrv,
-    sync_garmin_now, sync_garmin_range, update_profile,
+    get_garmin_status, get_strava_status, get_thresholds, logout, rebuild_pmc, sync_garmin_now,
+    sync_garmin_range, update_profile,
 };
 use crate::api::{
     AthleteThreshold, CreateThresholdPayload, DeviceTokenRecord, GarminStatusResponse,
     StravaStatusResponse, TrainingBlockRecord, UpdateProfilePayload, UpsertBlockPayload,
 };
-use crate::bridge_client::wasm::BridgeHandle;
 use crate::i18n::{Locale, tr, tr_phase};
 use crate::state_helpers::{
     build_date_chunks, display_weight_to_kg, format_pace_for_units, kg_to_display_weight,
@@ -47,7 +44,6 @@ async fn sleep_ms(ms: i32) {
 #[component]
 pub fn SettingsPage(
     locale: RwSignal<Locale>,
-    bridge: BridgeHandle,
     on_profile_refresh: Callback<()>,
     on_signed_out: Callback<()>,
 ) -> impl IntoView {
@@ -96,8 +92,6 @@ pub fn SettingsPage(
     let backfill_running = RwSignal::new(false);
     let backfill_cancel = RwSignal::new(false);
     let backfill_status = RwSignal::new(Option::<String>::None);
-    let polar_hrv_saved = RwSignal::new(false);
-    let polar_hrv_save_error = RwSignal::new(Option::<String>::None);
 
     // Tokens
     let tokens = RwSignal::new(Vec::<DeviceTokenRecord>::new());
@@ -201,43 +195,6 @@ pub fn SettingsPage(
                 );
             }
         });
-    });
-
-    Effect::new(move |_| {
-        let status = bridge.snapshot.get().hrv_measurement;
-        if status.phase == HrvMeasurementPhase::Complete
-            && status.rmssd_ms.is_some()
-            && !polar_hrv_saved.get_untracked()
-        {
-            polar_hrv_saved.set(true);
-            polar_hrv_save_error.set(None);
-            let rmssd_ms = status.rmssd_ms.unwrap_or_default();
-            let average_hr_bpm = status.average_hr_bpm;
-            let rr_count = status.rr_count;
-            let duration_s = status.elapsed_s;
-            let day = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-            let loc_now = locale.get_untracked();
-            spawn_local(async move {
-                match save_polar_hrv(
-                    Some(day.as_str()),
-                    rmssd_ms,
-                    average_hr_bpm,
-                    rr_count,
-                    duration_s,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        let _ = status_msg
-                            .try_set(Some(tr(loc_now, "settings.polar_hrv_saved").to_owned()));
-                    }
-                    Err(error) => {
-                        polar_hrv_saved.set(false);
-                        let _ = polar_hrv_save_error.try_set(Some(error));
-                    }
-                }
-            });
-        }
     });
 
     let on_save_profile = move |ev: web_sys::SubmitEvent| {
@@ -959,108 +916,6 @@ pub fn SettingsPage(
                     {move || backfill_status.get().map(|s| view! { <div class="pc-alert">{s}</div> })}
                 </Show>
             </div>
-        </div>
-
-        // Polar H10 resting HRV measurement
-        <div class="pc-card pc-stack pc-sec">
-            <div class="pc-between">
-                <h2 class="pc-h2" style="margin: 0;">{move || tr(locale.get(), "settings.polar_hrv_title")}</h2>
-                {move || {
-                    let status = bridge.snapshot.get().hrv_measurement;
-                    let loc = locale.get();
-                    let label = match status.phase {
-                        HrvMeasurementPhase::Measuring => tr(loc, "settings.polar_hrv_measuring"),
-                        HrvMeasurementPhase::Complete => tr(loc, "settings.polar_hrv_complete"),
-                        HrvMeasurementPhase::Cancelled => tr(loc, "settings.polar_hrv_cancelled"),
-                        HrvMeasurementPhase::InsufficientData => tr(loc, "settings.polar_hrv_insufficient"),
-                        HrvMeasurementPhase::Idle => tr(loc, "settings.polar_hrv_ready"),
-                    };
-                    let pill = if status.phase == HrvMeasurementPhase::Complete {
-                        "pc-pill pc-pill-green"
-                    } else {
-                        "pc-pill"
-                    };
-                    view! { <span class=pill>{label}</span> }.into_any()
-                }}
-            </div>
-            <p class="pc-muted" style="margin: 0; font-size: 0.84rem;">
-                {move || tr(locale.get(), "settings.polar_hrv_desc")}
-            </p>
-
-            {move || {
-                let status = bridge.snapshot.get().hrv_measurement;
-                let loc = locale.get();
-                match status.phase {
-                    HrvMeasurementPhase::Measuring => view! {
-                        <div class="pc-row">
-                            <strong>{format!("{} s", status.remaining_s)}</strong>
-                            <span class="pc-muted">{format!("{} {}", status.rr_count, tr(loc, "settings.polar_hrv_rr"))}</span>
-                            <button
-                                class="pc-btn pc-btn-danger"
-                                on:click=move |_| {
-                                    let _ = bridge.send(BridgeCommand::CancelHrvMeasurement);
-                                }
-                            >
-                                {tr(loc, "common.cancel")}
-                            </button>
-                        </div>
-                    }.into_any(),
-                    HrvMeasurementPhase::Complete => view! {
-                        <div class="pc-row">
-                            <span class="pc-pill pc-pill-green">
-                                {format!("RMSSD {} ms", status.rmssd_ms.unwrap_or_default())}
-                            </span>
-                            {status.average_hr_bpm.map(|hr| view! {
-                                <span class="pc-pill pc-pill-red">{format!("{hr} bpm")}</span>
-                            })}
-                            <button
-                                class="pc-btn"
-                                on:click=move |_| {
-                                    polar_hrv_saved.set(false);
-                                    polar_hrv_save_error.set(None);
-                                    bridge.send(BridgeCommand::StartHrvMeasurement { duration_s: 300 });
-                                }
-                            >
-                                {tr(loc, "settings.polar_hrv_measure_again")}
-                            </button>
-                        </div>
-                    }.into_any(),
-                    HrvMeasurementPhase::InsufficientData => view! {
-                        <div class="pc-row">
-                            <span>{tr(loc, "settings.polar_hrv_insufficient")}</span>
-                            <button
-                                class="pc-btn pc-btn-primary"
-                                on:click=move |_| {
-                                    polar_hrv_saved.set(false);
-                                    polar_hrv_save_error.set(None);
-                                    bridge.send(BridgeCommand::StartHrvMeasurement { duration_s: 300 });
-                                }
-                            >
-                                {tr(loc, "settings.polar_hrv_retry")}
-                            </button>
-                        </div>
-                    }.into_any(),
-                    HrvMeasurementPhase::Idle | HrvMeasurementPhase::Cancelled => view! {
-                        <button
-                            class="pc-btn pc-btn-primary"
-                            on:click=move |_| {
-                                polar_hrv_saved.set(false);
-                                polar_hrv_save_error.set(None);
-                                bridge.send(BridgeCommand::StartHrvMeasurement { duration_s: 300 });
-                            }
-                        >
-                            {tr(loc, "settings.polar_hrv_start")}
-                        </button>
-                    }.into_any(),
-                }
-            }}
-
-            {move || polar_hrv_save_error.get().map(|error| view! {
-                <div class="pc-alert pc-alert-error">{error}</div>
-            })}
-            {move || polar_hrv_saved.get().then(|| view! {
-                <div class="pc-alert pc-alert-ok">{tr(locale.get(), "settings.polar_hrv_saved")}</div>
-            })}
         </div>
 
         // Device & MCP Tokens

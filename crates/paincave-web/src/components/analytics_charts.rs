@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use paincave_core::physiology::js_round;
 use wasm_bindgen::JsCast;
 
-use crate::api::{DailyPmcRow, MmpRow, RideTimeseriesPoint, WeeklyRollupRow};
+use crate::api::{BiometricsDayRow, DailyPmcRow, MmpRow, RideTimeseriesPoint, WeeklyRollupRow};
 use crate::chart_math::{
     MmpInputPoint, PmcInputPoint, build_mmp_svg_path, build_pmc_svg, compute_mmp_range_stats,
     compute_pmc_range_stats, compute_timeseries_range_stats, find_nearest_x_index,
@@ -31,6 +31,109 @@ enum WeeklyMetric {
     Tss,
     Hours,
     WorkKj,
+}
+
+#[component]
+pub fn HrvChart(
+    #[prop(into)] points: Signal<Vec<BiometricsDayRow>>,
+    #[prop(into, default = Signal::derive(|| Locale::FrCa))] locale: Signal<Locale>,
+) -> impl IntoView {
+    view! {
+        {move || {
+            let loc = locale.get();
+            let mut hrv: Vec<(String, f64, Option<String>)> = points
+                .get()
+                .into_iter()
+                .filter_map(|row| {
+                    row.hrv_rmssd_ms
+                        .map(|value| (row.day, value, row.source))
+                })
+                .collect();
+            hrv.sort_by(|a, b| a.0.cmp(&b.0));
+            if hrv.is_empty() {
+                return view! {
+                    <p class="pc-muted" style="margin: 0.5rem;">{tr(loc, "chart.no_hrv")}</p>
+                }.into_any();
+            }
+
+            let values: Vec<f64> = hrv.iter().map(|(_, value, _)| *value).collect();
+            let raw_min = values.iter().copied().fold(f64::INFINITY, f64::min);
+            let raw_max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let min_val = ((raw_min - 5.0).floor() / 5.0 * 5.0).max(0.0);
+            let max_val = ((raw_max + 5.0).ceil() / 5.0 * 5.0).max(min_val + 10.0);
+            let span = max_val - min_val;
+            let count = hrv.len();
+            let coords: Vec<(String, f64, f64, f64, Option<String>)> = hrv
+                .iter()
+                .enumerate()
+                .map(|(index, (day, value, source))| {
+                    let x = if count == 1 {
+                        392.0
+                    } else {
+                        36.0 + (index as f64 / (count - 1) as f64) * 712.0
+                    };
+                    let y = 14.0 + ((max_val - value) / span) * 176.0;
+                    (day.clone(), x, y, *value, source.clone())
+                })
+                .collect();
+            let path = coords
+                .iter()
+                .enumerate()
+                .map(|(index, (_, x, y, _, _))| {
+                    format!("{} {:.1} {:.1}", if index == 0 { "M" } else { "L" }, x, y)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let first_day = coords.first().map(|point| point.0.clone()).unwrap_or_default();
+            let last_day = coords.last().map(|point| point.0.clone()).unwrap_or_default();
+            let latest = coords.last().map(|point| point.3).unwrap_or_default();
+
+            view! {
+                <>
+                    <div class="pc-between" style="margin-bottom: 0.35rem; font-size: 0.78rem;">
+                        <div class="pc-row">
+                            <span class="pc-pill pc-pill-green">"Polar H10"</span>
+                            <span class="pc-pill pc-pill-blue">"Garmin / Other"</span>
+                        </div>
+                        <strong>{format!("{latest:.0} ms")}</strong>
+                    </div>
+                    <svg
+                        viewBox="0 0 760 210"
+                        class="pc-svg-responsive"
+                        role="img"
+                        aria-label="RMSSD HRV Trend"
+                    >
+                        <line x1="36" y1="14" x2="748" y2="14" stroke="var(--pc-chart-grid)" stroke-width="1" />
+                        <line x1="36" y1="102" x2="748" y2="102" stroke="var(--pc-chart-grid)" stroke-width="1" />
+                        <line x1="36" y1="190" x2="748" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
+                        <line x1="36" y1="14" x2="36" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
+                        <text x="38" y="208" fill="var(--pc-muted)" font-size="11">{first_day}</text>
+                        <text x="748" y="208" fill="var(--pc-muted)" font-size="11" text-anchor="end">{last_day}</text>
+                        <path d=path fill="none" stroke="var(--pc-accent)" stroke-width="2.4" />
+                        {coords.into_iter().map(|(day, x, y, value, source)| {
+                            let fill = if source.as_deref() == Some("polar_h10") {
+                                "#387556"
+                            } else {
+                                "#2c6478"
+                            };
+                            view! {
+                                <circle
+                                    cx=x
+                                    cy=y
+                                    r="4"
+                                    fill=fill
+                                    stroke="var(--pc-bg)"
+                                    stroke-width="1.5"
+                                >
+                                    <title>{format!("{day}: {value:.0} ms")}</title>
+                                </circle>
+                            }
+                        }).collect_view()}
+                    </svg>
+                </>
+            }.into_any()
+        }}
+    }
 }
 
 #[component]
