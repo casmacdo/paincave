@@ -538,11 +538,10 @@ pub mod wasm {
             .and_then(|w| w.local_storage().ok().flatten())
             .and_then(|s| s.get_item(BRIDGE_URL_STORAGE_KEY).ok().flatten());
         let normalized = normalize_saved_bridge_url(saved.as_deref());
-        if saved.as_deref().is_some_and(|url| url.trim() != normalized) {
-            if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
-            {
-                let _ = storage.set_item(BRIDGE_URL_STORAGE_KEY, &normalized);
-            }
+        if saved.as_deref().is_some_and(|url| url.trim() != normalized)
+            && let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten())
+        {
+            let _ = storage.set_item(BRIDGE_URL_STORAGE_KEY, &normalized);
         }
         normalized
     }
