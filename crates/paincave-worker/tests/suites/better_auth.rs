@@ -192,12 +192,13 @@ fn accepts_google_session_and_approves_mcp_oauth() {
             .await;
         assert_eq!(missing_csrf_post.status, 403);
 
+        rt.set_env("PUBLIC_APP_URL", Some("https://public.example"));
         let auth_post = rt
             .req(
                 HttpMethod::Post,
                 "https://paincave.test/oauth/authorize",
                 vec![
-                    ("Origin", "https://paincave.test"),
+                    ("Origin", "https://paincave.test/"),
                     ("Cookie", &cookie),
                     ("Content-Type", "application/x-www-form-urlencoded"),
                 ],
@@ -207,6 +208,7 @@ fn accepts_google_session_and_approves_mcp_oauth() {
         assert_eq!(auth_post.status, 302);
         let loc = auth_post.header("Location").unwrap_or("");
         assert!(loc.contains("https://client.example/cb?code="));
+        rt.set_env("PUBLIC_APP_URL", None);
     });
 }
 
