@@ -89,6 +89,58 @@ fn validates_guardrails_saves_workouts_exports_zwo_erg_fit_and_calendar_constrai
         assert_eq!(created["workout"]["duration_s"], json!(3300));
         assert!(created["predicted"]["tss"].as_f64().unwrap_or(0.0) > 50.0);
 
+        let mut overwritten = valid_workout.clone();
+        overwritten["name"] = json!("Tuesday Sweet Spot Modifie");
+        let put_res = rt
+            .json_req(
+                HttpMethod::Put,
+                &format!("https://paincave.test/api/workouts/{workout_id}"),
+                vec![("Cookie", &cookie)],
+                &overwritten,
+            )
+            .await;
+        assert_eq!(put_res.status, 200);
+        let put_val = resp_val(&put_res);
+        assert_eq!(put_val["workout"]["id"], json!(workout_id));
+        assert_eq!(
+            put_val["workout"]["name"],
+            json!("Tuesday Sweet Spot Modifie")
+        );
+
+        let mut copied = overwritten.clone();
+        copied["name"] = json!("Tuesday Sweet Spot Modifie - Copie");
+        let copy_res = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/api/workouts",
+                vec![("Cookie", &cookie)],
+                &copied,
+            )
+            .await;
+        assert_eq!(copy_res.status, 201);
+        let copy_val = resp_val(&copy_res);
+        let copy_id = copy_val["workout"]["id"].as_str().unwrap_or("").to_owned();
+        assert!(!copy_id.is_empty());
+        assert_ne!(copy_id, workout_id);
+        assert_eq!(
+            copy_val["workout"]["name"],
+            json!("Tuesday Sweet Spot Modifie - Copie")
+        );
+
+        let original_res = rt
+            .req(
+                HttpMethod::Get,
+                &format!("https://paincave.test/api/workouts/{workout_id}"),
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(original_res.status, 200);
+        assert_eq!(
+            resp_val(&original_res)["workout"]["name"],
+            json!("Tuesday Sweet Spot Modifie")
+        );
+
         let zwo = rt
             .req(
                 HttpMethod::Get,
@@ -133,7 +185,7 @@ fn validates_guardrails_saves_workouts_exports_zwo_erg_fit_and_calendar_constrai
         assert_eq!(fit_decoded.file_type, Some(5));
         assert_eq!(
             fit_decoded.workout_name.as_deref(),
-            Some("Tuesday Sweet Spot 2x15")
+            Some("Tuesday Sweet Spot Modifie")
         );
 
         let flat_res = rt
@@ -183,7 +235,7 @@ fn validates_guardrails_saves_workouts_exports_zwo_erg_fit_and_calendar_constrai
         assert_eq!(cal.status, 200);
         assert_eq!(
             resp_val(&cal)["planned_sessions"][0]["workout_name"],
-            json!("Tuesday Sweet Spot 2x15")
+            json!("Tuesday Sweet Spot Modifie")
         );
 
         // Archive removes from library

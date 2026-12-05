@@ -1113,6 +1113,15 @@ pub mod client {
         request_json(url, "POST", Some(body)).await
     }
 
+    pub async fn update_workout(
+        id: &str,
+        spec: &AnyWorkoutSpec,
+    ) -> Result<CreateWorkoutResponse, String> {
+        let url = format!("/api/workouts/{}", url_encode_component(id));
+        let body = serde_json::to_string(spec).map_err(|e| e.to_string())?;
+        request_json(&url, "PUT", Some(body)).await
+    }
+
     pub async fn delete_workout(id: &str) -> Result<(), String> {
         let url = format!("/api/workouts/{}", url_encode_component(id));
         let _: OkResponse = request_json(&url, "DELETE", None).await?;

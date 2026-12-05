@@ -89,6 +89,23 @@ pub fn tr_sport(locale: Locale, sport: &str) -> &'static str {
     }
 }
 
+/// Translate workout category slugs for French-first UI labels.
+pub fn tr_category(locale: Locale, category: &str) -> &'static str {
+    match category {
+        "recovery" => tr(locale, "filters.cat_recovery"),
+        "endurance" => tr(locale, "filters.cat_endurance"),
+        "tempo" => tr(locale, "filters.cat_tempo"),
+        "sweet_spot" => tr(locale, "filters.cat_sweet_spot"),
+        "threshold" => tr(locale, "filters.cat_threshold"),
+        "vo2max" => tr(locale, "filters.cat_vo2max"),
+        "anaerobic" => tr(locale, "filters.cat_anaerobic"),
+        "sprint" => tr(locale, "filters.cat_sprint"),
+        "strength" => tr(locale, "filters.cat_strength"),
+        "custom" => tr(locale, "filters.cat_custom"),
+        _ => tr(locale, "filters.cat_custom"),
+    }
+}
+
 /// Translate plan/sync/interval status values.
 pub fn tr_status(locale: Locale, status: &str) -> &'static str {
     match status {
@@ -357,6 +374,36 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "workouts.target_ftp" => ("Cible (% FTP)", "Target (% FTP)"),
         "workouts.intervals" => ("Intervalles", "Intervals"),
         "workouts.create_btn" => ("+ Créer l'entraînement", "+ Create Workout"),
+        "workouts.edit" => ("Modifier", "Edit"),
+        "workouts.edit_title" => ("Modifier l’entraînement", "Edit Workout"),
+        "workouts.overwrite" => ("Remplacer l’original", "Overwrite Original"),
+        "workouts.save_as_copy" => ("Enregistrer une copie", "Save as Copy"),
+        "workouts.copy_name" => ("Nom de la copie", "Copy Name"),
+        "workouts.edited_saved" => ("Entraînement remplacé :", "Workout overwritten:"),
+        "workouts.copied_saved" => ("Copie de l’entraînement créée :", "Workout copy saved:"),
+        "workouts.cancel_edit" => ("Annuler la modification", "Cancel Editing"),
+        "workouts.copy_name_suffix" => (" — copie", " — copy"),
+        "workouts.copy_name_required" => (
+            "La copie doit avoir un nouveau nom.",
+            "The copy must have a new name.",
+        ),
+        "workouts.edit_only_cycling" => (
+            "Seules les séances vélo peuvent être modifiées dans cette version.",
+            "Only cycling workouts can be edited in this version.",
+        ),
+        "workouts.filter_type" => ("Filtrer le type d’entraînement", "Filter workout type"),
+        "workouts.filter_duration" => ("Filtrer la durée", "Filter duration"),
+        "workouts.filter_intensity" => ("Filtrer l’intensité", "Filter intensity"),
+        "workouts.filter_sort" => ("Trier les entraînements", "Sort workouts"),
+        "workouts.step_warmup" => ("Échauffement", "Warm-up"),
+        "workouts.step_work" => ("Effort", "Work"),
+        "workouts.step_recovery" => ("Récupération", "Recovery"),
+        "workouts.step_cooldown" => ("Retour au calme", "Cool-down"),
+        "workouts.step_main_set" => ("Séquence principale", "Main Set"),
+        "workouts.builder_description" => (
+            "Séance créée avec le constructeur.",
+            "Workout created with the builder.",
+        ),
         "workouts.target_pace" => ("Allure cible", "Target Pace"),
         "workouts.builder_preview" => ("Aperçu", "Preview"),
         "workouts.tpl_sweetspot" => ("Sweet Spot 3x8m", "Sweet Spot 3x8m"),
