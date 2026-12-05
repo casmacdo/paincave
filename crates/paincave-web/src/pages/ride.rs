@@ -279,6 +279,15 @@ pub fn RidePage(
     let steps_sig = Memo::new(move |_| bridge.snapshot.get().loaded_steps);
     let elapsed_sig =
         Signal::derive(move || bridge.snapshot.get().telemetry.map_or(0, |t| t.elapsed_s));
+    let step_index_sig =
+        Signal::derive(move || bridge.snapshot.get().telemetry.map_or(0, |t| t.step_index));
+    let step_elapsed_sig = Signal::derive(move || {
+        bridge
+            .snapshot
+            .get()
+            .telemetry
+            .map_or(0, |t| t.step_elapsed_s)
+    });
     let history_sig = Signal::derive(move || bridge.snapshot.get().live_history);
     let loaded_route_sig = Memo::new(move |_| bridge.snapshot.get().loaded_route);
     let route_points_sig =
@@ -999,6 +1008,8 @@ pub fn RidePage(
                         steps=steps_sig
                         ftp_watts=ftp_sig
                         elapsed_s=elapsed_sig
+                        step_index=step_index_sig
+                        step_elapsed_s=step_elapsed_sig
                         history=history_sig
                         height=210.0
                         interactive=true

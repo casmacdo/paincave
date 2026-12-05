@@ -242,6 +242,73 @@ impl WorkoutEngine {
         }
     }
 
+    async fn snapshot_telemetry_event(&self) -> BridgeEvent {
+        let (raw, sensors) = self.transport.read_sample().await;
+        let mut watts_3s = None;
+        if !self.watts_window_3s.is_empty() {
+            let sum: u32 = self.watts_window_3s.iter().map(|w| u32::from(*w)).sum();
+            watts_3s = Some((sum as f64 / self.watts_window_3s.len() as f64).round() as u16);
+        }
+
+        let (mut mode, mut target_watts, mut target_grade, _) = self.compute_desired_target();
+        let route_active = self.route_active();
+        if route_active && self.route_sim_mode && self.manual_mode_override.is_none() {
+            let current_grade = self
+                .synthetic_route
+                .position_at(self.synthetic_route.distance_m())
+                .grade_pct;
+            let scaled = (current_grade * f64::from(self.route_trainer_difficulty_pct) / 100.0)
+                .clamp(-10.0, 20.0);
+            mode = WorkoutStepMode::Slope;
+            target_watts = None;
+            target_grade = Some((scaled * 10.0).round() / 10.0);
+        }
+
+        let cur_step = self.steps.get(self.step_index);
+        let step_remaining_s = self.step_remaining_s();
+        let telemetry_route = if route_active {
+            self.last_route_position
+        } else {
+            None
+        };
+
+        BridgeEvent::Telemetry {
+            ts_ms: Utc::now().timestamp_millis(),
+            ride_uuid: self.ride_uuid.clone(),
+            workout_name: if self.state == WorkoutExecutionState::Idle {
+                None
+            } else {
+                Some(self.meta.name.clone())
+            },
+            state: self.state,
+            elapsed_s: self.elapsed_s,
+            step_index: self.step_index,
+            total_steps: self.steps.len(),
+            step_label: cur_step.map(|s| s.label.clone()),
+            step_elapsed_s: self.step_elapsed_s,
+            step_remaining_s,
+            mode,
+            target_watts,
+            target_grade_pct: target_grade,
+            erg_bias_pct: self.erg_bias_pct,
+            target_cadence_rpm: cur_step.and_then(|s| s.cadence_rpm),
+            watts: raw.watts,
+            watts_3s,
+            cadence_rpm: raw.cadence_rpm,
+            hr_bpm: raw.hr_bpm,
+            speed_kph: telemetry_route.map_or(raw.speed_kph, |position| Some(position.speed_kph)),
+            synthetic_route: telemetry_route.is_some(),
+            lat_deg: telemetry_route.map(|position| position.lat_deg),
+            lon_deg: telemetry_route.map(|position| position.lon_deg),
+            elevation_m: telemetry_route.map(|position| position.elevation_m),
+            distance_m: telemetry_route.map(|position| position.distance_m),
+            grade_pct: telemetry_route.map(|position| position.grade_pct),
+            text_cue: cur_step.and_then(|s| s.text_cue.clone()),
+            sensors,
+            pending_uploads: self.store.pending_upload_count().unwrap_or(0),
+        }
+    }
+
     pub fn with_synthetic_route(mut self, enabled: bool) -> Self {
         self.synthetic_route_enabled = enabled;
         self
@@ -534,6 +601,24 @@ impl WorkoutEngine {
 
     fn current_step(&self) -> Option<&FlattenedStep> {
         self.steps.get(self.step_index)
+    }
+
+    fn step_remaining_s(&self) -> u32 {
+        self.current_step().map_or(0, |step| {
+            if step.duration_s == OPEN_ENDED_STEP_DURATION_S {
+                0
+            } else {
+                step.duration_s.saturating_sub(self.step_elapsed_s)
+            }
+        })
+    }
+
+    fn move_to_step(&mut self, step_index: usize) {
+        if self.steps.get(step_index).is_some() {
+            self.step_index = step_index;
+            self.step_elapsed_s = 0;
+            self.manual_mode_override = None;
+        }
     }
 
     fn compute_desired_target(&self) -> (WorkoutStepMode, Option<u16>, Option<f64>, Option<f64>) {
@@ -902,6 +987,7 @@ impl WorkoutEngine {
                         None,
                     )
                     .await;
+                    events.push(self.snapshot_telemetry_event().await);
                 }
             }
             BridgeCommand::Resume => {
@@ -911,21 +997,23 @@ impl WorkoutEngine {
                 ) {
                     self.erg_guard.reset();
                     self.state = WorkoutExecutionState::Running;
+                    events.push(self.snapshot_telemetry_event().await);
                 }
             }
             BridgeCommand::SkipStep => {
                 if self.step_index + 1 < self.steps.len() {
-                    self.step_index += 1;
-                    self.step_elapsed_s = 0;
-                    self.manual_mode_override = None;
+                    let next_index = self.step_index + 1;
+                    self.move_to_step(next_index);
+                    events.push(self.snapshot_telemetry_event().await);
                 }
             }
             BridgeCommand::PrevStep => {
                 if self.step_elapsed_s <= 5 && self.step_index > 0 {
-                    self.step_index -= 1;
+                    self.move_to_step(self.step_index - 1);
+                } else {
+                    self.move_to_step(self.step_index);
                 }
-                self.step_elapsed_s = 0;
-                self.manual_mode_override = None;
+                events.push(self.snapshot_telemetry_event().await);
             }
             BridgeCommand::ExtendStep { seconds } => {
                 if self.state == WorkoutExecutionState::Completed && seconds > 0 {
@@ -934,6 +1022,7 @@ impl WorkoutEngine {
                         self.state = WorkoutExecutionState::Running;
                         self.erg_guard.reset();
                         events.push(self.session_state_event());
+                        events.push(self.snapshot_telemetry_event().await);
                     }
                 } else if let Some(step) = self.steps.get_mut(self.step_index)
                     && step.duration_s != OPEN_ENDED_STEP_DURATION_S
@@ -949,10 +1038,12 @@ impl WorkoutEngine {
                         next_offset = next_offset.saturating_add(later.duration_s);
                     }
                     events.push(self.session_state_event());
+                    events.push(self.snapshot_telemetry_event().await);
                 }
             }
             BridgeCommand::SetErgBias { bias_pct } => {
                 self.erg_bias_pct = bias_pct.clamp(50, 150);
+                events.push(self.snapshot_telemetry_event().await);
             }
             BridgeCommand::SetManualTarget {
                 mode,
@@ -1420,6 +1511,75 @@ mod tests {
                 is_work_interval: true,
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn pause_prev_resume_updates_step_telemetry_synchronously() {
+        let transport = Arc::new(MockTransport::new());
+        let store = SqliteStore::open_in_memory().expect("in-memory SQLite");
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport, store, notify);
+
+        engine
+            .handle_command(BridgeCommand::LoadWorkout {
+                workout_id: Some("w-prev".to_string()),
+                planned_session_id: None,
+                name: "Prev Regression".to_string(),
+                ftp_watts: 250,
+                lthr_bpm: None,
+                hrmax_bpm: None,
+                weight_kg: None,
+                steps: sample_steps(),
+                route: None,
+            })
+            .await;
+        engine.handle_command(BridgeCommand::Start).await;
+
+        for _ in 0..21 {
+            engine.tick_one_second().await;
+        }
+        assert_eq!(engine.step_index, 1);
+        assert_eq!(engine.step_elapsed_s, 1);
+
+        engine.handle_command(BridgeCommand::Pause).await;
+        let prev_events = engine.handle_command(BridgeCommand::PrevStep).await;
+        assert_eq!(engine.step_index, 0);
+        assert_eq!(engine.step_elapsed_s, 0);
+
+        let resume_events = engine.handle_command(BridgeCommand::Resume).await;
+        assert!(resume_events.iter().any(|event| matches!(
+            event,
+            BridgeEvent::Telemetry {
+                step_index: 0,
+                step_elapsed_s: 0,
+                step_remaining_s: 20,
+                ..
+            }
+        )));
+
+        let event = engine.tick_one_second().await;
+        if let BridgeEvent::Telemetry {
+            step_index,
+            step_elapsed_s,
+            step_remaining_s,
+            ..
+        } = event
+        {
+            assert_eq!(step_index, 0);
+            assert_eq!(step_elapsed_s, 1);
+            assert_eq!(step_remaining_s, 19);
+        } else {
+            panic!("expected telemetry event");
+        }
+        assert!(prev_events.iter().any(|event| matches!(
+            event,
+            BridgeEvent::Telemetry {
+                step_index: 0,
+                step_elapsed_s: 0,
+                step_remaining_s: 20,
+                ..
+            }
+        )));
     }
 
     #[tokio::test]

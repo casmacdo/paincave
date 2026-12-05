@@ -150,6 +150,9 @@ pub async fn start_bridge_service_with_options(
                     *engine_state.write().await = engine.state();
                     *engine_latest_session.write().await = engine.session_state_event();
                     for ev in events {
+                        if matches!(&ev, BridgeEvent::Telemetry { .. }) {
+                            *engine_latest_telemetry.write().await = Some(ev.clone());
+                        }
                         let _ = engine_event_tx.send(ev);
                     }
                 }

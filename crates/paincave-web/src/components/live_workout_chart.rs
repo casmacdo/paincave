@@ -34,6 +34,8 @@ pub fn LiveWorkoutChart(
     #[prop(into)] steps: Signal<Vec<FlattenedStep>>,
     #[prop(into)] ftp_watts: Signal<u16>,
     #[prop(into, default = Signal::derive(|| 0_u32))] elapsed_s: Signal<u32>,
+    #[prop(into, default = Signal::derive(|| 0_usize))] step_index: Signal<usize>,
+    #[prop(into, default = Signal::derive(|| 0_u32))] step_elapsed_s: Signal<u32>,
     #[prop(into, default = Signal::derive(Vec::new))] history: Signal<Vec<LiveHistoryPoint>>,
     #[prop(default = 180.0)] height: f64,
     #[prop(default = true)] interactive: bool,
@@ -43,6 +45,14 @@ pub fn LiveWorkoutChart(
     let hover_s = RwSignal::new(Option::<f64>::None);
     let pinned_s = RwSignal::new(Option::<f64>::None);
     let active_s = Signal::derive(move || hover_s.get().or_else(|| pinned_s.get()));
+    let workout_cursor_s = Memo::new(move |_| {
+        let steps = steps.get();
+        if let Some(step) = steps.get(step_index.get()) {
+            step.start_offset_s.saturating_add(step_elapsed_s.get())
+        } else {
+            elapsed_s.get()
+        }
+    });
 
     let profile = Memo::new(move |_| {
         build_workout_profile_polygons(&steps.get(), ftp_watts.get().max(50), height)
@@ -52,7 +62,7 @@ pub fn LiveWorkoutChart(
         let hist = history.get();
         let st = steps.get();
         let (total_s, _) = profile.get();
-        let cur_el = f64::from(elapsed_s.get());
+        let cur_el = f64::from(workout_cursor_s.get());
         let hist_last = hist.last().map_or(0.0, |p| f64::from(p.t_s));
         let x_max = if total_s > 0.0 {
             total_s.max(cur_el).max(hist_last)
@@ -270,7 +280,7 @@ pub fn LiveWorkoutChart(
 
                 {move || {
                     let (watts_path, watts_area, target_path, hr_path, x_max) = live_paths.get();
-                    let cur_s = elapsed_s.get();
+                    let cur_s = workout_cursor_s.get();
                     let cursor_x = if cur_s > 0 {
                         Some(((f64::from(cur_s) / x_max) * 800.0).clamp(0.0, 800.0))
                     } else {
