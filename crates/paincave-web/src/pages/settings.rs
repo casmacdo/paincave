@@ -8,14 +8,15 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::client::{
-    browser_origin, connect_garmin, copy_to_clipboard, create_block, create_device_token,
-    create_threshold, delete_device_token, delete_threshold, disconnect_garmin, get_blocks,
-    get_garmin_status, get_strava_status, get_thresholds, logout, rebuild_pmc, sync_garmin_now,
-    sync_garmin_range, update_profile,
+    archive_note, browser_origin, connect_garmin, copy_to_clipboard, create_block,
+    create_device_token, create_threshold, delete_device_token, delete_threshold,
+    disconnect_garmin, get_blocks, get_garmin_status, get_notes, get_strava_status, get_thresholds,
+    logout, rebuild_pmc, sync_garmin_now, sync_garmin_range, update_profile,
 };
 use crate::api::{
-    AthleteThreshold, CreateThresholdPayload, DeviceTokenRecord, GarminStatusResponse,
-    StravaStatusResponse, TrainingBlockRecord, UpdateProfilePayload, UpsertBlockPayload,
+    AthleteNoteRecord, AthleteThreshold, CreateThresholdPayload, DeviceTokenRecord,
+    GarminStatusResponse, StravaStatusResponse, TrainingBlockRecord, UpdateProfilePayload,
+    UpsertBlockPayload,
 };
 use crate::i18n::{Locale, tr, tr_phase};
 use crate::state_helpers::{
@@ -107,6 +108,8 @@ pub fn SettingsPage(
     let load_seq = RwSignal::new(0_u64);
     let pending_deleted_thresholds = RwSignal::new(HashSet::<String>::new());
     let pending_revoked_tokens = RwSignal::new(HashSet::<String>::new());
+    let notes = RwSignal::new(Vec::<AthleteNoteRecord>::new());
+    let pending_archived_notes = RwSignal::new(HashSet::<String>::new());
 
     Effect::new(move |_| {
         let _t = refresh_tick.get();
@@ -191,6 +194,20 @@ pub fn SettingsPage(
                 let _ = tokens.try_set(
                     tks.into_iter()
                         .filter(|t| !blocked.contains(&t.token_hash))
+                        .collect(),
+                );
+            }
+        });
+        spawn_local(async move {
+            if let Ok(n) = get_notes().await
+                && load_seq.try_get_untracked() == Some(seq)
+            {
+                let blocked = pending_archived_notes
+                    .try_get_untracked()
+                    .unwrap_or_default();
+                let _ = notes.try_set(
+                    n.into_iter()
+                        .filter(|note| !blocked.contains(&note.id))
                         .collect(),
                 );
             }
@@ -583,6 +600,75 @@ pub fn SettingsPage(
                     {move || tr(locale.get(), "overview.copy_url")}
                 </button>
             </div>
+        </div>
+
+        <div class="pc-card pc-stack pc-sec">
+            <h2 class="pc-h2">{move || tr(locale.get(), "settings.memory_title")}</h2>
+            <p class="pc-muted" style="margin: 0; font-size: 0.84rem;">
+                {move || tr(locale.get(), "settings.memory_hint")}
+            </p>
+            {move || {
+                let loc = locale.get();
+                let list = notes.get();
+                if list.is_empty() {
+                    return view! {
+                        <p class="pc-muted">{tr(loc, "settings.memory_empty")}</p>
+                    }.into_any();
+                }
+                view! {
+                    <div class="pc-stack">
+                        {list.into_iter().map(|n| {
+                            let nid = n.id.clone();
+                            view! {
+                                <div class="pc-inset pc-between">
+                                    <div>
+                                        <span class="pc-pill" style="margin-right: 0.45rem;">
+                                            {n.category.clone()}
+                                        </span>
+                                        <span>{n.content.clone()}</span>
+                                    </div>
+                                    <button
+                                        class="pc-btn pc-btn-sm"
+                                        on:click=move |_| {
+                                            let nid = nid.clone();
+                                            pending_archived_notes.update(|set| {
+                                                set.insert(nid.clone());
+                                            });
+                                            notes.update(|list| {
+                                                list.retain(|item| item.id != nid);
+                                            });
+                                            spawn_local(async move {
+                                                match archive_note(&nid).await {
+                                                    Ok(()) => {
+                                                        let _ = pending_archived_notes.try_update(|set| {
+                                                            set.remove(&nid);
+                                                        });
+                                                        if pending_archived_notes
+                                                            .try_get_untracked()
+                                                            .is_some_and(|set| set.is_empty())
+                                                        {
+                                                            let _ = refresh_tick.try_update(|tick| *tick += 1);
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = pending_archived_notes.try_update(|set| {
+                                                            set.remove(&nid);
+                                                        });
+                                                        let _ = error_msg.try_set(Some(e));
+                                                        let _ = refresh_tick.try_update(|tick| *tick += 1);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    >
+                                        {tr(loc, "settings.memory_archive")}
+                                    </button>
+                                </div>
+                            }
+                        }).collect_view()}
+                    </div>
+                }.into_any()
+            }}
         </div>
 
         // Thresholds Snapshot

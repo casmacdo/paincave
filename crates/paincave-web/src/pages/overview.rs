@@ -3,23 +3,17 @@
 use chrono::{Datelike, Utc};
 use leptos::prelude::*;
 use paincave_core::physiology::js_round;
-use std::collections::HashSet;
-use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
-use web_sys::HtmlInputElement;
 
-use crate::api::client::{
-    archive_note, browser_origin, copy_to_clipboard, get_biometrics, get_calendar,
-    get_fitness_overview, get_notes, get_rides,
-};
+use crate::api::client::{get_biometrics, get_calendar, get_fitness_overview, get_rides};
 use crate::api::{
-    AthleteNoteRecord, AthleteThreshold, BiometricsDayRow, BiometricsResponse,
-    FitnessOverviewResponse, PlannedSessionRecord, RideRecord,
+    AthleteThreshold, BiometricsDayRow, BiometricsResponse, FitnessOverviewResponse,
+    PlannedSessionRecord, RideRecord,
 };
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::activity_detail_modal::ActivityDetailModal;
 use crate::i18n::{Locale, tr, tr_sport};
-use crate::pages::shared::{launch_workout_on_trainer, parse_and_upload_fit_file};
+use crate::pages::shared::launch_workout_on_trainer;
 use crate::state_helpers::{AppRoute, format_duration_clock, format_pace_per_km};
 
 #[component]
@@ -34,15 +28,11 @@ pub fn OverviewPage(
     let biometrics = RwSignal::new(Option::<BiometricsResponse>::None);
     let upcoming = RwSignal::new(Vec::<PlannedSessionRecord>::new());
     let recent = RwSignal::new(Vec::<RideRecord>::new());
-    let notes = RwSignal::new(Vec::<AthleteNoteRecord>::new());
     let selected_ride_uuid = RwSignal::new(Option::<String>::None);
     let hovered_bio_day = RwSignal::new(Option::<BiometricsDayRow>::None);
-    let busy_msg = RwSignal::new(Option::<String>::None);
     let error_msg = RwSignal::new(Option::<String>::None);
-    let copied_mcp = RwSignal::new(false);
     let refresh_tick = RwSignal::new(0_u32);
     let load_seq = RwSignal::new(0_u64);
-    let pending_archived_notes = RwSignal::new(HashSet::<String>::new());
     let today = Utc::now().date_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let today_s_effect = today_s.clone();
@@ -84,50 +74,7 @@ pub fn OverviewPage(
                 let _ = recent.try_set(r);
             }
         });
-        spawn_local(async move {
-            if let Ok(n) = get_notes().await
-                && load_seq.try_get_untracked() == Some(seq)
-            {
-                let blocked = pending_archived_notes
-                    .try_get_untracked()
-                    .unwrap_or_default();
-                let _ = notes.try_set(
-                    n.into_iter()
-                        .filter(|note| !blocked.contains(&note.id))
-                        .collect(),
-                );
-            }
-        });
     });
-
-    let on_upload_fit = move |ev: web_sys::Event| {
-        let Some(target) = ev.target() else { return };
-        let Ok(input) = target.dyn_into::<HtmlInputElement>() else {
-            return;
-        };
-        let Some(files) = input.files() else { return };
-        let Some(file) = files.get(0) else { return };
-        input.set_value("");
-        let th = latest_thresholds.get_untracked();
-        let loc_now = locale.get_untracked();
-        busy_msg.set(Some(tr(loc_now, "overview.uploading").to_owned()));
-        error_msg.set(None);
-        spawn_local(async move {
-            match parse_and_upload_fit_file(&file, th.as_ref()).await {
-                Ok(uuid) => {
-                    let _ = busy_msg.try_set(Some(format!(
-                        "{} ({uuid})",
-                        tr(loc_now, "overview.uploaded")
-                    )));
-                    let _ = refresh_tick.try_update(|v| *v += 1);
-                }
-                Err(err) => {
-                    let _ = busy_msg.try_set(None);
-                    let _ = error_msg.try_set(Some(err));
-                }
-            }
-        });
-    };
 
     let train_now = move |_| {
         let loc_now = locale.get_untracked();
@@ -161,28 +108,9 @@ pub fn OverviewPage(
         }
     };
 
-    let mcp_url = move || format!("{}/mcp", browser_origin());
-
     view! {
         <div class="pc-dashboard">
-            <div class="pc-page-header pc-dashboard-header">
-                <div>
-                    <h1 class="pc-h1">{move || tr(locale.get(), "overview.dashboard_title")}</h1>
-                    <p class="pc-subtitle">{move || tr(locale.get(), "overview.dashboard_subtitle")}</p>
-                </div>
-                <label class="pc-btn pc-btn-secondary">
-                    {move || tr(locale.get(), "trends.upload_fit")}
-                    <input
-                        type="file"
-                        accept=".fit,.FIT,.zip"
-                        style="display: none;"
-                        on:change=on_upload_fit
-                    />
-                </label>
-            </div>
-
             {move || error_msg.get().map(|e| view! { <div class="pc-alert pc-alert-error">{e}</div> })}
-            {move || busy_msg.get().map(|m| view! { <div class="pc-alert pc-alert-ok">{m}</div> })}
 
             <div class="pc-dashboard-hero pc-card">
                 <div class="pc-dashboard-today">
@@ -245,6 +173,13 @@ pub fn OverviewPage(
                     >
                         <span class="pc-action-title">{move || tr(locale.get(), "overview.open_calendar")}</span>
                         <span class="pc-action-hint">{move || tr(locale.get(), "overview.open_calendar_hint")}</span>
+                    </button>
+                    <button
+                        class="pc-action-card"
+                        on:click=move |_| on_navigate.run(AppRoute::Workouts)
+                    >
+                        <span class="pc-action-title">{move || tr(locale.get(), "nav.workouts")}</span>
+                        <span class="pc-action-hint">{move || tr(locale.get(), "overview.open_workouts_hint")}</span>
                     </button>
                 </div>
             </div>
@@ -553,98 +488,6 @@ pub fn OverviewPage(
                 </div>
             </div>
 
-            <div class="pc-dashboard-footer-grid">
-                <div class="pc-card pc-dashboard-section">
-                    <h2 class="pc-h2">{move || tr(locale.get(), "overview.memory_section")}</h2>
-                    {move || {
-                        let loc = locale.get();
-                        let list = notes.get();
-                        if list.is_empty() {
-                            return view! { <p class="pc-muted">{tr(loc, "overview.no_memory")}</p> }.into_any();
-                        }
-                        view! {
-                            <div class="pc-stack">
-                                {list.into_iter().take(2).map(|n| {
-                                    let nid = n.id.clone();
-                                    view! {
-                                        <div class="pc-dashboard-memory-row">
-                                            <div>
-                                                <span class="pc-pill" style="margin-right: 0.4rem;">{n.category.clone()}</span>
-                                                <span>{n.content.clone()}</span>
-                                            </div>
-                                            <button
-                                                class="pc-btn pc-btn-sm pc-btn-secondary"
-                                                on:click=move |_| {
-                                                    let nid = nid.clone();
-                                                    pending_archived_notes.update(|set| {
-                                                        set.insert(nid.clone());
-                                                    });
-                                                    notes.update(|list| list.retain(|item| item.id != nid));
-                                                    spawn_local(async move {
-                                                        match archive_note(&nid).await {
-                                                            Ok(()) => {
-                                                                let _ = pending_archived_notes.try_update(|set| {
-                                                                    set.remove(&nid);
-                                                                });
-                                                                if pending_archived_notes.try_get_untracked().is_some_and(|s| s.is_empty()) {
-                                                                    let _ = refresh_tick.try_update(|v| *v += 1);
-                                                                }
-                                                            }
-                                                            Err(e) => {
-                                                                let _ = pending_archived_notes.try_update(|set| {
-                                                                    set.remove(&nid);
-                                                                });
-                                                                let _ = error_msg.try_set(Some(e));
-                                                                let _ = refresh_tick.try_update(|v| *v += 1);
-                                                            }
-                                                        }
-                                                    });
-                                                }
-                                            >
-                                                {tr(loc, "overview.archive")}
-                                            </button>
-                                        </div>
-                                    }
-                                }).collect_view()}
-                            </div>
-                        }.into_any()
-                    }}
-                </div>
-
-                <div class="pc-card pc-dashboard-section">
-                    <h2 class="pc-h2">{move || tr(locale.get(), "overview.mcp_section")}</h2>
-                    <p class="pc-muted pc-dashboard-copy">{move || tr(locale.get(), "overview.mcp_hint")}</p>
-                    <div class="pc-code-block">{mcp_url}</div>
-                    <div class="pc-row">
-                        <button
-                            class="pc-btn pc-btn-primary"
-                            on:click=move |_| {
-                                let u = mcp_url();
-                                spawn_local(async move {
-                                    if copy_to_clipboard(&u).await.is_ok() {
-                                        let _ = copied_mcp.try_set(true);
-                                    }
-                                });
-                            }
-                        >
-                            {move || {
-                                let loc = locale.get();
-                                if copied_mcp.get() {
-                                    tr(loc, "overview.copied")
-                                } else {
-                                    tr(loc, "overview.copy_url")
-                                }
-                            }}
-                        </button>
-                        <button
-                            class="pc-btn pc-btn-secondary"
-                            on:click=move |_| on_navigate.run(AppRoute::Settings)
-                        >
-                            {move || tr(locale.get(), "overview.go_settings")}
-                        </button>
-                    </div>
-                </div>
-            </div>
         </div>
 
         {move || selected_ride_uuid.get().map(|uuid| {
