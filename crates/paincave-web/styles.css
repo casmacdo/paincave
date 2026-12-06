@@ -60,86 +60,16 @@ button {
 
 .pc-shell {
   min-height: 100vh;
+  position: relative;
   display: flex;
   flex-direction: column;
 }
 
-.pc-topbar {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  background-color: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
-  border-bottom: 1px solid var(--pc-border);
-  padding: 0.55rem 1.25rem;
-}
-
-.pc-topbar-inner {
-  max-width: 1380px;
-  margin: 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-}
-
-.pc-logo-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-  background: transparent;
-  border: none;
-  padding: 0.25rem 0.4rem;
-  border-radius: 0.5rem;
-  font-weight: 700;
-  font-size: 1.05rem;
-  color: var(--pc-text);
-}
-
-.pc-logo-btn.active {
-  background: var(--pc-inset);
-  color: var(--pc-accent);
-}
-
-.pc-logo-btn.active .pc-logo-dot {
-  box-shadow: 0 0 0 3px rgba(47, 118, 87, 0.12);
-}
-
-.pc-logo-dot {
-  width: 0.7rem;
-  height: 0.7rem;
-  border-radius: 999px;
-  background: var(--pc-accent);
-}
-
-.pc-nav {
-  display: flex;
-  align-items: center;
-  gap: 0.35rem;
-  flex-wrap: wrap;
-}
-
-.pc-nav-btn {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--pc-text-secondary);
-  padding: 0.45rem 0.82rem;
-  border-radius: 0.65rem;
-  font-size: 0.875rem;
-  font-weight: 600;
-  transition: background-color 140ms ease, color 140ms ease;
-}
-
-.pc-nav-btn:hover {
-  background: var(--pc-inset);
-  color: var(--pc-text);
-}
-
-.pc-nav-btn.active {
-  background: var(--pc-accent);
-  color: #ffffff;
+.pc-utilities {
+  position: absolute;
+  top: 0.75rem;
+  right: 1.25rem;
+  z-index: 40;
 }
 
 .pc-profile-menu {
@@ -219,7 +149,7 @@ button {
   max-width: 1380px;
   width: 100%;
   margin: 0 auto;
-  padding: 1.25rem;
+  padding: 3.25rem 1.25rem 1.25rem;
   flex: 1;
 }
 
@@ -1391,34 +1321,6 @@ button {
   font-size: 0.92rem;
 }
 
-.pc-workouts-today {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-  gap: 1rem;
-  margin-bottom: 1rem;
-  background: linear-gradient(135deg, rgba(47, 118, 87, 0.07), rgba(255, 255, 255, 0));
-}
-
-.pc-workouts-today-copy {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0.18rem;
-}
-
-.pc-workouts-today-title {
-  display: block;
-  margin: 0;
-  font-size: 1.08rem;
-  font-weight: 700;
-  letter-spacing: -0.01em;
-}
-
-.pc-workouts-today-copy .pc-subtitle {
-  margin: 0.15rem 0 0;
-}
-
 .pc-workouts-controls {
   padding: 0.8rem 1rem;
 }
@@ -1595,28 +1497,8 @@ button {
 }
 
 @media (max-width: 980px) {
-  .pc-topbar-inner {
-    align-items: center;
-  }
-
-  .pc-nav {
-    width: 100%;
-    order: 2;
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    padding-top: 0.15rem;
-  }
-
-  .pc-nav::-webkit-scrollbar {
-    display: none;
-  }
-
-  .pc-nav-btn {
-    white-space: nowrap;
-  }
-
   .pc-main {
-    padding: 1rem;
+    padding: 3rem 1rem 1rem;
   }
 
   .pc-trainer-quick-start {
@@ -1633,24 +1515,13 @@ button {
 }
 
 @media (max-width: 640px) {
-  .pc-topbar {
-    padding-inline: 0.75rem;
-  }
-
-  .pc-topbar-inner {
-    gap: 0.45rem;
+  .pc-utilities {
+    top: 0.55rem;
+    right: 0.75rem;
   }
 
   .pc-main {
-    padding: 0.75rem;
-  }
-
-  .pc-workouts-today {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .pc-workouts-today > .pc-btn {
-    width: 100%;
+    padding: 2.75rem 0.75rem 0.75rem;
   }
 
   .pc-workouts-controls > .pc-between {
@@ -2177,20 +2048,6 @@ button {
 }
 
 @media (max-width: 640px) {
-  .pc-topbar-inner {
-    position: relative;
-  }
-
-  .pc-topbar-inner > .pc-row:last-child {
-    position: absolute;
-    top: 0.55rem;
-    right: 0.75rem;
-  }
-
-  .pc-topbar-inner > .pc-row:last-child .pc-pill {
-    display: none;
-  }
-
   .pc-profile-name {
     display: none;
   }

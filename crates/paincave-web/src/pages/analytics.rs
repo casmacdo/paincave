@@ -158,6 +158,13 @@ pub fn AnalyticsPage(
                 <h1 class="pc-h1">{move || tr(locale.get(), "trends.title")}</h1>
             </div>
             <div class="pc-row">
+                <button
+                    type="button"
+                    class="pc-btn pc-btn-sm pc-btn-secondary"
+                    on:click=move |_| on_navigate.run(AppRoute::Overview)
+                >
+                    {move || tr(locale.get(), "nav.back_to_overview")}
+                </button>
                 {[30_u32, 42, 90, 180, 365].into_iter().map(|d| {
                     view! {
                         <button

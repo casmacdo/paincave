@@ -13,12 +13,11 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::client::{
-    create_workout, delete_workout, get_calendar, get_workout, get_workouts, schedule_session,
-    update_workout,
+    create_workout, delete_workout, get_workout, get_workouts, schedule_session, update_workout,
 };
 use crate::api::{
-    AthleteThreshold, PlannedSessionRecord, ScheduleSessionPayload, WorkoutRecord,
-    workout_export_erg_url, workout_export_fit_url, workout_export_zwo_url,
+    AthleteThreshold, ScheduleSessionPayload, WorkoutRecord, workout_export_erg_url,
+    workout_export_fit_url, workout_export_zwo_url,
 };
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::live_workout_chart::LiveWorkoutChart;
@@ -612,7 +611,6 @@ pub fn WorkoutsPage(
     on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
     let workouts = RwSignal::new(Vec::<WorkoutRecord>::new());
-    let today_session = RwSignal::new(Option::<PlannedSessionRecord>::None);
     let sport_filter = RwSignal::new("all".to_owned());
     let category_filter = RwSignal::new("all".to_owned());
     let duration_filter = RwSignal::new(DurationFilter::All);
@@ -664,19 +662,6 @@ pub fn WorkoutsPage(
                         let _ = error_msg.try_set(Some(e));
                     }
                 }
-            }
-        });
-    });
-
-    Effect::new(move |_| {
-        let today = Utc::now().format("%Y-%m-%d").to_string();
-        spawn_local(async move {
-            if let Ok(cal) = get_calendar(&today, &today).await {
-                let planned = cal
-                    .planned_sessions
-                    .into_iter()
-                    .find(|session| session.status == "planned");
-                let _ = today_session.try_set(planned);
             }
         });
     });
@@ -920,6 +905,13 @@ pub fn WorkoutsPage(
                 <p class="pc-subtitle">{move || tr(locale.get(), "workouts.subtitle")}</p>
             </div>
             <div class="pc-row">
+                <button
+                    type="button"
+                    class="pc-btn pc-btn-sm pc-btn-secondary"
+                    on:click=move |_| on_navigate.run(AppRoute::Overview)
+                >
+                    {move || tr(locale.get(), "nav.back_to_overview")}
+                </button>
                 <label class="pc-btn">
                     {move || tr(locale.get(), "workouts.import_btn")}
                     <input
@@ -944,63 +936,6 @@ pub fn WorkoutsPage(
                 <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| status_msg.set(None)>"×"</button>
             </div>
         })}
-
-        {move || match today_session.get() {
-            Some(session) => view! {
-                <div class="pc-card pc-workouts-today">
-                    <div class="pc-workouts-today-copy">
-                        <span class="pc-kpi-label">{tr(locale.get(), "common.today")}</span>
-                        <strong class="pc-workouts-today-title">{session.workout_name.clone()}</strong>
-                        {(!session.coach_rationale.is_empty()).then(|| view! {
-                            <p class="pc-subtitle">{session.coach_rationale.clone()}</p>
-                        })}
-                    </div>
-                    {move || {
-                        let sport = session.workout_sport.clone().unwrap_or_else(|| "cycling".to_owned());
-                        let workout_id = session.workout_id.clone();
-                        let session_id = session.id.clone();
-                        if indoor_trainer_enabled.get() && sport == "cycling" {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="pc-btn pc-btn-primary"
-                                    on:click=move |_| {
-                                        let wid = workout_id.clone();
-                                        let sid = session_id.clone();
-                                        let loc_now = locale.get_untracked();
-                                        spawn_local(async move {
-                                            if let Err(e) = launch_workout_on_trainer(wid, Some(sid), loc_now, bridge, on_navigate).await {
-                                                let _ = error_msg.try_set(Some(e));
-                                            }
-                                        });
-                                    }
-                                >
-                                    {tr(locale.get(), "workouts.start_today")}
-                                </button>
-                            }.into_any()
-                        } else {
-                            view! {
-                                <button
-                                    type="button"
-                                    class="pc-btn pc-btn-primary"
-                                    on:click=move |_| on_navigate.run(AppRoute::Calendar)
-                                >
-                                    {tr(locale.get(), "nav.calendar")}
-                                </button>
-                            }.into_any()
-                        }
-                    }}
-                </div>
-            }.into_any(),
-            None => view! {
-                <div class="pc-card pc-workouts-today">
-                    <div class="pc-workouts-today-copy">
-                        <span class="pc-kpi-label">{tr(locale.get(), "common.today")}</span>
-                        <strong class="pc-workouts-today-title">{tr(locale.get(), "workouts.today_empty")}</strong>
-                    </div>
-                </div>
-            }.into_any(),
-        }}
 
         {move || editing_id.get().map(|_| view! {
             <div class="pc-card pc-sec pc-stack">

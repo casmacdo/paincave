@@ -1,4 +1,4 @@
-//! Root Leptos application: auth bootstrap, persistent bridge, auto-reload, hash routing, top nav.
+//! Root Leptos application: auth bootstrap, persistent bridge, auto-reload, hash routing, compact utilities.
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -10,7 +10,7 @@ use crate::api::{AthleteThreshold, AuthState, ProfileResponse};
 use crate::auto_update::start_version_auto_reloader;
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::auth_screen::AuthScreen;
-use crate::i18n::{Locale, load_initial_locale, persist_locale, tr};
+use crate::i18n::{load_initial_locale, tr};
 use crate::pages::analytics::AnalyticsPage;
 use crate::pages::calendar::CalendarPage;
 use crate::pages::measurements::MeasurementsPage;
@@ -140,80 +140,52 @@ pub fn App() -> impl IntoView {
 
             view! {
                 <div class="pc-shell">
-                    <header class="pc-topbar">
-                        <div class="pc-topbar-inner">
-                            <div class="pc-row">
-                                <button
-                                    class=move || if route.get() == AppRoute::Overview { "pc-logo-btn active" } else { "pc-logo-btn" }
-                                    on:click=move |_| navigate.run(AppRoute::Overview)
-                                >
-                                    <span class="pc-logo-dot"></span>
-                                    <span>"PainCave"</span>
-                                </button>
-                            </div>
-
-                            <div class="pc-row">
-                                <button
-                                    class=move || if locale.get() == Locale::FrCa { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
-                                    on:click=move |_| {
-                                        locale.set(Locale::FrCa);
-                                        persist_locale(Locale::FrCa);
-                                    }
-                                >"FR"</button>
-                                <button
-                                    class=move || if locale.get() == Locale::En { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
-                                    on:click=move |_| {
-                                        locale.set(Locale::En);
-                                        persist_locale(Locale::En);
-                                    }
-                                >"EN"</button>
-                                <div class="pc-profile-menu">
+                    <div class="pc-utilities">
+                        <div class="pc-profile-menu">
+                            <button
+                                class="pc-profile-button"
+                                aria-expanded=move || profile_menu_open.get()
+                                on:click=move |_| profile_menu_open.update(|open| *open = !*open)
+                            >
+                                <span class="pc-profile-name">
+                                    {move || {
+                                        let loc = locale.get();
+                                        profile_data
+                                            .get()
+                                            .map(|p| p.profile.display_name)
+                                            .filter(|s| !s.is_empty())
+                                            .or_else(|| auth_state.get().and_then(|s| s.user).map(|u| u.name))
+                                            .unwrap_or_else(|| tr(loc, "common.athlete").to_owned())
+                                    }}
+                                </span>
+                                <span class="pc-profile-chevron">"⌄"</span>
+                            </button>
+                            <Show when=move || profile_menu_open.get()>
+                                <div class="pc-profile-dropdown" role="menu">
                                     <button
-                                        class="pc-profile-button"
-                                        aria-expanded=move || profile_menu_open.get()
-                                        on:click=move |_| profile_menu_open.update(|open| *open = !*open)
+                                        type="button"
+                                        role="menuitem"
+                                        on:click=move |_| navigate.run(AppRoute::Settings)
                                     >
-                                        <span class="pc-profile-name">
-                                            {move || {
-                                                let loc = locale.get();
-                                                profile_data
-                                                    .get()
-                                                    .map(|p| p.profile.display_name)
-                                                    .filter(|s| !s.is_empty())
-                                                    .or_else(|| auth_state.get().and_then(|s| s.user).map(|u| u.name))
-                                                    .unwrap_or_else(|| tr(loc, "common.athlete").to_owned())
-                                            }}
-                                        </span>
-                                        <span class="pc-profile-chevron">"⌄"</span>
+                                        {move || tr(locale.get(), "nav.settings")}
                                     </button>
-                                    <Show when=move || profile_menu_open.get()>
-                                        <div class="pc-profile-dropdown" role="menu">
-                                            <button
-                                                type="button"
-                                                role="menuitem"
-                                                on:click=move |_| navigate.run(AppRoute::Settings)
-                                            >
-                                                {move || tr(locale.get(), "nav.settings")}
-                                            </button>
-                                            <button
-                                                type="button"
-                                                role="menuitem"
-                                                on:click=move |_| {
-                                                    profile_menu_open.set(false);
-                                                    spawn_local(async move {
-                                                        let _ = logout().await;
-                                                        handle_signed_out.run(());
-                                                    });
-                                                }
-                                            >
-                                                {move || tr(locale.get(), "settings.sign_out")}
-                                            </button>
-                                        </div>
-                                    </Show>
+                                    <button
+                                        type="button"
+                                        role="menuitem"
+                                        on:click=move |_| {
+                                            profile_menu_open.set(false);
+                                            spawn_local(async move {
+                                                let _ = logout().await;
+                                                handle_signed_out.run(());
+                                            });
+                                        }
+                                    >
+                                        {move || tr(locale.get(), "settings.sign_out")}
+                                    </button>
                                 </div>
-                            </div>
+                            </Show>
                         </div>
-                    </header>
+                    </div>
 
                     <main class="pc-main">
                         {move || match route.get() {
@@ -262,7 +234,7 @@ pub fn App() -> impl IntoView {
                                 <SettingsPage
                                     locale=locale
                                     on_profile_refresh=refresh_profile
-                                    on_signed_out=handle_signed_out
+                                    on_navigate=navigate
                                 />
                             }.into_any(),
                             AppRoute::TrainerRide | AppRoute::TrainerRoutes | AppRoute::TrainerBridge => view! {

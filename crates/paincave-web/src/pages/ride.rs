@@ -486,6 +486,13 @@ pub fn RidePage(
                     })}
                 </div>
                 <div class="pc-row pc-trainer-header-actions">
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-secondary"
+                        on:click=move |_| on_navigate.run(AppRoute::Overview)
+                    >
+                        {move || tr(locale.get(), "nav.back_to_overview")}
+                    </button>
                     {move || {
                         let loc = locale.get();
                         let state = bridge.snapshot.get().telemetry.as_ref().map(|t| t.state);

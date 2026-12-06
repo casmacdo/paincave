@@ -914,6 +914,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "bridge.pending_uploads" => ("Envois en attente :", "Pending queued uploads:"),
         "settings.title" => ("Réglages et connexions", "Settings & Integrations"),
         "settings.profile_title" => ("Profil d'athlète", "Athlete Profile"),
+        "settings.language" => ("Langue", "Language"),
         "settings.display_name" => ("Nom affiché", "Display Name"),
         "settings.timezone" => ("Fuseau horaire", "Timezone"),
         "settings.units" => ("Unités", "Units"),
