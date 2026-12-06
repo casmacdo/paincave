@@ -26,6 +26,9 @@ const OAUTH_STATE_TTL_SECS: i64 = 600;
 const GOOGLE_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 const GOOGLE_USERINFO_URL: &str = "https://openidconnect.googleapis.com/v1/userinfo";
+const LOCAL_PREVIEW_USER_ID: &str = "local_preview";
+const LOCAL_PREVIEW_EMAIL: &str = "local-preview@localhost";
+const LOCAL_PREVIEW_NAME: &str = "Local Preview";
 
 /// How the caller authenticated on the current request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -673,6 +676,7 @@ pub async fn handle_auth_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
         (HttpMethod::Get, "/api/auth/me") | (HttpMethod::Get, "/api/auth/status") => {
             handle_auth_me(rt, req).await
         }
+        (HttpMethod::Post, "/api/auth/local-preview") => handle_local_preview_login(rt, req).await,
         (HttpMethod::Post, "/api/auth/logout") | (HttpMethod::Post, "/api/auth/sign-out") => {
             handle_logout(rt, req).await
         }
@@ -705,6 +709,7 @@ pub async fn handle_auth_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
 async fn handle_auth_me(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     let secret_opt = resolve_auth_secret(rt);
     let configured = secret_opt.is_some();
+    let local_preview = is_local_preview_available(rt, req);
     let allowed = parse_allowed_user_emails(rt);
     let owner_cnt = rt
         .db_first("SELECT COUNT(*) AS cnt FROM user", &[])
@@ -743,11 +748,141 @@ async fn handle_auth_me(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             "has_owner": has_owner,
             "owner_email_restricted": owner_restricted,
             "allow_registration": allow_registration,
+            "local_preview": local_preview,
             "providers": {
                 "google": is_google_oauth_configured(rt),
             },
         }),
     )
+}
+
+fn is_local_preview_request(rt: &dyn Runtime, req: &AppRequest) -> bool {
+    let development = env_non_empty(rt, "APP_ENV")
+        .unwrap_or_else(|| "development".to_owned())
+        .eq_ignore_ascii_case("development");
+    if !development {
+        return false;
+    }
+    let Some(url) = req.parsed_url() else {
+        return false;
+    };
+    matches!(
+        url.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("::1")
+    )
+}
+
+fn is_local_preview_available(rt: &dyn Runtime, req: &AppRequest) -> bool {
+    is_local_preview_request(rt, req) && resolve_auth_secret(rt).is_some()
+}
+
+async fn handle_local_preview_login(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
+    if !is_local_preview_request(rt, req) {
+        return AppResponse::error(
+            403,
+            "Local preview sign-in is only available from a local development server",
+        );
+    }
+    let Some(secret) = resolve_auth_secret(rt) else {
+        return AppResponse::error(503, "Authentication secret is not configured");
+    };
+
+    let now = now_iso_utc(rt);
+    let existing = rt
+        .db_first(
+            "SELECT id, name, email, image FROM user ORDER BY createdAt ASC, id ASC LIMIT 1",
+            &[],
+        )
+        .await;
+
+    let (user_id, name, email) = match existing {
+        Ok(Some(row)) => (
+            row_opt_str(&row, "id").unwrap_or_default(),
+            row_opt_str(&row, "name").unwrap_or_else(|| LOCAL_PREVIEW_NAME.to_owned()),
+            row_opt_str(&row, "email").unwrap_or_else(|| LOCAL_PREVIEW_EMAIL.to_owned()),
+        ),
+        Ok(None) => {
+            if let Err(e) = rt
+                .db_run(
+                    "INSERT INTO user (id, name, email, emailVerified, image, createdAt, updatedAt)
+                     VALUES (?, ?, ?, 1, NULL, ?, ?)",
+                    &[
+                        SqlVal::from(LOCAL_PREVIEW_USER_ID),
+                        SqlVal::from(LOCAL_PREVIEW_NAME),
+                        SqlVal::from(LOCAL_PREVIEW_EMAIL),
+                        SqlVal::from(now.as_str()),
+                        SqlVal::from(now.as_str()),
+                    ],
+                )
+                .await
+            {
+                return AppResponse::error(500, e);
+            }
+            (
+                LOCAL_PREVIEW_USER_ID.to_owned(),
+                LOCAL_PREVIEW_NAME.to_owned(),
+                LOCAL_PREVIEW_EMAIL.to_owned(),
+            )
+        }
+        Err(e) => return AppResponse::error(500, e),
+    };
+
+    if user_id.is_empty() {
+        return AppResponse::error(500, "Could not resolve local preview user");
+    }
+    if let Err(e) = ensure_athlete_profile(rt, &user_id, &name, true).await {
+        return AppResponse::error(500, e);
+    }
+    if let Err(e) = adopt_default_owner_rows(rt, &user_id).await {
+        return AppResponse::error(500, e);
+    }
+
+    let session_id = paincave_core::crypto::generate_uuid_v4();
+    let session_token = paincave_core::crypto::generate_secure_token_hex(24);
+    let expires_at = format_iso_utc(rt.now_utc() + chrono::Duration::seconds(SESSION_TTL_SECS));
+    if let Err(e) = rt
+        .db_run(
+            "INSERT INTO session (id, expiresAt, token, createdAt, updatedAt, userId)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                SqlVal::from(session_id),
+                SqlVal::from(expires_at),
+                SqlVal::from(session_token.as_str()),
+                SqlVal::from(now.as_str()),
+                SqlVal::from(now.as_str()),
+                SqlVal::from(user_id.as_str()),
+            ],
+        )
+        .await
+    {
+        return AppResponse::error(500, e);
+    }
+
+    let signed_cookie_val = pct_encode(&sign_session_cookie_value(&session_token, &secret));
+    let is_https = is_https_request(rt, req);
+    let cookie_name = if is_https {
+        SESSION_COOKIE_HTTPS
+    } else {
+        SESSION_COOKIE_HTTP
+    };
+    let secure_attr = if is_https { "; Secure" } else { "" };
+    let set_cookie = format!(
+        "{cookie_name}={signed_cookie_val}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_TTL_SECS}{secure_attr}"
+    );
+
+    AppResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "authenticated": true,
+            "user": {
+                "id": user_id,
+                "name": name,
+                "email": email,
+            },
+        }),
+    )
+    .append_header("Set-Cookie", set_cookie)
 }
 
 async fn handle_get_session(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {

@@ -36,7 +36,7 @@ pub enum HrvMeasurementPhase {
     InsufficientData,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HrvMeasurementStatus {
     #[serde(default)]
     pub phase: HrvMeasurementPhase,
@@ -50,6 +50,57 @@ pub struct HrvMeasurementStatus {
     pub rmssd_ms: Option<u32>,
     #[serde(default)]
     pub average_hr_bpm: Option<u8>,
+    #[serde(default)]
+    pub recent_hr_bpm: Vec<u8>,
+    #[serde(default)]
+    pub recent_rr_ms: Vec<u16>,
+    #[serde(default)]
+    pub recent_ecg_uv: Vec<i32>,
+    #[serde(default)]
+    pub ecg_available: bool,
+    #[serde(default)]
+    pub ecg_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveStreamKind {
+    HeartRate,
+    RrIntervals,
+    Ecg,
+    Accelerometer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PolarAccelerometerSample {
+    #[serde(default)]
+    pub x_mg: i16,
+    #[serde(default)]
+    pub y_mg: i16,
+    #[serde(default)]
+    pub z_mg: i16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LiveStreamStatus {
+    #[serde(default)]
+    pub hr_running: bool,
+    #[serde(default)]
+    pub rr_running: bool,
+    #[serde(default)]
+    pub ecg_running: bool,
+    #[serde(default)]
+    pub acc_running: bool,
+    #[serde(default)]
+    pub battery_pct: Option<u8>,
+    #[serde(default)]
+    pub recent_hr_bpm: Vec<u8>,
+    #[serde(default)]
+    pub recent_rr_ms: Vec<u16>,
+    #[serde(default)]
+    pub recent_ecg_uv: Vec<i32>,
+    #[serde(default)]
+    pub recent_acc: Vec<PolarAccelerometerSample>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +259,12 @@ pub enum BridgeCommand {
         duration_s: u32,
     },
     CancelHrvMeasurement,
+    StartLiveStreams {
+        streams: Vec<LiveStreamKind>,
+    },
+    StopLiveStreams {
+        streams: Vec<LiveStreamKind>,
+    },
     LoadWorkout {
         #[serde(default)]
         workout_id: Option<String>,
@@ -407,6 +464,17 @@ impl BridgeCommand {
                     return Err("cadence_zero_seconds must be within 1..=60".to_string());
                 }
             }
+            Self::StartLiveStreams { streams } | Self::StopLiveStreams { streams } => {
+                if streams.is_empty() || streams.len() > 4 {
+                    return Err("streams must contain 1..=4 entries".to_string());
+                }
+                let mut unique = std::collections::HashSet::new();
+                for stream in streams {
+                    if !unique.insert(*stream) {
+                        return Err("streams cannot contain duplicates".to_string());
+                    }
+                }
+            }
             Self::StartHrvMeasurement { duration_s } => {
                 if !(60..=900).contains(duration_s) {
                     return Err("duration_s must be within 60..=900".to_string());
@@ -466,6 +534,8 @@ pub struct SensorStatus {
     pub transport: String,
     #[serde(default)]
     pub hrv: HrvMeasurementStatus,
+    #[serde(default)]
+    pub live_stream: LiveStreamStatus,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -957,5 +1027,28 @@ mod tests {
                 .is_err()
         );
         assert!(BridgeCommand::CancelHrvMeasurement.validate().is_ok());
+    }
+
+    #[test]
+    fn live_stream_commands_validate_unique_supported_streams() {
+        assert!(
+            BridgeCommand::StartLiveStreams {
+                streams: vec![
+                    LiveStreamKind::HeartRate,
+                    LiveStreamKind::RrIntervals,
+                    LiveStreamKind::Ecg,
+                    LiveStreamKind::Accelerometer,
+                ],
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            BridgeCommand::StopLiveStreams {
+                streams: vec![LiveStreamKind::Ecg, LiveStreamKind::Ecg],
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

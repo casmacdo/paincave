@@ -427,7 +427,7 @@ pub fn RidePage(
             class=move || if fullscreen_hud.get() { "pc-fullscreen-hud pc-stack" } else { "pc-stack" }
         >
             // Header + Sensor Status Strip
-            <div class="pc-card pc-between" style="flex-wrap: wrap; gap: 0.6rem;">
+            <div class="pc-card pc-between pc-trainer-status" style="gap: 0.6rem;">
                 <div>
                     <div class="pc-row" style="flex-wrap: wrap;">
                         <strong style="font-size: 1.15rem;">
@@ -479,7 +479,49 @@ pub fn RidePage(
                         </div>
                     })}
                 </div>
-                <div class="pc-row" style="flex-wrap: wrap;">
+                <div class="pc-row pc-trainer-header-actions">
+                    {move || {
+                        let loc = locale.get();
+                        let state = bridge.snapshot.get().telemetry.as_ref().map(|t| t.state);
+                        match state {
+                            Some(WorkoutExecutionState::Running) => view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-sm pc-btn-primary"
+                                    on:click=move |_| { bridge.send(BridgeCommand::Pause); }
+                                >
+                                    {tr(loc, "ride.pause_btn")}
+                                </button>
+                            }.into_any(),
+                            Some(WorkoutExecutionState::Paused | WorkoutExecutionState::AutoPaused) => view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-sm pc-btn-primary"
+                                    on:click=move |_| { bridge.send(BridgeCommand::Resume); }
+                                >
+                                    {tr(loc, "ride.resume_btn")}
+                                </button>
+                            }.into_any(),
+                            Some(WorkoutExecutionState::Completed) => view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-sm pc-btn-primary"
+                                    on:click=move |_| open_finish_modal()
+                                >
+                                    {tr(loc, "ride.stop_save_btn")}
+                                </button>
+                            }.into_any(),
+                            _ => view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-sm pc-btn-primary"
+                                    on:click=move |_| { bridge.send(BridgeCommand::Start); }
+                                >
+                                    {tr(loc, "ride.start_btn")}
+                                </button>
+                            }.into_any(),
+                        }
+                    }}
                     <button
                         type="button"
                         class=move || {
@@ -539,31 +581,39 @@ pub fn RidePage(
                             }
                         }}
                     </button>
-                    <button class="pc-btn pc-btn-sm" on:click=move |_| { bridge.send(BridgeCommand::ScanSensors); }>
-                        {move || tr(locale.get(), "ride.scan_sensors")}
-                    </button>
-                    <button
-                        class=move || if audio_enabled.get() { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
-                        on:click=move |_| audio_enabled.update(|v| *v = !*v)
-                    >
-                        {move || {
-                            let loc = locale.get();
-                            if audio_enabled.get() { tr(loc, "ride.audio_on") } else { tr(loc, "ride.audio_muted") }
-                        }}
-                    </button>
-                    <button
-                        class="pc-btn pc-btn-sm"
-                        on:click=move |_| {
-                            let next = !fullscreen_hud.get();
-                            fullscreen_hud.set(next);
-                            toggle_fullscreen_and_wakelock(next);
-                        }
-                    >
-                        {move || {
-                            let loc = locale.get();
-                            if fullscreen_hud.get() { tr(loc, "ride.exit_fullscreen") } else { tr(loc, "ride.fullscreen") }
-                        }}
-                    </button>
+                    <details class="pc-ride-tools">
+                        <summary class="pc-btn pc-btn-sm">{move || tr(locale.get(), "ride.tools")}</summary>
+                        <div class="pc-ride-tools-content">
+                            <button
+                                class="pc-btn pc-btn-sm"
+                                on:click=move |_| { bridge.send(BridgeCommand::ScanSensors); }
+                            >
+                                {move || tr(locale.get(), "ride.scan_sensors")}
+                            </button>
+                            <button
+                                class=move || if audio_enabled.get() { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                                on:click=move |_| audio_enabled.update(|v| *v = !*v)
+                            >
+                                {move || {
+                                    let loc = locale.get();
+                                    if audio_enabled.get() { tr(loc, "ride.audio_on") } else { tr(loc, "ride.audio_muted") }
+                                }}
+                            </button>
+                            <button
+                                class="pc-btn pc-btn-sm"
+                                on:click=move |_| {
+                                    let next = !fullscreen_hud.get();
+                                    fullscreen_hud.set(next);
+                                    toggle_fullscreen_and_wakelock(next);
+                                }
+                            >
+                                {move || {
+                                    let loc = locale.get();
+                                    if fullscreen_hud.get() { tr(loc, "ride.exit_fullscreen") } else { tr(loc, "ride.fullscreen") }
+                                }}
+                            </button>
+                        </div>
+                    </details>
                 </div>
             </div>
 
@@ -745,7 +795,7 @@ pub fn RidePage(
                 let snap = bridge.snapshot.get();
                 !fullscreen_hud.get() && !snap.has_active_ride()
             }>
-                <div class="pc-card pc-row" style="justify-content: space-between; gap: 0.65rem; flex-wrap: wrap;">
+                <div class="pc-card pc-row pc-trainer-quick-start" style="justify-content: space-between; gap: 0.65rem; flex-wrap: wrap;">
                     <div class="pc-row" style="flex-wrap: wrap;">
                         <strong style="font-size: 0.86rem;">{move || tr(locale.get(), "ride.quick_load_title")}</strong>
                         {move || today_session.get().map(|sess| {
@@ -1134,7 +1184,7 @@ pub fn RidePage(
             </div>
 
             // Workout Transport, Segmented Mode Switcher (ERG/SIM/RES) & Manual Controls
-            <div class="pc-card pc-stack">
+            <div class="pc-card pc-stack pc-trainer-controls">
                 {move || {
                     let loc = locale.get();
                     let snap = bridge.snapshot.get();

@@ -125,6 +125,7 @@ pub struct AuthState {
     pub has_owner: Option<bool>,
     pub owner_email_restricted: Option<bool>,
     pub allow_registration: Option<bool>,
+    pub local_preview: Option<bool>,
     pub providers: Option<AuthProvidersInfo>,
 }
 
@@ -1008,6 +1009,11 @@ pub mod client {
         .map_err(|e| e.to_string())?;
         let res: Resp = request_json("/api/auth/sign-in/social", "POST", Some(payload)).await?;
         Ok(res.url)
+    }
+
+    pub async fn start_local_preview_sign_in() -> Result<(), String> {
+        let _: OkResponse = request_json("/api/auth/local-preview", "POST", None).await?;
+        Ok(())
     }
 
     pub async fn logout() -> Result<(), String> {

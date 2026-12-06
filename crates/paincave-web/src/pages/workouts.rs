@@ -12,11 +12,11 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::client::{
-    create_workout, delete_workout, get_workouts, schedule_session, update_workout,
+    create_workout, delete_workout, get_calendar, get_workouts, schedule_session, update_workout,
 };
 use crate::api::{
-    AthleteThreshold, ScheduleSessionPayload, WorkoutRecord, workout_export_erg_url,
-    workout_export_fit_url, workout_export_zwo_url,
+    AthleteThreshold, PlannedSessionRecord, ScheduleSessionPayload, WorkoutRecord,
+    workout_export_erg_url, workout_export_fit_url, workout_export_zwo_url,
 };
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::live_workout_chart::LiveWorkoutChart;
@@ -134,6 +134,8 @@ pub fn WorkoutsPage(
     on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
     let workouts = RwSignal::new(Vec::<WorkoutRecord>::new());
+    let today_session = RwSignal::new(Option::<PlannedSessionRecord>::None);
+    let create_panel_open = RwSignal::new(false);
     let sport_filter = RwSignal::new("all".to_owned());
     let category_filter = RwSignal::new("all".to_owned());
     let duration_filter = RwSignal::new(DurationFilter::All);
@@ -194,6 +196,19 @@ pub fn WorkoutsPage(
                         let _ = error_msg.try_set(Some(e));
                     }
                 }
+            }
+        });
+    });
+
+    Effect::new(move |_| {
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        spawn_local(async move {
+            if let Ok(cal) = get_calendar(&today, &today).await {
+                let planned = cal
+                    .planned_sessions
+                    .into_iter()
+                    .find(|session| session.status == "planned");
+                let _ = today_session.try_set(planned);
             }
         });
     });
@@ -300,6 +315,7 @@ pub fn WorkoutsPage(
                         tr(loc_now, "workouts.saved"),
                         created.workout.name
                     )));
+                    let _ = create_panel_open.try_set(false);
                     let _ = refresh_tick.try_update(|v| *v += 1);
                 }
                 Err(e) => {
@@ -379,6 +395,7 @@ pub fn WorkoutsPage(
                             }
                         });
                     }
+                    let _ = create_panel_open.try_set(false);
                     let _ = editing_id.try_set(None);
                     let _ = editing_original_name.try_set(String::new());
                     let _ = editing_description.try_set(String::new());
@@ -402,12 +419,25 @@ pub fn WorkoutsPage(
     };
 
     view! {
-        <div class="pc-page-header">
+        <div class="pc-page-header pc-workouts-header">
             <div>
                 <h1 class="pc-h1">{move || tr(locale.get(), "workouts.title")}</h1>
+                <p class="pc-subtitle">{move || tr(locale.get(), "workouts.subtitle")}</p>
             </div>
             <div class="pc-row">
-                <label class="pc-btn pc-btn-primary">
+                <button
+                    type="button"
+                    class="pc-btn pc-btn-primary"
+                    on:click=move |_| {
+                        create_panel_open.update(|open| *open = !*open);
+                        if create_panel_open.get_untracked() {
+                            editing_id.set(None);
+                        }
+                    }
+                >
+                    {move || tr(locale.get(), "workouts.create_new")}
+                </button>
+                <label class="pc-btn">
                     {move || tr(locale.get(), "workouts.import_btn")}
                     <input
                         type="file"
@@ -432,6 +462,70 @@ pub fn WorkoutsPage(
             </div>
         })}
 
+        {move || match today_session.get() {
+            Some(session) => view! {
+                <div class="pc-card pc-workouts-today">
+                    <div class="pc-workouts-today-copy">
+                        <span class="pc-kpi-label">{tr(locale.get(), "common.today")}</span>
+                        <strong class="pc-workouts-today-title">{session.workout_name.clone()}</strong>
+                        {(!session.coach_rationale.is_empty()).then(|| view! {
+                            <p class="pc-subtitle">{session.coach_rationale.clone()}</p>
+                        })}
+                    </div>
+                    {move || {
+                        let sport = session.workout_sport.clone().unwrap_or_else(|| "cycling".to_owned());
+                        let workout_id = session.workout_id.clone();
+                        let session_id = session.id.clone();
+                        if indoor_trainer_enabled.get() && sport == "cycling" {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-primary"
+                                    on:click=move |_| {
+                                        let wid = workout_id.clone();
+                                        let sid = session_id.clone();
+                                        let loc_now = locale.get_untracked();
+                                        spawn_local(async move {
+                                            if let Err(e) = launch_workout_on_trainer(wid, Some(sid), loc_now, bridge, on_navigate).await {
+                                                let _ = error_msg.try_set(Some(e));
+                                            }
+                                        });
+                                    }
+                                >
+                                    {tr(locale.get(), "workouts.start_today")}
+                                </button>
+                            }.into_any()
+                        } else {
+                            view! {
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-primary"
+                                    on:click=move |_| on_navigate.run(AppRoute::Calendar)
+                                >
+                                    {tr(locale.get(), "nav.calendar")}
+                                </button>
+                            }.into_any()
+                        }
+                    }}
+                </div>
+            }.into_any(),
+            None => view! {
+                <div class="pc-card pc-workouts-today">
+                    <div class="pc-workouts-today-copy">
+                        <span class="pc-kpi-label">{tr(locale.get(), "common.today")}</span>
+                        <strong class="pc-workouts-today-title">{tr(locale.get(), "workouts.today_empty")}</strong>
+                    </div>
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-primary"
+                        on:click=move |_| create_panel_open.update(|open| *open = !*open)
+                    >
+                        {tr(locale.get(), "workouts.create_new")}
+                    </button>
+                </div>
+            }.into_any(),
+        }}
+
         {move || editing_id.get().map(|_| view! {
             <div class="pc-card pc-sec pc-stack">
                 <div class="pc-between">
@@ -441,6 +535,7 @@ pub fn WorkoutsPage(
                         class="pc-btn pc-btn-sm"
                         disabled=move || saving_edit.get()
                         on:click=move |_| {
+                            create_panel_open.set(false);
                             editing_id.set(None);
                             editing_original_name.set(String::new());
                             editing_description.set(String::new());
@@ -488,8 +583,8 @@ pub fn WorkoutsPage(
             </div>
         })}
 
-        // Filter & Quick Cycling Builder with Templates & Live Preview
-        <div class="pc-card pc-sec pc-stack">
+        // Library toolbar
+        <div class="pc-card pc-sec pc-stack pc-workouts-controls">
             <div class="pc-between">
                 <div class="pc-row">
                     {[
@@ -523,6 +618,7 @@ pub fn WorkoutsPage(
                         type="date"
                         class="pc-input"
                         style="width: auto;"
+                        aria-label=move || tr(locale.get(), "workouts.schedule_date")
                         prop:value=move || schedule_date.get()
                         on:input=move |ev| schedule_date.set(event_target_value(&ev))
                     />
@@ -605,7 +701,23 @@ pub fn WorkoutsPage(
                     }
                 }}
             </div>
+        </div>
 
+        <Show when=move || create_panel_open.get() || editing_id.get().is_some()>
+            <div class="pc-card pc-sec pc-stack pc-workout-builder">
+            <div class="pc-between">
+                <strong>{move || tr(locale.get(), "workouts.create_new")}</strong>
+                <button
+                    type="button"
+                    class="pc-btn pc-btn-sm"
+                    on:click=move |_| {
+                        create_panel_open.set(false);
+                        editing_id.set(None);
+                    }
+                >
+                    {move || tr(locale.get(), "common.close")}
+                </button>
+            </div>
             <div class="pc-row" style="font-size: 0.78rem;">
                 <span class="pc-muted">{move || tr(locale.get(), "workouts.quick_templates")}</span>
                 {[
@@ -707,6 +819,7 @@ pub fn WorkoutsPage(
                 locale=loc_sig
             />
         </div>
+        </Show>
 
         // Filtered Workout Cards with Expandable Multi-Sport Steps/Blocks Inspector
         {move || {
@@ -775,6 +888,7 @@ pub fn WorkoutsPage(
                             _ => None,
                         };
                         let cycling_steps_table = cycling_steps.clone();
+                        let sport_for_primary = sport.clone();
 
                         view! {
                             <div class="pc-card pc-stack pc-workout-card">
@@ -869,7 +983,7 @@ pub fn WorkoutsPage(
                                     </div>
                                 })}
 
-                                <div class="pc-between" style="margin-top: auto;">
+                                <div class="pc-workout-card-footer">
                                     <div class="pc-row">
                                         {(indoor_trainer_enabled.get() && sport == "cycling").then(|| view! {
                                             <button
@@ -888,68 +1002,13 @@ pub fn WorkoutsPage(
                                             </button>
                                         })}
                                         <button
-                                            class="pc-btn pc-btn-sm"
-                                            on:click={
-                                                let wid_edit = wid_edit.clone();
-                                                move |_| {
-                                                    let loc_now = locale.get_untracked();
-                                                    let ftp = latest_thresholds
-                                                        .get_untracked()
-                                                        .and_then(|t| t.ftp_watts)
-                                                        .unwrap_or(250);
-                                                    if let Some(AnyWorkoutSpec::Cycling(spec)) =
-                                                        workout_edit.parsed_spec()
-                                                    {
-                                                        let (minutes, target_pct, intervals) =
-                                                            derive_cycling_builder_params(
-                                                                &workout_edit,
-                                                                ftp,
-                                                            );
-                                                        editing_id.set(Some(wid_edit.clone()));
-                                                        editing_original_name.set(workout_edit.name.clone());
-                                                        editing_description.set(spec.description.clone());
-                                                        editing_category.set(spec.category);
-                                                        editing_builder_params.set(Some((
-                                                            minutes, target_pct, intervals,
-                                                        )));
-                                                        editing_original_spec.set(Some(spec));
-                                                        new_name.set(workout_edit.name.clone());
-                                                        new_minutes.set(minutes);
-                                                        new_target_pct.set(target_pct);
-                                                        new_intervals.set(intervals);
-                                                        let suffix =
-                                                            tr(loc_now, "workouts.copy_name_suffix");
-                                                        copy_name.set(copy_workout_name(
-                                                            &workout_edit.name,
-                                                            suffix,
-                                                        ));
-                                                        error_msg.set(None);
-                                                        status_msg.set(None);
-                                                    } else {
-                                                        error_msg.set(Some(
-                                                            tr(
-                                                                loc_now,
-                                                                "workouts.edit_only_cycling",
-                                                            )
-                                                            .to_owned(),
-                                                        ));
-                                                    }
+                                            class=move || {
+                                                if !(indoor_trainer_enabled.get() && sport_for_primary == "cycling") {
+                                                    "pc-btn pc-btn-sm pc-btn-primary"
+                                                } else {
+                                                    "pc-btn pc-btn-sm"
                                                 }
                                             }
-                                        >{tr(loc, "workouts.edit")}</button>
-                                        <button
-                                            class="pc-btn pc-btn-sm"
-                                            on:click=move |_| {
-                                                let id = wid_insp.clone();
-                                                inspected_id.update(|cur| {
-                                                    *cur = if cur.as_deref() == Some(&id) { None } else { Some(id) };
-                                                });
-                                            }
-                                        >
-                                            {if is_inspected { tr(loc, "workouts.hide_steps") } else { tr(loc, "workouts.inspect_steps") }}
-                                        </button>
-                                        <button
-                                            class="pc-btn pc-btn-sm"
                                             on:click=move |_| {
                                                 let wid = wid_sched.clone();
                                                 let day = schedule_date.get();
@@ -973,68 +1032,138 @@ pub fn WorkoutsPage(
                                         >
                                             {tr(loc, "workouts.schedule")}
                                         </button>
-                                        <a class="pc-btn pc-btn-sm" href=workout_export_fit_url(&w.id) download="">".FIT"</a>
-                                        {(sport == "cycling").then(|| view! {
-                                            <>
-                                                <a class="pc-btn pc-btn-sm" href=workout_export_zwo_url(&w.id) download="">".ZWO"</a>
-                                                <a class="pc-btn pc-btn-sm" href=workout_export_erg_url(&w.id) download="">".ERG"</a>
-                                            </>
-                                        })}
                                     </div>
-                                    {if is_confirm_del {
-                                        view! {
-                                            <div class="pc-row">
-                                                <button
-                                                    class="pc-btn pc-btn-sm pc-btn-danger"
-                                                    on:click=move |_| {
-                                                        let wid = wid_del.clone();
-                                                        confirm_delete_id.set(None);
-                                                        error_msg.set(None);
-                                                        status_msg.set(None);
-                                                        pending_deleted_ids.update(|set| {
-                                                            set.insert(wid.clone());
-                                                        });
-                                                        workouts.update(|list| list.retain(|item| item.id != wid));
-                                                        spawn_local(async move {
-                                                            match delete_workout(&wid).await {
-                                                                Ok(()) => {
-                                                                    if pending_deleted_ids
-                                                                        .try_update(|set| {
-                                                                            set.remove(&wid);
-                                                                        })
-                                                                        .is_none()
-                                                                    {
-                                                                        return;
-                                                                    }
-                                                                    if pending_deleted_ids
-                                                                        .try_get_untracked()
-                                                                        .is_some_and(|s| s.is_empty())
-                                                                    {
-                                                                        let _ = refresh_tick.try_update(|v| *v += 1);
-                                                                    }
-                                                                }
-                                                                Err(e) => {
-                                                                    let _ = pending_deleted_ids.try_update(|set| {
-                                                                        set.remove(&wid);
-                                                                    });
-                                                                    let _ = error_msg.try_set(Some(e));
-                                                                    let _ = refresh_tick.try_update(|v| *v += 1);
-                                                                }
-                                                            }
-                                                        });
-                                                    }
-                                                >{tr(loc, "activity.confirm_delete")}</button>
-                                                <button class="pc-btn pc-btn-sm" on:click=move |_| confirm_delete_id.set(None)>{tr(loc, "activity.cancel")}</button>
-                                            </div>
-                                        }.into_any()
-                                    } else {
-                                        view! {
+                                    <details class="pc-workout-menu">
+                                        <summary class="pc-btn pc-btn-sm">{tr(loc, "workouts.more")}</summary>
+                                        <div class="pc-workout-menu-content">
                                             <button
-                                                class="pc-btn pc-btn-sm pc-btn-danger"
-                                                on:click=move |_| confirm_delete_id.set(Some(wid_del_btn.clone()))
-                                            >{tr(loc, "workouts.delete")}</button>
-                                        }.into_any()
-                                    }}
+                                                class="pc-btn pc-btn-sm"
+                                                on:click={
+                                                    let wid_edit = wid_edit.clone();
+                                                    move |_| {
+                                                        let loc_now = locale.get_untracked();
+                                                        let ftp = latest_thresholds
+                                                            .get_untracked()
+                                                            .and_then(|t| t.ftp_watts)
+                                                            .unwrap_or(250);
+                                                        if let Some(AnyWorkoutSpec::Cycling(spec)) =
+                                                            workout_edit.parsed_spec()
+                                                        {
+                                                            let (minutes, target_pct, intervals) =
+                                                                derive_cycling_builder_params(
+                                                                    &workout_edit,
+                                                                    ftp,
+                                                                );
+                                                            create_panel_open.set(true);
+                                                            editing_id.set(Some(wid_edit.clone()));
+                                                            editing_original_name.set(workout_edit.name.clone());
+                                                            editing_description.set(spec.description.clone());
+                                                            editing_category.set(spec.category);
+                                                            editing_builder_params.set(Some((
+                                                                minutes, target_pct, intervals,
+                                                            )));
+                                                            editing_original_spec.set(Some(spec));
+                                                            new_name.set(workout_edit.name.clone());
+                                                            new_minutes.set(minutes);
+                                                            new_target_pct.set(target_pct);
+                                                            new_intervals.set(intervals);
+                                                            let suffix =
+                                                                tr(loc_now, "workouts.copy_name_suffix");
+                                                            copy_name.set(copy_workout_name(
+                                                                &workout_edit.name,
+                                                                suffix,
+                                                            ));
+                                                            error_msg.set(None);
+                                                            status_msg.set(None);
+                                                        } else {
+                                                            error_msg.set(Some(
+                                                                tr(
+                                                                    loc_now,
+                                                                    "workouts.edit_only_cycling",
+                                                                )
+                                                                .to_owned(),
+                                                            ));
+                                                        }
+                                                    }
+                                                }
+                                            >{tr(loc, "workouts.edit")}</button>
+                                            <button
+                                                class="pc-btn pc-btn-sm"
+                                                on:click=move |_| {
+                                                    let id = wid_insp.clone();
+                                                    inspected_id.update(|cur| {
+                                                        *cur = if cur.as_deref() == Some(&id) { None } else { Some(id) };
+                                                    });
+                                                }
+                                            >
+                                                {if is_inspected { tr(loc, "workouts.hide_steps") } else { tr(loc, "workouts.inspect_steps") }}
+                                            </button>
+                                            <a class="pc-btn pc-btn-sm" href=workout_export_fit_url(&w.id) download="">".FIT"</a>
+                                            {(sport == "cycling").then(|| view! {
+                                                <>
+                                                    <a class="pc-btn pc-btn-sm" href=workout_export_zwo_url(&w.id) download="">".ZWO"</a>
+                                                    <a class="pc-btn pc-btn-sm" href=workout_export_erg_url(&w.id) download="">".ERG"</a>
+                                                </>
+                                            })}
+                                            {if is_confirm_del {
+                                                view! {
+                                                    <>
+                                                        <button
+                                                            class="pc-btn pc-btn-sm pc-btn-danger"
+                                                            on:click=move |_| {
+                                                                let wid = wid_del.clone();
+                                                                confirm_delete_id.set(None);
+                                                                error_msg.set(None);
+                                                                status_msg.set(None);
+                                                                pending_deleted_ids.update(|set| {
+                                                                    set.insert(wid.clone());
+                                                                });
+                                                                workouts.update(|list| list.retain(|item| item.id != wid));
+                                                                spawn_local(async move {
+                                                                    match delete_workout(&wid).await {
+                                                                        Ok(()) => {
+                                                                            if pending_deleted_ids
+                                                                                .try_update(|set| {
+                                                                                    set.remove(&wid);
+                                                                                })
+                                                                                .is_none()
+                                                                            {
+                                                                                return;
+                                                                            }
+                                                                            if pending_deleted_ids
+                                                                                .try_get_untracked()
+                                                                                .is_some_and(|s| s.is_empty())
+                                                                            {
+                                                                                let _ = refresh_tick.try_update(|v| *v += 1);
+                                                                            }
+                                                                        }
+                                                                        Err(e) => {
+                                                                            let _ = pending_deleted_ids.try_update(|set| {
+                                                                                set.remove(&wid);
+                                                                            });
+                                                                            let _ = error_msg.try_set(Some(e));
+                                                                            let _ = refresh_tick.try_update(|v| *v += 1);
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                        >{tr(loc, "activity.confirm_delete")}</button>
+                                                        <button
+                                                            class="pc-btn pc-btn-sm"
+                                                            on:click=move |_| confirm_delete_id.set(None)
+                                                        >{tr(loc, "activity.cancel")}</button>
+                                                    </>
+                                                }.into_any()
+                                            } else {
+                                                view! {
+                                                    <button
+                                                        class="pc-btn pc-btn-sm pc-btn-danger"
+                                                        on:click=move |_| confirm_delete_id.set(Some(wid_del_btn.clone()))
+                                                    >{tr(loc, "workouts.delete")}</button>
+                                                }.into_any()
+                                            }}
+                                        </div>
+                                    </details>
                                 </div>
                             </div>
                         }

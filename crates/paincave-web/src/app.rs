@@ -14,6 +14,7 @@ use crate::components::trainer_menu::TrainerMenu;
 use crate::i18n::{Locale, load_initial_locale, persist_locale, tr};
 use crate::pages::analytics::AnalyticsPage;
 use crate::pages::calendar::CalendarPage;
+use crate::pages::measurements::MeasurementsPage;
 use crate::pages::overview::OverviewPage;
 use crate::pages::settings::SettingsPage;
 use crate::pages::trainer_workspace::TrainerWorkspacePage;
@@ -145,11 +146,24 @@ pub fn App() -> impl IntoView {
                                     <span>"PainCave"</span>
                                 </button>
                                 <nav class="pc-nav">
+                                    <button
+                                        class=move || if route.get() == AppRoute::Workouts { "pc-nav-btn active" } else { "pc-nav-btn" }
+                                        on:click=move |_| navigate.run(AppRoute::Workouts)
+                                    >
+                                        {move || tr(locale.get(), "nav.workouts")}
+                                    </button>
+                                    <Show when=move || indoor_trainer_enabled.get()>
+                                        <TrainerMenu
+                                            locale=locale
+                                            route=route
+                                            bridge=bridge.snapshot
+                                            on_navigate=navigate
+                                        />
+                                    </Show>
                                     {[
-                                        (AppRoute::Overview, "nav.overview"),
                                         (AppRoute::Calendar, "nav.calendar"),
-                                        (AppRoute::Workouts, "nav.workouts"),
                                         (AppRoute::Trends, "nav.trends"),
+                                        (AppRoute::Measurements, "nav.measurements"),
                                         (AppRoute::Settings, "nav.settings"),
                                     ].into_iter().map(|(tab, key)| {
                                         view! {
@@ -161,15 +175,6 @@ pub fn App() -> impl IntoView {
                                             </button>
                                         }
                                     }).collect_view()}
-
-                                    <Show when=move || indoor_trainer_enabled.get()>
-                                        <TrainerMenu
-                                            locale=locale
-                                            route=route
-                                            bridge=bridge.snapshot
-                                            on_navigate=navigate
-                                        />
-                                    </Show>
                                 </nav>
                             </div>
 
@@ -236,6 +241,13 @@ pub fn App() -> impl IntoView {
                                 <AnalyticsPage
                                     locale=locale
                                     latest_thresholds=latest_thresholds
+                                    bridge=bridge
+                                    on_navigate=navigate
+                                />
+                            }.into_any(),
+                            AppRoute::Measurements => view! {
+                                <MeasurementsPage
+                                    locale=locale
                                     bridge=bridge
                                     on_navigate=navigate
                                 />

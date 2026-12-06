@@ -4,7 +4,7 @@ pub mod mock;
 
 use async_trait::async_trait;
 
-use crate::protocol::{HrvMeasurementStatus, SensorStatus};
+use crate::protocol::{HrvMeasurementStatus, LiveStreamKind, SensorStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RawSensorSample {
@@ -38,6 +38,14 @@ pub trait TrainerTransport: Send + Sync {
 
     async fn read_hrv_status(&self) -> HrvMeasurementStatus {
         HrvMeasurementStatus::default()
+    }
+
+    async fn start_live_streams(&self, _streams: &[LiveStreamKind]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn stop_live_streams(&self, _streams: &[LiveStreamKind]) -> anyhow::Result<()> {
+        Ok(())
     }
 
     async fn inject_fault_cadence_zero(&self, _seconds: u32) -> anyhow::Result<()> {

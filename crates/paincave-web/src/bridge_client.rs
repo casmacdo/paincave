@@ -2,8 +2,9 @@
 
 use paincave_core::protocol::{
     BridgeCommand, BridgeEvent, FlattenedStep, HrvMeasurementPhase, HrvMeasurementStatus,
-    LiveHistoryPoint, OPEN_ENDED_STEP_DURATION_S, RideUploadSummary, RoutePayload, SensorStatus,
-    UploadStatus, WorkoutExecutionState, WorkoutStepMode,
+    LiveHistoryPoint, LiveStreamKind, LiveStreamStatus, OPEN_ENDED_STEP_DURATION_S,
+    RideUploadSummary, RoutePayload, SensorStatus, UploadStatus, WorkoutExecutionState,
+    WorkoutStepMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -92,6 +93,7 @@ pub struct BridgeClientSnapshot {
     pub connected: bool,
     pub telemetry: Option<TelemetryView>,
     pub hrv_measurement: HrvMeasurementStatus,
+    pub live_stream: LiveStreamStatus,
     pub summary_preview: Option<RideSummaryPreviewView>,
     pub last_saved: Option<RideSavedView>,
     pub last_upload_update: Option<UploadStatusUpdateView>,
@@ -251,7 +253,8 @@ impl BridgeStateMachine {
                 sensors,
                 pending_uploads,
             } => {
-                self.snapshot.hrv_measurement = sensors.hrv;
+                self.snapshot.hrv_measurement = sensors.hrv.clone();
+                self.snapshot.live_stream = sensors.live_stream.clone();
                 if state != WorkoutExecutionState::Idle {
                     self.saw_non_idle_state = true;
                     self.local_load_at_ms = 0.0;
@@ -458,6 +461,7 @@ impl BridgeStateMachine {
                     rr_count: 0,
                     rmssd_ms: None,
                     average_hr_bpm: None,
+                    ..HrvMeasurementStatus::default()
                 };
                 persist_dirty = true;
             }
@@ -466,6 +470,44 @@ impl BridgeStateMachine {
                     phase: HrvMeasurementPhase::Cancelled,
                     ..HrvMeasurementStatus::default()
                 };
+                persist_dirty = true;
+            }
+            BridgeCommand::StartLiveStreams { streams } => {
+                for stream in streams {
+                    match stream {
+                        LiveStreamKind::HeartRate => {
+                            self.snapshot.live_stream.hr_running = true;
+                        }
+                        LiveStreamKind::RrIntervals => {
+                            self.snapshot.live_stream.rr_running = true;
+                        }
+                        LiveStreamKind::Ecg => {
+                            self.snapshot.live_stream.ecg_running = true;
+                        }
+                        LiveStreamKind::Accelerometer => {
+                            self.snapshot.live_stream.acc_running = true;
+                        }
+                    }
+                }
+                persist_dirty = true;
+            }
+            BridgeCommand::StopLiveStreams { streams } => {
+                for stream in streams {
+                    match stream {
+                        LiveStreamKind::HeartRate => {
+                            self.snapshot.live_stream.hr_running = false;
+                        }
+                        LiveStreamKind::RrIntervals => {
+                            self.snapshot.live_stream.rr_running = false;
+                        }
+                        LiveStreamKind::Ecg => {
+                            self.snapshot.live_stream.ecg_running = false;
+                        }
+                        LiveStreamKind::Accelerometer => {
+                            self.snapshot.live_stream.acc_running = false;
+                        }
+                    }
+                }
                 persist_dirty = true;
             }
             BridgeCommand::Pause => {
@@ -950,6 +992,35 @@ mod tests {
     use paincave_core::protocol::SensorConnectionState;
 
     #[test]
+    fn independent_live_stream_commands_remain_valid_with_hrv() {
+        let mut machine = BridgeStateMachine::new(None);
+        assert!(machine.prepare_send(
+            &BridgeCommand::StartLiveStreams {
+                streams: vec![
+                    paincave_core::protocol::LiveStreamKind::HeartRate,
+                    paincave_core::protocol::LiveStreamKind::RrIntervals,
+                    paincave_core::protocol::LiveStreamKind::Ecg,
+                    paincave_core::protocol::LiveStreamKind::Accelerometer,
+                ],
+            },
+            true,
+            1000.0,
+        ));
+        assert!(machine.prepare_send(
+            &BridgeCommand::StartHrvMeasurement { duration_s: 300 },
+            true,
+            1001.0,
+        ));
+        assert!(machine.prepare_send(
+            &BridgeCommand::StopLiveStreams {
+                streams: vec![paincave_core::protocol::LiveStreamKind::Ecg],
+            },
+            true,
+            1002.0,
+        ));
+    }
+
+    #[test]
     fn polar_hrv_start_and_cancel_update_snapshot_immediately() {
         let mut machine = BridgeStateMachine::new(None);
         assert!(machine.prepare_send(
@@ -1036,6 +1107,7 @@ mod tests {
                 hr: SensorConnectionState::Connected,
                 transport: "mock".to_string(),
                 hrv: Default::default(),
+                live_stream: Default::default(),
             },
             pending_uploads: 0,
         });
@@ -1063,7 +1135,6 @@ mod tests {
         if let Some(telemetry) = machine.snapshot.telemetry.as_mut() {
             telemetry.state = WorkoutExecutionState::Completed;
         }
-        // prepare_send returns whether the snapshot changed; a rejected flip changes nothing.
         assert!(!machine.prepare_send(&BridgeCommand::Pause, true, 22002.0));
         assert!(!machine.prepare_send(&BridgeCommand::Resume, true, 22003.0));
         assert_eq!(
@@ -1214,6 +1285,7 @@ mod tests {
                     hr: SensorConnectionState::Connected,
                     transport: "mock".into(),
                     hrv: Default::default(),
+                    live_stream: Default::default(),
                 },
                 pending_uploads: 0,
             },
@@ -1261,6 +1333,7 @@ mod tests {
                     hr: SensorConnectionState::Connected,
                     transport: "mock".into(),
                     hrv: Default::default(),
+                    live_stream: Default::default(),
                 },
                 pending_uploads: 1,
             },

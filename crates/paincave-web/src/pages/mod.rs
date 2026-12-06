@@ -5,6 +5,8 @@ pub mod analytics;
 #[cfg(target_arch = "wasm32")]
 pub mod calendar;
 #[cfg(target_arch = "wasm32")]
+pub mod measurements;
+#[cfg(target_arch = "wasm32")]
 pub mod overview;
 #[cfg(target_arch = "wasm32")]
 pub mod ride;

@@ -765,6 +765,26 @@ impl WorkoutEngine {
                     events.push(self.snapshot_telemetry_event().await);
                 }
             }
+            BridgeCommand::StartLiveStreams { streams } => {
+                if let Err(err) = self.transport.start_live_streams(&streams).await {
+                    events.push(BridgeEvent::Error {
+                        code: "LIVE_STREAM_START_FAILED".to_string(),
+                        message: err.to_string(),
+                    });
+                } else {
+                    events.push(self.snapshot_telemetry_event().await);
+                }
+            }
+            BridgeCommand::StopLiveStreams { streams } => {
+                if let Err(err) = self.transport.stop_live_streams(&streams).await {
+                    events.push(BridgeEvent::Error {
+                        code: "LIVE_STREAM_STOP_FAILED".to_string(),
+                        message: err.to_string(),
+                    });
+                } else {
+                    events.push(self.snapshot_telemetry_event().await);
+                }
+            }
             BridgeCommand::LoadWorkout {
                 workout_id,
                 planned_session_id,
