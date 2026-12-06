@@ -76,7 +76,9 @@ jobs:
 
       - name: Build web frontend
         working-directory: crates/paincave-web
-        run: trunk build --release
+        run: |
+          trunk build --release
+          cp public/_headers dist/_headers
 
       - name: Prepare production Worker config
         env:
