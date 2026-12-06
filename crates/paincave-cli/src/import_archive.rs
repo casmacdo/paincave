@@ -14,7 +14,7 @@ use paincave_core::crypto::generate_uuid_v4;
 use paincave_core::import::archive::{
     ArchiveActivityParams, ArchiveBiometricsRow, ArchiveExternalProvider, ArchiveSport,
     NormalizedArchiveBatchItem, build_archive_activity_item, parse_garmin_wellness_export_json,
-    parse_strava_activities_csv,
+    parse_strava_activities_csv_checked,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,6 +44,15 @@ pub struct BatchUploadItem {
 struct BatchResp {
     imported: usize,
     skipped: usize,
+    #[serde(default)]
+    failed: Vec<BatchFailed>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchFailed {
+    index: usize,
+    external_id: String,
+    error: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -112,8 +121,19 @@ pub fn prepare_archive_items(
     if is_strava {
         println!("Detected Strava archive at {}", opts.dir.display());
         let csv_text = fs::read_to_string(&strava_csv_path)?;
-        let csv_rows = parse_strava_activities_csv(&csv_text);
-        println!("Found {} activities in activities.csv", csv_rows.len());
+        let parsed = parse_strava_activities_csv_checked(&csv_text);
+        for error in &parsed.errors {
+            println!(
+                "Skipping Strava CSV row {} (external_id={}): unparseable date {:?}",
+                error.row_number, error.external_id, error.raw_date
+            );
+        }
+        let csv_rows = parsed.rows;
+        println!(
+            "Found {} activities in activities.csv ({} skipped for invalid dates)",
+            csv_rows.len(),
+            parsed.errors.len()
+        );
 
         for row in csv_rows {
             let mut fit_bytes: Option<Vec<u8>> = None;
@@ -322,6 +342,16 @@ pub async fn run(mut opts: ImportOpts) -> Result<()> {
         .await?;
         total_imported += res.imported;
         total_skipped += res.skipped;
+        for failure in &res.failed {
+            println!(
+                "Batch {}/{} failed activity index {} (external_id={}): {}",
+                batch_idx + 1,
+                total_batches,
+                failure.index,
+                failure.external_id,
+                failure.error
+            );
+        }
         println!(
             "Batch {}/{total_batches}: +{} imported, {} skipped",
             batch_idx + 1,

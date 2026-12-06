@@ -6,13 +6,18 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::auth::require_importer_or_ui_auth;
-use crate::runtime::{AppRequest, AppResponse, HttpMethod, Runtime, today_utc_day};
+use crate::runtime::{
+    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, local_day, row_str, today_utc_day,
+};
 use crate::services::pmc_store::{find_earliest_ride_day, recompute_pmc_from_day};
 use crate::services::rides_service::{
-    ActivityLapInput, BiometricsUpsertRow, IngestRideOptions, ingest_ride,
-    upsert_daily_biometrics_batch,
+    ActivityLapInput, BiometricsUpsertRow, IngestRideOptions, ingest_ride_with_tss_source,
+    upsert_daily_biometrics_batch, validate_biometrics_rows,
 };
 use paincave_core::import::NormalizedArchiveBatchItem;
+
+/// Aggregate decoded FIT payload cap per batch request.
+const MAX_BATCH_FIT_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct BatchActivityInput {
@@ -57,13 +62,57 @@ async fn batch_import(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
         return AppResponse::error(400, "Maximum 120 biometric rows per import batch");
     }
 
-    let mut imported = 0usize;
-    let mut skipped = 0usize;
+    if let Err(e) = validate_biometrics_rows(&body.biometrics) {
+        return AppResponse::error(400, e);
+    }
 
-    for wrapper in body.activities {
+    // Validate and decode every item before writing anything.
+    let activity_count = body.activities.len();
+    let mut prepared = Vec::with_capacity(body.activities.len());
+    let mut total_fit_bytes = 0usize;
+    for (idx, wrapper) in body.activities.into_iter().enumerate() {
         let item = wrapper.item;
-        let fit_bytes = match wrapper.fit_base64 {
-            Some(ref b64) if !b64.trim().is_empty() => STANDARD.decode(b64.trim()).ok(),
+        let external_id = item.external_id.clone();
+        let label = format!("activities[{idx}] (external_id: {})", item.external_id);
+        if item.external_id.trim().is_empty() {
+            return AppResponse::error(400, format!("activities[{idx}]: external_id is required"));
+        }
+        if let Err(e) = item.summary.validate() {
+            return AppResponse::error(400, format!("{label}: {e}"));
+        }
+        let fit_bytes = match wrapper.fit_base64.as_deref().map(str::trim) {
+            Some(b64) if !b64.is_empty() => {
+                if total_fit_bytes.saturating_add(b64.len() / 4 * 3) > MAX_BATCH_FIT_BYTES {
+                    return AppResponse::error(
+                        413,
+                        format!(
+                            "{label}: decoded FIT data exceeds the {} MiB per-batch limit",
+                            MAX_BATCH_FIT_BYTES / (1024 * 1024)
+                        ),
+                    );
+                }
+                match STANDARD.decode(b64) {
+                    Ok(bytes) => {
+                        total_fit_bytes = total_fit_bytes.saturating_add(bytes.len());
+                        if total_fit_bytes > MAX_BATCH_FIT_BYTES {
+                            return AppResponse::error(
+                                413,
+                                format!(
+                                    "{label}: decoded FIT data exceeds the {} MiB per-batch limit",
+                                    MAX_BATCH_FIT_BYTES / (1024 * 1024)
+                                ),
+                            );
+                        }
+                        Some(bytes)
+                    }
+                    Err(_) => {
+                        return AppResponse::error(
+                            400,
+                            format!("{label}: fit_base64 is not valid base64"),
+                        );
+                    }
+                }
+            }
             _ => None,
         };
         let ext_provider = serde_json::to_value(item.external_provider)
@@ -106,27 +155,50 @@ async fn batch_import(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
             threshold_pace_snapshot: item.threshold_pace_snapshot,
             laps,
         };
+        prepared.push((idx, external_id, item.summary, opts, item.tss_source));
+    }
 
-        match ingest_ride(rt, &item.summary, opts).await {
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut failed: Vec<serde_json::Value> = Vec::new();
+    for (idx, external_id, summary, opts, tss_source) in prepared {
+        match ingest_ride_with_tss_source(rt, &summary, opts, tss_source.as_deref()).await {
             Ok(res) if res.idempotent => skipped += 1,
             Ok(_) => imported += 1,
-            Err(e) => return AppResponse::error(400, e),
+            Err(e) => failed.push(json!({
+                "index": idx,
+                "external_id": external_id,
+                "error": e,
+            })),
         }
     }
 
-    let biometrics_upserted =
+    let (biometrics_upserted, biometrics_failed) =
         match upsert_daily_biometrics_batch(rt, user_id, &body.biometrics).await {
-            Ok(cnt) => cnt,
-            Err(e) => return AppResponse::error(500, e),
+            Ok(cnt) => (cnt, None),
+            Err(e) => (
+                0,
+                Some(json!({
+                    "index": activity_count,
+                    "external_id": "biometrics",
+                    "error": e,
+                })),
+            ),
         };
+    if let Some(failure) = biometrics_failed {
+        failed.push(failure);
+    }
+
+    let status = if failed.is_empty() { 200 } else { 207 };
 
     AppResponse::json(
-        200,
+        status,
         &json!({
-            "ok": true,
+            "ok": failed.is_empty(),
             "imported": imported,
             "skipped": skipped,
             "biometrics_upserted": biometrics_upserted,
+            "failed": failed,
         }),
     )
 }
@@ -134,7 +206,16 @@ async fn batch_import(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
 async fn rebuild_pmc(rt: &dyn Runtime, user_id: &str) -> AppResponse {
     let earliest_day = match find_earliest_ride_day(rt, user_id).await {
         Ok(Some(d)) => d,
-        Ok(None) => today_utc_day(rt),
+        Ok(None) => match rt
+            .db_first(
+                "SELECT timezone FROM athlete_profile WHERE user_id = ?",
+                &[SqlVal::from(user_id)],
+            )
+            .await
+        {
+            Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
+            _ => today_utc_day(rt),
+        },
         Err(e) => return AppResponse::error(500, e),
     };
     match recompute_pmc_from_day(rt, user_id, &earliest_day).await {

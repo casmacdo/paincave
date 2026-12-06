@@ -140,7 +140,7 @@ fn render_dock_expanded_details(
         _ => None,
     };
     let run_steps = match spec_opt {
-        Some(AnyWorkoutSpec::Running(ref r)) => Some(flatten_run_workout(r, 270.0)),
+        Some(AnyWorkoutSpec::Running(ref r)) => flatten_run_workout(r, 270.0).ok(),
         _ => None,
     };
     let strength_blocks = match spec_opt {

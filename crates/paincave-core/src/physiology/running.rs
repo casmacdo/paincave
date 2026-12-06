@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::fit::reader::ParsedFitLap;
-use crate::physiology::{compute_hr_zones, js_round, to_fixed_dp};
+use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::{HrZoneSeconds, TelemetrySample};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -74,6 +74,44 @@ pub struct RunningMetricsOptions<'a> {
 
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
 const BEST_EFFORT_DISTANCES: [u32; 4] = [400, 1000, 5000, 10000];
+/// Segments faster than this (~2:18/km) are treated as GPS glitches, not running.
+const MAX_PLAUSIBLE_SPEED_MPS: f64 = 12.0;
+/// Per-sample dt clamp (seconds) so pauses don't dominate zone time while allowing Smart Recording.
+const MAX_ZONE_SAMPLE_DT_S: u32 = 10;
+const MIN_HR_COVERAGE_FOR_HRTSS: f64 = 0.70;
+
+/// Time-weighted HR zones: each sample counts for the gap to the next one (clamped to 1..=10s).
+fn compute_weighted_hr_zones(samples: &[TelemetrySample], lthr_bpm: Option<u16>) -> HrZoneSeconds {
+    let mut zones = HrZoneSeconds::default();
+    let Some(lthr) = lthr_bpm.filter(|&l| l > 0) else {
+        return zones;
+    };
+    let lthr_f = f64::from(lthr);
+    for (i, s) in samples.iter().enumerate() {
+        let Some(hr) = s.hr_bpm.filter(|&h| h > 0) else {
+            continue;
+        };
+        let gap = match (samples.get(i + 1), i.checked_sub(1).map(|p| &samples[p])) {
+            (Some(next), _) => next.t_s.saturating_sub(s.t_s),
+            (None, Some(prev)) => s.t_s.saturating_sub(prev.t_s),
+            (None, None) => 1,
+        };
+        let dt = gap.clamp(1, MAX_ZONE_SAMPLE_DT_S);
+        let pct = (f64::from(hr) / lthr_f) * 100.0;
+        if pct < 81.0 {
+            zones.z1 += dt;
+        } else if pct < 90.0 {
+            zones.z2 += dt;
+        } else if pct < 94.0 {
+            zones.z3 += dt;
+        } else if pct < 100.0 {
+            zones.z4 += dt;
+        } else {
+            zones.z5 += dt;
+        }
+    }
+    zones
+}
 
 fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     let d_lat = (lat2 - lat1).to_radians();
@@ -197,7 +235,21 @@ fn compute_best_efforts(points: &[CumulativePoint]) -> Vec<RunningBestEffort> {
     if points.len() < 2 {
         return Vec::new();
     }
-    let total_dist = points[points.len() - 1].dist_m;
+    // Rebuild cumulative distance without physically impossible segments.
+    let mut clean_dist = Vec::with_capacity(points.len());
+    clean_dist.push(0.0);
+    for w in points.windows(2) {
+        let dt = f64::from(w[1].t_s.saturating_sub(w[0].t_s).max(1));
+        let delta = (w[1].dist_m - w[0].dist_m).max(0.0);
+        let kept = if delta / dt > MAX_PLAUSIBLE_SPEED_MPS {
+            0.0
+        } else {
+            delta
+        };
+        let prev = clean_dist.last().copied().unwrap_or(0.0);
+        clean_dist.push(prev + kept);
+    }
+    let total_dist = clean_dist[clean_dist.len() - 1];
     let mut results = Vec::new();
 
     for target_dist in BEST_EFFORT_DISTANCES {
@@ -210,10 +262,10 @@ fn compute_best_efforts(points: &[CumulativePoint]) -> Vec<RunningBestEffort> {
 
         for right in 1..points.len() {
             let p_right = &points[right];
-            while left + 1 < right && p_right.dist_m - points[left + 1].dist_m >= target_f {
+            while left + 1 < right && clean_dist[right] - clean_dist[left + 1] >= target_f {
                 left += 1;
             }
-            let span_dist = p_right.dist_m - points[left].dist_m;
+            let span_dist = clean_dist[right] - clean_dist[left];
             if span_dist >= target_f {
                 let span_time = f64::from(p_right.t_s.saturating_sub(points[left].t_s));
                 if span_time > 0.0 {
@@ -385,7 +437,9 @@ fn build_auto_1km_splits(points: &[CumulativePoint]) -> Vec<RunningLapSummary> {
         if pt.dist_m >= next_km {
             finalize_split(start_idx, i, splits.len(), &mut splits);
             start_idx = i;
-            next_km += 1000.0;
+            while pt.dist_m >= next_km {
+                next_km += 1000.0;
+            }
         }
     }
     if start_idx < points.len() - 1 {
@@ -498,13 +552,21 @@ pub fn compute_running_metrics(
     } else {
         None
     };
-    let hr_series: Vec<Option<u16>> = samples.iter().map(|s| s.hr_bpm.map(u16::from)).collect();
+    let hr_coverage = if samples.is_empty() {
+        0.0
+    } else {
+        samples
+            .iter()
+            .filter(|s| s.hr_bpm.is_some_and(|h| h > 0))
+            .count() as f64
+            / samples.len() as f64
+    };
     let derived_lthr = thresholds.lthr_bpm.or_else(|| {
         thresholds
             .hrmax_bpm
             .map(|h| js_round(f64::from(h) * 0.88) as u16)
     });
-    let hr_zones = compute_hr_zones(&hr_series, derived_lthr);
+    let hr_zones = compute_weighted_hr_zones(samples, derived_lthr);
 
     let hours = f64::from(duration_s) / 3600.0;
     let (tss, tss_method) = if let (Some(gp), Some(tp)) = (
@@ -519,6 +581,7 @@ pub fn compute_running_metrics(
             RunningTssMethod::Rtss,
         )
     } else if let Some(ahr) = avg_hr
+        && hr_coverage >= MIN_HR_COVERAGE_FOR_HRTSS
         && (thresholds.lthr_bpm.is_some() || thresholds.hrmax_bpm.is_some())
     {
         let lthr = f64::from(thresholds.lthr_bpm.unwrap_or_else(|| {
@@ -587,5 +650,84 @@ pub fn compute_running_metrics(
         hr_zones,
         best_efforts: compute_best_efforts(&points),
         laps,
+    }
+}
+
+#[cfg(test)]
+mod running_hardening_tests {
+    use super::*;
+
+    fn sample(t_s: u32, hr: Option<u8>, speed_kph: Option<f64>) -> TelemetrySample {
+        TelemetrySample {
+            t_s,
+            watts: None,
+            hr_bpm: hr,
+            cadence_rpm: None,
+            speed_kph,
+            target_watts: None,
+            step_index: None,
+            erg_bias_pct: None,
+            synthetic_route: false,
+            lat_deg: None,
+            lon_deg: None,
+            elevation_m: None,
+            distance_m: None,
+            grade_pct: None,
+        }
+    }
+
+    #[test]
+    fn smart_recording_hr_zones_are_time_weighted() {
+        let samples: Vec<TelemetrySample> = (0..300)
+            .map(|i| sample(i * 4, Some(120), Some(10.0)))
+            .collect();
+        let zones = compute_weighted_hr_zones(&samples, Some(170));
+        assert_eq!(zones.z1, 300 * 4);
+    }
+
+    #[test]
+    fn sparse_hr_falls_back_from_hrtss() {
+        let samples: Vec<TelemetrySample> = (0..1000)
+            .map(|t| sample(t, if t % 10 == 0 { Some(150) } else { None }, Some(10.0)))
+            .collect();
+        let thresholds = RunningThresholds {
+            lthr_bpm: Some(170),
+            ..Default::default()
+        };
+        let m = compute_running_metrics(&samples, &thresholds, &RunningMetricsOptions::default());
+        assert_eq!(m.tss_method, RunningTssMethod::Duration);
+    }
+
+    #[test]
+    fn gps_glitch_does_not_create_best_effort() {
+        let mut samples: Vec<TelemetrySample> =
+            (0..600).map(|t| sample(t, None, Some(10.8))).collect();
+        // 2 km teleport in a single second.
+        for (i, s) in samples.iter_mut().enumerate() {
+            s.distance_m = Some(if i < 300 {
+                i as f64 * 3.0
+            } else {
+                i as f64 * 3.0 + 2000.0
+            });
+        }
+        let thresholds = RunningThresholds::default();
+        let m = compute_running_metrics(&samples, &thresholds, &RunningMetricsOptions::default());
+        let k = m.best_efforts.iter().find(|b| b.distance_m == 1000);
+        assert!(k.is_none_or(|b| b.duration_s >= 300), "{k:?}");
+    }
+
+    #[test]
+    fn auto_splits_skip_multiple_km_in_one_step() {
+        let mut samples: Vec<TelemetrySample> = (0..5).map(|t| sample(t, None, None)).collect();
+        for (i, s) in samples.iter_mut().enumerate() {
+            s.distance_m = Some(if i < 2 {
+                i as f64 * 400.0
+            } else {
+                3500.0 + i as f64 * 100.0
+            });
+        }
+        let points = build_cumulative_points(&samples);
+        let splits = build_auto_1km_splits(&points);
+        assert!(splits.len() <= 3);
     }
 }

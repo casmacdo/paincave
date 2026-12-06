@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 
 use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::PowerZoneSeconds;
@@ -6,7 +6,8 @@ use crate::workout::flatten::{
     WorkoutLoadPrediction, flatten_workout, predict_workout_load_from_flattened,
 };
 use crate::workout::run_schema::{
-    DEFAULT_THRESHOLD_PACE_S_PER_KM, RunWorkoutSpec, predict_run_workout_load,
+    DEFAULT_THRESHOLD_PACE_S_PER_KM, RunWorkoutSpec, flatten_run_workout_with_lthr,
+    predict_run_workout_load_with_lthr,
 };
 use crate::workout::schema::{AtomicStep, WorkoutSpec, WorkoutStep};
 use crate::workout::strength_schema::{StrengthWorkoutSpec, predict_strength_workout_load};
@@ -29,12 +30,139 @@ impl WorkoutSport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
+#[cfg(test)]
+mod strict_workout_schema_tests {
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
+    use super::AnyWorkoutSpec;
+    use crate::workout::run_schema::RunWorkoutSpec;
+    use crate::workout::strength_schema::StrengthWorkoutSpec;
+
+    fn expect_deserialization_error<T: DeserializeOwned>(value: serde_json::Value) -> String {
+        match serde_json::from_value::<T>(value) {
+            Ok(_) => panic!("expected deserialization to reject the invalid workout"),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_cycling_running_and_strength_fields() {
+        let cycling = json!({
+            "schema_version": 1,
+            "sport": "cycling",
+            "name": "Cycling",
+            "category": "endurance",
+            "steps": [{ "type": "steady", "duration_s": 600, "target_ftp": 0.68, "bogus": true }]
+        });
+        let err = expect_deserialization_error::<AnyWorkoutSpec>(cycling);
+        assert!(err.to_string().contains("bogus"));
+
+        let running = json!({
+            "schema_version": 1,
+            "sport": "running",
+            "name": "Running",
+            "category": "easy",
+            "steps": [{ "type": "steady", "duration_s": 600, "pace_zone": "easy", "bogus": true }]
+        });
+        let err = expect_deserialization_error::<AnyWorkoutSpec>(running);
+        assert!(err.to_string().contains("bogus"));
+
+        let strength = json!({
+            "schema_version": 1,
+            "sport": "strength",
+            "name": "Strength",
+            "category": "full_body",
+            "bogus": true,
+            "blocks": [{
+                "label": "Main",
+                "block_type": "main",
+                "exercises": [{
+                    "name": "Squat",
+                    "sets": 3,
+                    "reps": 8
+                }]
+            }]
+        });
+        let err = expect_deserialization_error::<AnyWorkoutSpec>(strength);
+        assert!(err.to_string().contains("bogus"));
+    }
+
+    #[test]
+    fn rejects_negative_duration_and_requires_running_intensity() {
+        let negative = json!({
+            "schema_version": 1,
+            "sport": "running",
+            "name": "Bad duration",
+            "category": "intervals",
+            "steps": [{ "type": "interval", "duration_s": -60 }]
+        });
+        let err = expect_deserialization_error::<RunWorkoutSpec>(negative);
+        assert!(err.to_string().contains("duration_s"));
+
+        let untargeted = json!({
+            "schema_version": 1,
+            "sport": "running",
+            "name": "Untargeted interval",
+            "category": "intervals",
+            "steps": [{ "type": "interval", "duration_s": 300 }]
+        });
+        let mut untargeted = match serde_json::from_value::<RunWorkoutSpec>(untargeted) {
+            Ok(spec) => spec,
+            Err(err) => panic!("unexpected deserialization error: {err}"),
+        };
+        let err = match untargeted.validate() {
+            Ok(_) => panic!("expected untargeted running step to fail validation"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("pace")
+                || err.to_string().contains("HR")
+                || err.to_string().contains("intensity")
+        );
+    }
+
+    #[test]
+    fn strength_schema_rejects_unknown_exercise_fields() {
+        let spec = json!({
+            "schema_version": 1,
+            "sport": "strength",
+            "name": "Strength",
+            "category": "full_body",
+            "blocks": [{
+                "label": "Main",
+                "block_type": "main",
+                "exercises": [{
+                    "name": "Squat",
+                    "sets": 3,
+                    "reps": 8,
+                    "bogus": true
+                }]
+            }]
+        });
+        let err = expect_deserialization_error::<StrengthWorkoutSpec>(spec);
+        assert!(err.to_string().contains("bogus"));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum AnyWorkoutSpec {
     Running(RunWorkoutSpec),
     Strength(StrengthWorkoutSpec),
     Cycling(WorkoutSpec),
+}
+
+impl Serialize for AnyWorkoutSpec {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Running(spec) => spec.serialize(serializer),
+            Self::Strength(spec) => spec.serialize(serializer),
+            Self::Cycling(spec) => spec.serialize(serializer),
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for AnyWorkoutSpec {
@@ -120,6 +248,8 @@ pub struct GuardrailResult {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunGuardrailContext {
     pub threshold_pace_s_per_km: Option<f64>,
+    pub lthr_bpm: Option<u16>,
+    pub hrmax_bpm: Option<u16>,
     pub recent_weekly_km: Option<f64>,
     pub planned_week_km_before_this: Option<f64>,
     pub adjacent_quality_run: bool,
@@ -150,6 +280,8 @@ pub struct StrengthGuardrailResult {
 pub struct MultiSportGuardrailContext {
     pub ftp_watts: u16,
     pub threshold_pace_s_per_km: Option<f64>,
+    pub lthr_bpm: Option<u16>,
+    pub hrmax_bpm: Option<u16>,
     pub recent_weekly_km: Option<f64>,
     pub planned_week_km_before_this: Option<f64>,
     pub adjacent_quality_run: bool,
@@ -387,8 +519,16 @@ pub fn validate_run_workout_guardrails(
         .threshold_pace_s_per_km
         .filter(|&p| p.is_finite() && (150.0..=720.0).contains(&p))
         .unwrap_or(DEFAULT_THRESHOLD_PACE_S_PER_KM);
+    let effective_lthr = ctx.lthr_bpm.filter(|&lthr| lthr > 0).or_else(|| {
+        ctx.hrmax_bpm
+            .filter(|&hrmax| hrmax > 0)
+            .map(|hrmax| js_round(f64::from(hrmax) * 0.88) as u16)
+    });
 
-    let predicted = predict_run_workout_load(spec, threshold_pace);
+    if let Err(e) = flatten_run_workout_with_lthr(spec, threshold_pace, effective_lthr) {
+        errors.push(e);
+    }
+    let predicted = predict_run_workout_load_with_lthr(spec, threshold_pace, effective_lthr);
 
     if predicted.duration_s < MIN_TOTAL_DURATION_S {
         errors.push(format!(
@@ -509,6 +649,8 @@ pub fn validate_any_workout_guardrails(
                 run_spec,
                 &RunGuardrailContext {
                     threshold_pace_s_per_km: ctx.threshold_pace_s_per_km,
+                    lthr_bpm: ctx.lthr_bpm,
+                    hrmax_bpm: ctx.hrmax_bpm,
                     recent_weekly_km: ctx.recent_weekly_km,
                     planned_week_km_before_this: ctx.planned_week_km_before_this,
                     adjacent_quality_run: ctx.adjacent_quality_run,

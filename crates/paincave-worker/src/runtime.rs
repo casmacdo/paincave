@@ -6,6 +6,7 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono_tz::Tz;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
@@ -524,6 +525,39 @@ pub fn format_iso_utc(dt: DateTime<Utc>) -> String {
 /// Format `now_utc` as `YYYY-MM-DD`.
 pub fn today_utc_day(rt: &dyn Runtime) -> String {
     rt.now_utc().format("%Y-%m-%d").to_string()
+}
+
+/// Normalize fixed abbreviations and validate IANA timezone names.
+pub fn normalize_timezone_name(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mapped = match trimmed.to_ascii_uppercase().as_str() {
+        "EST" | "EDT" => "America/Toronto",
+        "CST" | "CDT" => "America/Chicago",
+        "MST" | "MDT" => "America/Denver",
+        "PST" | "PDT" => "America/Los_Angeles",
+        "AKST" | "AKDT" => "America/Anchorage",
+        "HST" => "Pacific/Honolulu",
+        "NST" | "NDT" => "America/St_Johns",
+        "GMT" | "UTC" => "UTC",
+        _ => trimmed,
+    };
+    mapped.parse::<Tz>().ok().map(|tz| tz.to_string())
+}
+
+/// Resolve the athlete-local date for a validated IANA timezone.
+pub fn local_day(rt: &dyn Runtime, timezone: &str) -> String {
+    let timezone = normalize_timezone_name(timezone).unwrap_or_else(|| "UTC".to_owned());
+    match timezone.parse::<Tz>() {
+        Ok(tz) => rt
+            .now_utc()
+            .with_timezone(&tz)
+            .format("%Y-%m-%d")
+            .to_string(),
+        Err(_) => today_utc_day(rt),
+    }
 }
 
 /// Format `now_utc` as RFC-3339 UTC timestamp string.

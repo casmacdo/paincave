@@ -140,6 +140,7 @@ fn default_rest_s() -> u16 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrengthExercise {
     pub name: String,
     #[serde(default)]
@@ -197,6 +198,7 @@ impl StrengthExercise {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrengthBlock {
     pub label: String,
     #[serde(default)]
@@ -221,6 +223,7 @@ impl StrengthBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StrengthWorkoutSpec {
     pub schema_version: u32,
     pub sport: String,

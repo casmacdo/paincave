@@ -9,6 +9,8 @@ const SIG_EOCD: u32 = 0x0605_4b50;
 pub const MAX_ZIP_ENTRIES: usize = 256;
 pub const MAX_FIT_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_ZIP_COMPRESSION_RATIO: usize = 100;
+// Constant-power indoor FITs compress extremely well; only apply the ratio check to larger outputs.
+const MIN_RATIO_CHECK_BYTES: usize = 512 * 1024;
 
 fn is_zip_bytes(bytes: &[u8]) -> bool {
     bytes.len() >= 30 && bytes[0..4] == [0x50, 0x4b, 0x03, 0x04]
@@ -44,7 +46,7 @@ fn decompress_entry(payload: &[u8], method: u16) -> Result<Vec<u8>, String> {
             if out.len() > MAX_FIT_UNCOMPRESSED_BYTES {
                 return Err("FIT ZIP entry exceeds 16 MiB decompressed limit".to_string());
             }
-            if out.len() > 64 * 1024
+            if out.len() > MIN_RATIO_CHECK_BYTES
                 && out.len() > payload.len().saturating_mul(MAX_ZIP_COMPRESSION_RATIO)
             {
                 return Err("FIT ZIP entry compression ratio exceeds safety limit".to_string());
@@ -69,7 +71,10 @@ fn find_eocd(bytes: &[u8]) -> Option<usize> {
     let min_offset = bytes.len().saturating_sub(22 + 65_535);
     let mut i = bytes.len() - 22;
     loop {
-        if read_u32_le(bytes, i) == Some(SIG_EOCD) {
+        if read_u32_le(bytes, i) == Some(SIG_EOCD)
+            && let Some(comment_len) = i.checked_add(20).and_then(|o| read_u16_le(bytes, o))
+            && i + 22 + usize::from(comment_len) == bytes.len()
+        {
             return Some(i);
         }
         if i <= min_offset {
@@ -222,6 +227,7 @@ pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
     let mut offset = 0usize;
     let mut visited = 0usize;
+    let mut first_entry: Option<(u16, usize, usize)> = None;
     while let Some(name_start) = offset.checked_add(30)
         && name_start <= bytes.len()
         && visited < MAX_ZIP_ENTRIES
@@ -265,15 +271,24 @@ pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
             && data_end <= bytes.len()
         {
             let payload = &bytes[data_start..data_end];
-            if file_name.ends_with(".fit") || offset == 0 {
+            if file_name.ends_with(".fit") {
                 let extracted = decompress_entry(payload, method)?;
                 if extracted.len() >= 14 {
                     return Ok(extracted);
                 }
+            } else if first_entry.is_none() {
+                first_entry = Some((method, data_start, data_end));
             }
             offset = data_end;
         } else {
             break;
+        }
+    }
+
+    if let Some((method, data_start, data_end)) = first_entry {
+        let extracted = decompress_entry(&bytes[data_start..data_end], method)?;
+        if extracted.len() >= 14 {
+            return Ok(extracted);
         }
     }
 
@@ -324,6 +339,86 @@ mod tests {
             Ok(_) => panic!("ratio bomb must be rejected"),
             Err(err) => assert!(err.contains("ratio") || err.contains("limit")),
         }
+        Ok(())
+    }
+
+    fn stored_zip(entries: &[(&str, &[u8])], eocd_comment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, data) in entries {
+            let offset = out.len() as u32;
+            out.extend_from_slice(&SIG_LOCAL_HEADER.to_le_bytes());
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&SIG_CENTRAL_DIR.to_le_bytes());
+            cd.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&[0u8; 12]);
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&SIG_EOCD.to_le_bytes());
+        out.extend_from_slice(&[0u8; 4]);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&(eocd_comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(eocd_comment);
+        out
+    }
+
+    #[test]
+    fn eocd_comment_length_must_match_trailing_bytes() {
+        let fit = vec![7u8; 32];
+        let ok = stored_zip(&[("a.fit", &fit)], b"hi");
+        assert!(find_eocd(&ok).is_some());
+        assert_eq!(unwrap_fit_zip_bytes_checked(&ok).as_deref(), Ok(&fit[..]));
+
+        let mut trailing = ok.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(find_eocd(&trailing).is_none());
+
+        // A fake EOCD signature embedded in a comment must not be accepted.
+        let fake = stored_zip(&[("a.fit", &fit)], &stored_zip(&[], b"abcd")[..22]);
+        let real = find_eocd(&fake);
+        assert_eq!(real, Some(fake.len() - 22 - 22));
+    }
+
+    #[test]
+    fn local_header_fallback_prefers_fit_over_first_entry() {
+        let fit = vec![9u8; 40];
+        let mut zip = stored_zip(&[("notes.txt", &[1u8; 40]), ("ride.FIT", &fit)], b"");
+        // Corrupt the EOCD signature so only the local-header scan can succeed.
+        let eocd = find_eocd(&zip).unwrap_or(0);
+        zip[eocd] = 0;
+        assert_eq!(unwrap_fit_zip_bytes_checked(&zip).as_deref(), Ok(&fit[..]));
+    }
+
+    #[test]
+    fn highly_compressible_fit_below_ratio_floor_is_accepted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::best());
+        let data = vec![0u8; 400 * 1024];
+        encoder.write_all(&data)?;
+        let deflated = encoder.finish()?;
+        assert_eq!(
+            decompress_entry(&deflated, 8).map(|v| v.len()),
+            Ok(data.len())
+        );
         Ok(())
     }
 }

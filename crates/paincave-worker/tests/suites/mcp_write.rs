@@ -1,7 +1,7 @@
 use chrono::{Datelike, NaiveDate};
 use paincave_core::crypto::sha256_base64url;
-use paincave_worker::runtime::{HttpMethod, pct_encode, shift_day, today_utc_day};
-use serde_json::json;
+use paincave_worker::runtime::{HttpMethod, Runtime, pct_encode, shift_day, today_utc_day};
+use serde_json::{Value, json};
 use url::Url;
 
 use crate::common::{
@@ -136,6 +136,10 @@ fn enforces_guardrails_dry_run_block_constraints_and_projected_tsb() {
         .await;
         assert_eq!(moved["isError"], json!(false));
         assert_eq!(moved["structuredContent"]["new_date"], json!(upcoming_wed));
+        assert!(
+            moved["structuredContent"]["warnings"].is_array(),
+            "move response should include schedule warnings"
+        );
 
         let note = mcp_call(
             &rt,
@@ -156,6 +160,60 @@ fn enforces_guardrails_dry_run_block_constraints_and_projected_tsb() {
         )
         .await;
         assert_eq!(arch["isError"], json!(false));
+    });
+}
+
+#[test]
+fn update_dry_run_requires_existing_workout_and_unknown_fields_fail_loudly() {
+    run_local(|rt| async move {
+        let missing = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "update_workout",
+            json!({
+                "workout_id": "00000000-0000-0000-0000-000000000000",
+                "dry_run": true,
+                "spec": {
+                    "schema_version": 1,
+                    "sport": "cycling",
+                    "name": "Should not pass",
+                    "category": "endurance",
+                    "steps": [{ "type": "steady", "duration_s": 600, "target_ftp": 0.68 }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(missing["isError"], json!(true));
+        assert!(
+            missing["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Workout not found")
+        );
+
+        let unknown = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "create_workout",
+            json!({
+                "dry_run": true,
+                "spec": {
+                    "schema_version": 1,
+                    "sport": "running",
+                    "name": "Unknown target",
+                    "category": "intervals",
+                    "steps": [{ "type": "interval", "duration_s": 300, "target_zone": 5 }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(unknown["isError"], json!(true));
+        assert!(
+            unknown["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("target_zone")
+        );
     });
 }
 
@@ -366,4 +424,93 @@ fn oauth21_pkce_dcr_consent_and_refresh_token_rotation() {
         let mcp2 = mcp_call(&rt, &access_2, "get_athlete_context", json!({})).await;
         assert_eq!(mcp2["isError"], json!(false));
     });
+}
+
+#[test]
+fn workout_spec_schema_describes_repeat_steps_and_per_type_atomic_variants() {
+    run_local(|rt| async move {
+        let list = resp_val(
+            &rt.json_req(
+                HttpMethod::Post,
+                "https://paincave.test/mcp",
+                vec![("Authorization", &format!("Bearer {TEST_MCP_TOKEN}"))],
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            )
+            .await,
+        );
+        let tools = list["result"]["tools"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let create = tools.iter().find(|t| t["name"] == json!("create_workout"));
+        let variants = create
+            .map(|t| t["inputSchema"]["properties"]["spec"]["oneOf"].clone())
+            .unwrap_or_default();
+        let (cycling, running, strength) = (&variants[0], &variants[1], &variants[2]);
+
+        let cycling_steps = cycling["properties"]["steps"]["items"]["oneOf"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(cycling_steps.len(), 5, "repeat + 4 atomic variants");
+        let repeat = &cycling_steps[0];
+        let inner = repeat["properties"]["steps"]["items"]["oneOf"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(inner.len(), 4);
+        let steady = &inner[0];
+        assert_eq!(steady["properties"]["type"]["const"], json!("steady"));
+        assert_eq!(steady["additionalProperties"], json!(false));
+        assert!(steady["properties"].get("grade_pct").is_none());
+        let slope = &inner[2];
+        assert!(
+            slope["required"]
+                .as_array()
+                .is_some_and(|r| r.contains(&json!("grade_pct")))
+        );
+
+        let run_repeat_items =
+            &running["properties"]["steps"]["items"]["oneOf"][0]["properties"]["steps"]["items"];
+        assert_eq!(run_repeat_items["additionalProperties"], json!(false));
+        assert!(run_repeat_items["properties"].get("pace_zone").is_some());
+
+        assert_eq!(
+            strength["properties"]["blocks"]["items"]["properties"]["exercises"]["items"]["properties"]
+                ["rest_s"]["minimum"],
+            json!(0)
+        );
+    });
+}
+
+#[test]
+fn internal_tool_failures_are_sanitized_while_input_errors_stay_informative() {
+    run_local(|rt| async move {
+        let missing = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "archive_workout",
+            json!({ "workout_id": "does-not-exist" }),
+        )
+        .await;
+        assert_eq!(missing["isError"], json!(true));
+        assert!(resp_text_of(&missing).contains("Workout not found: does-not-exist"));
+
+        let broken = rt.db_run("DROP TABLE planned_sessions", &[]).await;
+        assert!(broken.is_ok());
+        let internal = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "move_or_cancel_session",
+            json!({ "session_id": "s1", "action": "delete" }),
+        )
+        .await;
+        assert_eq!(internal["isError"], json!(true));
+        let text = resp_text_of(&internal);
+        assert_eq!(text, "Internal error while processing the request");
+    });
+}
+
+fn resp_text_of(res: &Value) -> String {
+    res["content"][0]["text"].as_str().unwrap_or("").to_owned()
 }

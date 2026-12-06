@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 
 use crate::auth::require_ui_auth;
 use crate::runtime::{
-    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, is_valid_day, now_iso_utc, pct_decode,
-    row_bool, row_opt_f64, row_opt_i64, row_opt_str, row_str,
+    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, is_valid_day, normalize_timezone_name,
+    now_iso_utc, pct_decode, row_bool, row_opt_f64, row_opt_i64, row_opt_str, row_str,
 };
 use crate::services::pmc_store::{
     format_block_row, get_effective_thresholds, get_or_create_profile,
@@ -134,11 +134,15 @@ async fn put_profile(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppRe
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| row_str(&current, "display_name"));
-    let timezone = body
-        .timezone
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| row_str(&current, "timezone"));
+    let timezone = match body.timezone {
+        Some(value) => match normalize_timezone_name(&value) {
+            Some(tz) => tz,
+            None => {
+                return AppResponse::error(400, "timezone must be a valid IANA timezone name");
+            }
+        },
+        None => row_str(&current, "timezone"),
+    };
     let units = body.units.unwrap_or_else(|| row_str(&current, "units"));
     if units != "metric" && units != "imperial" {
         return AppResponse::error(400, "units must be metric or imperial");
@@ -332,8 +336,66 @@ fn validate_block_body(body: &UpsertBlockBody) -> Result<(), String> {
     {
         return Err("end_date must be YYYY-MM-DD".to_owned());
     }
+    if let Some(ref end_d) = body.end_date
+        && !end_d.is_empty()
+        && body.start_date > *end_d
+    {
+        return Err("start_date must be on or before end_date".to_owned());
+    }
+    if let Some(ref sport) = body.sport
+        && !matches!(
+            sport.as_str(),
+            "cycling" | "running" | "strength" | "mobility" | "other"
+        )
+    {
+        return Err(format!("INVALID_REQUEST: unknown sport '{sport}'"));
+    }
+    if let Some(ref target) = body.target_date
+        && !is_valid_day(target)
+    {
+        return Err("target_date must be YYYY-MM-DD".to_owned());
+    }
     if !(body.weekly_hours_target > 0.0 && body.weekly_hours_target <= 35.0) {
         return Err("weekly_hours_target must be > 0 and <= 35".to_owned());
+    }
+    if let Some(constraints) = body.constraints.as_ref()
+        && let Some(obj) = constraints.as_object()
+    {
+        let allowed = [
+            "mon",
+            "tue",
+            "wed",
+            "thu",
+            "fri",
+            "sat",
+            "sun",
+            "mon_max_min",
+            "tue_max_min",
+            "wed_max_min",
+            "thu_max_min",
+            "fri_max_min",
+            "sat_max_min",
+            "sun_max_min",
+        ];
+        for (key, value) in obj {
+            if !allowed.contains(&key.as_str()) {
+                return Err(format!("unknown training block constraint field '{key}'"));
+            }
+            if key.ends_with("_max_min") {
+                let Some(n) = value.as_i64() else {
+                    return Err(format!("constraint '{key}' must be an integer"));
+                };
+                if !(0..=1440).contains(&n) {
+                    return Err(format!("constraint '{key}' must be within 0..=1440"));
+                }
+            } else if value.as_str().is_none_or(|v| v != "rest" && v != "train") {
+                return Err(format!("constraint '{key}' must be 'rest' or 'train'"));
+            }
+        }
+    } else if let Some(constraints) = body.constraints.as_ref()
+        && !constraints.is_object()
+    {
+        return Err("constraints must be an object".to_owned());
     }
     Ok(())
 }

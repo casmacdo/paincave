@@ -5,10 +5,23 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::runtime::{
-    Runtime, SqlRow, SqlVal, iso_week_bounds, row_f64, row_i64, row_opt_f64, row_opt_i64,
-    row_opt_str, row_str, shift_day, today_utc_day,
+    Runtime, SqlRow, SqlVal, iso_week_bounds, local_day, row_f64, row_i64, row_opt_f64,
+    row_opt_i64, row_opt_str, row_str, shift_day, today_utc_day,
 };
 use paincave_core::physiology::{estimate_critical_power, to_fixed_dp};
+
+async fn athlete_local_today(rt: &dyn Runtime, user_id: &str) -> String {
+    match rt
+        .db_first(
+            "SELECT timezone FROM athlete_profile WHERE user_id = ?",
+            &[SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
+        _ => today_utc_day(rt),
+    }
+}
 use paincave_core::protocol::MmpPoint;
 
 /// Compute the full `/api/fitness/overview` and MCP `get_fitness_overview` payload.
@@ -18,7 +31,7 @@ pub async fn get_fitness_overview(
     days: i64,
 ) -> Result<Value, String> {
     let clamped_days = days.clamp(7, 365);
-    let today = today_utc_day(rt);
+    let today = athlete_local_today(rt, user_id).await;
     let start_day = shift_day(&today, -(clamped_days - 1)).unwrap_or_else(|| today.clone());
 
     let pmc_rows = rt
@@ -227,11 +240,15 @@ pub fn has_any_biometric_value(r: &SqlRow) -> bool {
 
 /// Format a DB `daily_biometrics` row cleanly.
 pub fn format_biometrics_row(r: &SqlRow) -> Value {
+    let resting_hr = row_opt_i64(r, "resting_hr_bpm").filter(|&hr| (35..=110).contains(&hr));
+    let rejected_resting_hr =
+        row_opt_i64(r, "resting_hr_bpm").filter(|&hr| !(35..=110).contains(&hr));
     json!({
         "day": row_str(r, "day"),
         "hrv_rmssd_ms": row_opt_f64(r, "hrv_rmssd_ms"),
         "hrv_status": row_opt_str(r, "hrv_status"),
-        "resting_hr_bpm": row_opt_i64(r, "resting_hr_bpm"),
+        "resting_hr_bpm": resting_hr,
+        "resting_hr_rejected": rejected_resting_hr.is_some(),
         "sleep_duration_s": row_opt_i64(r, "sleep_duration_s"),
         "sleep_deep_s": row_opt_i64(r, "sleep_deep_s"),
         "sleep_rem_s": row_opt_i64(r, "sleep_rem_s"),
@@ -266,7 +283,7 @@ fn mean_opt(vals: impl Iterator<Item = f64>, decimals: i32) -> Option<f64> {
 
 /// Compute 7-day vs 60-day readiness baseline from `daily_biometrics` (ignoring empty rows).
 pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Result<Value, String> {
-    let today = today_utc_day(rt);
+    let today = athlete_local_today(rt, user_id).await;
     let since_60d = shift_day(&today, -59).unwrap_or_else(|| today.clone());
     let since_7d = shift_day(&today, -6).unwrap_or_else(|| today.clone());
 
@@ -311,12 +328,20 @@ pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Res
             .filter_map(|r| row_opt_f64(r, "hrv_rmssd_ms")),
         1,
     );
+    let hrv_7d_n = recent_7d
+        .iter()
+        .filter(|r| row_opt_f64(r, "hrv_rmssd_ms").is_some())
+        .count();
     let hrv_baseline_avg = mean_opt(
         baseline_rows
             .iter()
             .filter_map(|r| row_opt_f64(r, "hrv_rmssd_ms")),
         1,
     );
+    let hrv_baseline_n = baseline_rows
+        .iter()
+        .filter(|r| row_opt_f64(r, "hrv_rmssd_ms").is_some())
+        .count();
     let hrv_delta_pct = match (hrv_7d_avg, hrv_baseline_avg) {
         (Some(cur), Some(base)) if base > 0.0 => {
             Some(to_fixed_dp(((cur - base) / base) * 100.0, 1))
@@ -327,15 +352,34 @@ pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Res
     let resting_hr_7d_avg = mean_opt(
         recent_7d
             .iter()
-            .filter_map(|r| row_opt_f64(r, "resting_hr_bpm")),
+            .filter_map(|r| row_opt_i64(r, "resting_hr_bpm"))
+            .filter(|&hr| (35..=110).contains(&hr))
+            .map(|hr| hr as f64),
         1,
     );
+    let resting_hr_7d_n = recent_7d
+        .iter()
+        .filter_map(|r| row_opt_i64(r, "resting_hr_bpm"))
+        .filter(|&hr| (35..=110).contains(&hr))
+        .count();
     let resting_hr_baseline_avg = mean_opt(
         baseline_rows
             .iter()
-            .filter_map(|r| row_opt_f64(r, "resting_hr_bpm")),
+            .filter_map(|r| row_opt_i64(r, "resting_hr_bpm"))
+            .filter(|&hr| (35..=110).contains(&hr))
+            .map(|hr| hr as f64),
         1,
     );
+    let resting_hr_baseline_n = baseline_rows
+        .iter()
+        .filter_map(|r| row_opt_i64(r, "resting_hr_bpm"))
+        .filter(|&hr| (35..=110).contains(&hr))
+        .count();
+    let resting_hr_rejected_n = valid_rows
+        .iter()
+        .filter_map(|r| row_opt_i64(r, "resting_hr_bpm"))
+        .filter(|&hr| !(35..=110).contains(&hr))
+        .count();
     let sleep_hours_7d_avg = mean_opt(
         recent_7d
             .iter()
@@ -358,9 +402,15 @@ pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Res
     Ok(json!({
         "latest": latest,
         "biometrics_days_available": valid_rows.len(),
+        "baseline_window_days": 60,
+        "hrv_7d_n": hrv_7d_n,
+        "hrv_baseline_n": hrv_baseline_n,
         "hrv_7d_avg": hrv_7d_avg,
         "hrv_baseline_avg": hrv_baseline_avg,
         "hrv_delta_pct": hrv_delta_pct,
+        "resting_hr_7d_n": resting_hr_7d_n,
+        "resting_hr_baseline_n": resting_hr_baseline_n,
+        "resting_hr_rejected_n": resting_hr_rejected_n,
         "resting_hr_7d_avg": resting_hr_7d_avg,
         "resting_hr_baseline_avg": resting_hr_baseline_avg,
         "sleep_hours_7d_avg": sleep_hours_7d_avg,
@@ -376,7 +426,7 @@ pub async fn get_biometrics_history(
     days: i64,
 ) -> Result<Value, String> {
     let clamped_days = days.clamp(7, 365);
-    let today = today_utc_day(rt);
+    let today = athlete_local_today(rt, user_id).await;
     let since = shift_day(&today, -(clamped_days - 1)).unwrap_or_else(|| today.clone());
 
     let raw_rows = rt
@@ -397,7 +447,17 @@ pub async fn get_biometrics_history(
         .filter(|r| has_any_biometric_value(r))
         .map(format_biometrics_row)
         .collect();
-    let summary = compute_biometrics_baseline(rt, user_id).await?;
+    let mut summary = compute_biometrics_baseline(rt, user_id).await?;
+    if let Some(obj) = summary.as_object_mut() {
+        obj.insert(
+            "rows_returned".to_owned(),
+            serde_json::Value::from(biometrics.len()),
+        );
+        obj.insert(
+            "biometrics_days_available".to_owned(),
+            serde_json::Value::from(biometrics.len()),
+        );
+    }
 
     Ok(json!({
         "days": clamped_days,

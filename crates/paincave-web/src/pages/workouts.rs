@@ -1776,7 +1776,7 @@ pub fn WorkoutsPage(
                             _ => None,
                         };
                         let run_steps = match parsed {
-                            Some(AnyWorkoutSpec::Running(ref spec)) => Some(flatten_run_workout(spec, tp)),
+                            Some(AnyWorkoutSpec::Running(ref spec)) => flatten_run_workout(spec, tp).ok(),
                             _ => None,
                         };
                         let strength_blocks = match parsed {

@@ -5,6 +5,54 @@ use crate::physiology::RideMetricsResult;
 use crate::protocol::TelemetrySample;
 
 const FIT_EPOCH_UNIX_S: i64 = 631_065_600;
+const ELEVATION_HYSTERESIS_M: f64 = 1.0;
+
+struct LapSummary {
+    start_ts: u32,
+    elapsed_s: u32,
+    timer_s: u32,
+    distance_m: f64,
+    avg_hr: u8,
+    max_hr: u8,
+    avg_cadence: u8,
+    avg_power: u16,
+    max_power: u16,
+}
+
+fn compute_interval_laps(
+    samples: &[TelemetrySample],
+    distances_m: &[f64],
+    metrics: &RideMetricsResult,
+    start_fit_ts: u32,
+) -> Vec<LapSummary> {
+    let mut laps = Vec::new();
+    for interval in &metrics.intervals {
+        let idxs: Vec<usize> = samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.step_index == Some(interval.step_index))
+            .map(|(i, _)| i)
+            .collect();
+        let (Some(&first), Some(&last)) = (idxs.first(), idxs.last()) else {
+            continue;
+        };
+        let before = first.checked_sub(1).map_or(0.0, |i| distances_m[i]);
+        let max_power = idxs.iter().filter_map(|&i| samples[i].watts).max();
+        laps.push(LapSummary {
+            start_ts: start_fit_ts.saturating_add(samples[first].t_s),
+            elapsed_s: samples[last].t_s.saturating_sub(samples[first].t_s) + 1,
+            timer_s: interval.actual_duration_s,
+            distance_m: (distances_m[last] - before).max(0.0),
+            avg_hr: interval.avg_hr.map_or(0xff, |h| h.min(254) as u8),
+            max_hr: interval.max_hr.map_or(0xff, |h| h.min(254) as u8),
+            avg_cadence: interval.avg_cadence.map_or(0xff, |c| c.min(254) as u8),
+            avg_power: interval.actual_avg_watts.unwrap_or(0xffff),
+            max_power: max_power.unwrap_or(0xffff),
+        });
+    }
+    laps.sort_by_key(|lap| lap.start_ts);
+    laps
+}
 
 fn to_fit_timestamp(utc: DateTime<Utc>) -> u32 {
     (utc.timestamp() - FIT_EPOCH_UNIX_S).clamp(0, i64::from(u32::MAX - 1)) as u32
@@ -105,7 +153,9 @@ pub fn encode_cycling_fit(
     let mut cumulative_distance_m = 0.0_f64;
     let mut synthetic_distance_m: Option<f64> = None;
     let mut max_power: Option<u16> = None;
-    let mut prev_elevation_m: Option<f64> = None;
+    let mut ref_elevation_m: Option<f64> = None;
+    let mut prev_t_s: Option<u32> = None;
+    let mut record_distances_m: Vec<f64> = Vec::with_capacity(samples.len());
     let mut total_ascent_m = 0.0_f64;
     let mut total_descent_m = 0.0_f64;
 
@@ -125,21 +175,28 @@ pub fn encode_cycling_fit(
                 cumulative_distance_m
             }
         } else {
+            let dt_s = prev_t_s.map_or(0, |prev| s.t_s.saturating_sub(prev));
             if let Some(ms) = speed_ms {
-                cumulative_distance_m += ms;
+                cumulative_distance_m += ms * f64::from(dt_s);
             }
             cumulative_distance_m
         };
+        prev_t_s = Some(s.t_s);
+        record_distances_m.push(dist_m);
         if let Some(elev) = s.elevation_m.filter(|e| e.is_finite()) {
-            if let Some(prev) = prev_elevation_m {
-                let delta = elev - prev;
-                if delta > 0.0 {
-                    total_ascent_m += delta;
-                } else if delta < 0.0 {
-                    total_descent_m += -delta;
+            match ref_elevation_m {
+                None => ref_elevation_m = Some(elev),
+                Some(reference) => {
+                    let delta = elev - reference;
+                    if delta >= ELEVATION_HYSTERESIS_M {
+                        total_ascent_m += delta;
+                        ref_elevation_m = Some(elev);
+                    } else if delta <= -ELEVATION_HYSTERESIS_M {
+                        total_descent_m += -delta;
+                        ref_elevation_m = Some(elev);
+                    }
                 }
             }
-            prev_elevation_m = Some(elev);
         }
         let dist_cm = (dist_m * 100.0).round().clamp(0.0, (u32::MAX - 1) as f64) as u32;
         let speed_mms = speed_ms.map_or(0xffff, |ms| (ms * 1000.0).round().min(65534.0) as u16);
@@ -251,21 +308,50 @@ pub fn encode_cycling_fit(
             (39, 1, 0x00),
         ],
     );
-    data.push(0x03);
-    data.extend_from_slice(&end_fit_ts.to_le_bytes());
-    data.extend_from_slice(&start_fit_ts.to_le_bytes());
-    data.extend_from_slice(&total_elapsed_ms.to_le_bytes());
-    data.extend_from_slice(&total_timer_ms.to_le_bytes());
-    data.extend_from_slice(&total_dist_cm.to_le_bytes());
-    data.push(avg_hr_u8);
-    data.push(max_hr_u8);
-    data.push(avg_cad_u8);
-    data.extend_from_slice(&avg_pwr_u16.to_le_bytes());
-    data.extend_from_slice(&max_pwr_u16.to_le_bytes());
-    data.extend_from_slice(&total_ascent_u16.to_le_bytes());
-    data.extend_from_slice(&total_descent_u16.to_le_bytes());
-    data.push(2);
-    data.push(sub_sport);
+    let interval_laps = compute_interval_laps(samples, &record_distances_m, metrics, start_fit_ts);
+    let mut push_lap = |lap: &LapSummary, ascent: u16, descent: u16| {
+        let lap_end_ts = lap.start_ts.saturating_add(lap.elapsed_s);
+        let lap_dist_cm = (lap.distance_m * 100.0)
+            .round()
+            .clamp(0.0, (u32::MAX - 1) as f64) as u32;
+        data.push(0x03);
+        data.extend_from_slice(&lap_end_ts.to_le_bytes());
+        data.extend_from_slice(&lap.start_ts.to_le_bytes());
+        data.extend_from_slice(&lap.elapsed_s.saturating_mul(1000).to_le_bytes());
+        data.extend_from_slice(&lap.timer_s.saturating_mul(1000).to_le_bytes());
+        data.extend_from_slice(&lap_dist_cm.to_le_bytes());
+        data.push(lap.avg_hr);
+        data.push(lap.max_hr);
+        data.push(lap.avg_cadence);
+        data.extend_from_slice(&lap.avg_power.to_le_bytes());
+        data.extend_from_slice(&lap.max_power.to_le_bytes());
+        data.extend_from_slice(&ascent.to_le_bytes());
+        data.extend_from_slice(&descent.to_le_bytes());
+        data.push(2);
+        data.push(sub_sport);
+    };
+    if interval_laps.is_empty() {
+        push_lap(
+            &LapSummary {
+                start_ts: start_fit_ts,
+                elapsed_s: metrics.elapsed_s,
+                timer_s: metrics.duration_s,
+                distance_m: total_dist_m,
+                avg_hr: avg_hr_u8,
+                max_hr: max_hr_u8,
+                avg_cadence: avg_cad_u8,
+                avg_power: avg_pwr_u16,
+                max_power: max_pwr_u16,
+            },
+            total_ascent_u16,
+            total_descent_u16,
+        );
+    } else {
+        for lap in &interval_laps {
+            push_lap(lap, 0xffff, 0xffff);
+        }
+    }
+    let num_laps = interval_laps.len().max(1).min(usize::from(u16::MAX)) as u16;
 
     push_def(
         &mut data,
@@ -308,7 +394,7 @@ pub fn encode_cycling_fit(
     data.extend_from_slice(&max_pwr_u16.to_le_bytes());
     data.extend_from_slice(&total_ascent_u16.to_le_bytes());
     data.extend_from_slice(&total_descent_u16.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&num_laps.to_le_bytes());
     data.extend_from_slice(&np_u16.to_le_bytes());
     data.extend_from_slice(&tss_tenths.to_le_bytes());
     data.extend_from_slice(&if_thousandths.to_le_bytes());

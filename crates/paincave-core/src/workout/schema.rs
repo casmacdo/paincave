@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde_json::Value;
 
 pub const WORKOUT_CATEGORIES: [&str; 10] = [
     "recovery",
@@ -63,6 +64,7 @@ impl WorkoutCategory {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SteadyStep {
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +80,7 @@ pub struct SteadyStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RampStep {
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -97,6 +100,7 @@ pub struct RampStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlopeStep {
     pub duration_s: u32,
     pub grade_pct: f64,
@@ -109,6 +113,7 @@ pub struct SlopeStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FreeRideStep {
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +127,7 @@ pub struct FreeRideStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AtomicStep {
     Steady(SteadyStep),
@@ -275,6 +281,7 @@ impl AtomicStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepeatStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -303,8 +310,7 @@ impl RepeatStep {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkoutStep {
     Repeat(RepeatTagStep),
     Atomic(AtomicStep),
@@ -312,6 +318,7 @@ pub enum WorkoutStep {
 
 // Helper for unambiguous tagged repeat vs atomic deserialization
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RepeatTagStep {
     #[serde(rename = "type")]
     pub step_type: RepeatLiteral,
@@ -339,6 +346,62 @@ impl RepeatTagStep {
     }
 }
 
+impl Serialize for WorkoutStep {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Repeat(repeat) => repeat.serialize(serializer),
+            Self::Atomic(atomic) => atomic.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkoutStep {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if let Some(duration) = value.get("duration_s").and_then(Value::as_i64)
+            && duration < 0
+        {
+            return Err(D::Error::custom(
+                "workout step field 'duration_s' must be a positive integer",
+            ));
+        }
+        if let Some(steps) = value.get("steps").and_then(Value::as_array) {
+            for step in steps {
+                if let Some(duration) = step.get("duration_s").and_then(Value::as_i64)
+                    && duration < 0
+                {
+                    return Err(D::Error::custom(
+                        "workout step field 'duration_s' must be a positive integer",
+                    ));
+                }
+            }
+        }
+        let step_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| D::Error::custom("workout step requires string field 'type'"))?;
+        match step_type {
+            "repeat" => serde_json::from_value::<RepeatTagStep>(value)
+                .map(Self::Repeat)
+                .map_err(D::Error::custom),
+            "steady" | "ramp" | "slope" | "free_ride" => {
+                serde_json::from_value::<AtomicStep>(value)
+                    .map(Self::Atomic)
+                    .map_err(D::Error::custom)
+            }
+            other => Err(D::Error::custom(format!(
+                "unknown workout step type '{other}'"
+            ))),
+        }
+    }
+}
+
 impl WorkoutStep {
     pub fn repeat(label: Option<String>, count: u16, steps: Vec<AtomicStep>) -> Self {
         Self::Repeat(RepeatTagStep {
@@ -358,6 +421,7 @@ impl WorkoutStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkoutSpec {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]

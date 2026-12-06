@@ -162,4 +162,82 @@ mod tests {
         assert_eq!(descent.value().to_string(), "2");
         Ok(())
     }
+
+    #[test]
+    fn encodes_one_lap_per_interval_and_integrates_distance_over_real_dt() -> anyhow::Result<()> {
+        use crate::protocol::{FlattenedStep, WorkoutStepMode};
+
+        let samples: Vec<TelemetrySample> = (0..120)
+            .map(|t| TelemetrySample {
+                t_s: t,
+                watts: Some(200),
+                hr_bpm: Some(140),
+                cadence_rpm: Some(90),
+                speed_kph: Some(36.0),
+                target_watts: Some(200),
+                step_index: Some(usize::from(t >= 60)),
+                erg_bias_pct: Some(100),
+                synthetic_route: false,
+                lat_deg: None,
+                lon_deg: None,
+                elevation_m: None,
+                distance_m: None,
+                grade_pct: None,
+            })
+            .collect();
+        let steps: Vec<FlattenedStep> = (0..2)
+            .map(|i| FlattenedStep {
+                step_index: i,
+                label: format!("Step {i}"),
+                start_offset_s: (i as u32) * 60,
+                duration_s: 60,
+                mode: WorkoutStepMode::Erg,
+                watts_start: Some(200),
+                watts_end: Some(200),
+                grade_pct: None,
+                resistance_pct: None,
+                cadence_rpm: None,
+                text_cue: None,
+                is_work_interval: true,
+            })
+            .collect();
+        let metrics = compute_ride_metrics(
+            &samples,
+            260,
+            Some(172),
+            Some(190),
+            Some(72.0),
+            Some(&steps),
+        );
+        assert_eq!(metrics.intervals.len(), 2);
+
+        let parsed = fitparser::from_bytes(&encode_cycling_fit(Utc::now(), &samples, &metrics))?;
+        let laps = parsed
+            .iter()
+            .filter(|m| m.kind() == fitparser::profile::MesgNum::Lap)
+            .count();
+        assert_eq!(laps, 2);
+
+        let session = parsed
+            .iter()
+            .find(|m| m.kind() == fitparser::profile::MesgNum::Session)
+            .ok_or_else(|| anyhow::anyhow!("session message is present"))?;
+        let num_laps = session
+            .fields()
+            .iter()
+            .find(|f| f.name() == "num_laps")
+            .ok_or_else(|| anyhow::anyhow!("num_laps is present"))?;
+        assert_eq!(num_laps.value().to_string(), "2");
+
+        let last_distance = parsed
+            .iter()
+            .rfind(|m| m.kind() == fitparser::profile::MesgNum::Record)
+            .and_then(|m| m.fields().iter().find(|f| f.name() == "distance"))
+            .ok_or_else(|| anyhow::anyhow!("record distance is present"))?
+            .value()
+            .to_string()
+            .parse::<f64>()?;
+        assert!((last_distance - 1190.0).abs() < 0.5);
+        Ok(())
+    }
 }

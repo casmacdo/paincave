@@ -12184,11 +12184,11 @@
     "efficiency_factor": 1.44,
     "pw_hr_decoupling": 8.87,
     "hrr_60s": 28,
-    "time_gt_90_hrmax_s": 252,
+    "time_gt_90_hrmax_s": 221,
     "avg_cadence": 87,
     "compliance_pct": 98.7,
     "power_zones": {
-      "z1": 323,
+      "z1": 321,
       "z2": 337,
       "z3": 0,
       "z4": 379,

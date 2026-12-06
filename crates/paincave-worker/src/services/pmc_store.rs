@@ -5,14 +5,27 @@ use serde_json::{Value, json};
 
 use crate::auth::ensure_athlete_profile;
 use crate::runtime::{
-    Runtime, SqlRow, SqlVal, iso_week_bounds, now_iso_utc, parse_json_or, row_bool, row_f64,
-    row_i64, row_opt_f64, row_opt_i64, row_opt_str, row_str, shift_day, today_utc_day,
+    Runtime, SqlRow, SqlVal, iso_week_bounds, local_day, now_iso_utc, parse_json_or, row_bool,
+    row_f64, row_i64, row_opt_f64, row_opt_i64, row_opt_str, row_str, shift_day, today_utc_day,
 };
 use paincave_core::physiology::{DailyPmcOptions, DailyPmcPoint, DailyTssInput, compute_daily_pmc};
 
 /// Default threshold fallbacks when the athlete has not recorded any threshold snapshot yet.
 pub const DEFAULT_FTP_WATTS: i64 = 250;
 pub const DEFAULT_THRESHOLD_PACE_S_PER_KM: f64 = 270.0;
+
+async fn athlete_local_today(rt: &dyn Runtime, user_id: &str) -> String {
+    match rt
+        .db_first(
+            "SELECT timezone FROM athlete_profile WHERE user_id = ?",
+            &[SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
+        _ => today_utc_day(rt),
+    }
+}
 
 /// Serialized threshold snapshot returned across API routes and MCP tools.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,7 +229,7 @@ pub async fn recompute_pmc_from_day(
     user_id: &str,
     from_day: &str,
 ) -> Result<Vec<DailyPmcPoint>, String> {
-    let today = today_utc_day(rt);
+    let today = athlete_local_today(rt, user_id).await;
 
     let prior_day_row = rt
         .db_first(
@@ -349,7 +362,7 @@ pub async fn project_pmc_with_planned_sessions(
     user_id: &str,
     target_end_day: &str,
 ) -> Result<Vec<DailyPmcPoint>, String> {
-    let today = today_utc_day(rt);
+    let today = athlete_local_today(rt, user_id).await;
     let max_end_day = shift_day(&today, 365).unwrap_or_else(|| today.clone());
     let end_day = if target_end_day < today.as_str() {
         today.as_str()

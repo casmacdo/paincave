@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::runtime::{
-    Runtime, SqlVal, is_valid_day, now_iso_utc, row_opt_str, row_str, shift_day, today_utc_day,
+    Runtime, SqlVal, is_valid_day, local_day, now_iso_utc, row_opt_str, row_str, shift_day,
+    today_utc_day,
 };
 use crate::services::garmin_client::{
     GarminClientError, download_garmin_activity_fit, fetch_garmin_activities,
@@ -98,7 +99,16 @@ pub async fn sync_garmin_user(
     };
     let had_prior_sync = row_opt_str(&conn, "last_sync_at").is_some();
 
-    let today = today_utc_day(rt);
+    let today = match rt
+        .db_first(
+            "SELECT timezone FROM athlete_profile WHERE user_id = ?",
+            &[SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
+        _ => today_utc_day(rt),
+    };
     let (start_day, end_day, default_cap) = match (&opts.start_date, &opts.end_date) {
         (Some(s), Some(e)) if is_valid_day(s) && is_valid_day(e) && s.as_str() <= e.as_str() => {
             (s.clone(), e.clone(), 8usize)
@@ -401,7 +411,7 @@ fn build_garmin_ingest_payload(
     telemetry: &[TelemetrySample],
 ) -> (RideUploadSummary, IngestRideOptions) {
     let ride_uuid = paincave_core::crypto::generate_uuid_v4();
-    let laps: Vec<ActivityLapInput> = parsed
+    let mut laps: Vec<ActivityLapInput> = parsed
         .map(|p| {
             p.laps
                 .iter()
@@ -458,6 +468,19 @@ fn build_garmin_ingest_payload(
         } else {
             None
         };
+
+        if let Some(rm) = rm.as_ref() {
+            for lap in &mut laps {
+                if let Some(computed) = rm
+                    .laps
+                    .iter()
+                    .find(|candidate| candidate.lap_index == lap.lap_index)
+                {
+                    lap.gap_s_per_km = computed.gap_s_per_km;
+                    lap.avg_cadence = computed.avg_cadence;
+                }
+            }
+        }
 
         let avg_pace = rm.as_ref().and_then(|m| m.avg_pace_s_per_km).or_else(|| {
             distance_m
@@ -532,7 +555,11 @@ fn build_garmin_ingest_payload(
             fit_bytes: Some(fit_bytes),
             skip_pmc_recompute: true,
             sport: Some("running".to_owned()),
-            sub_sport: parsed.and_then(|p| p.sub_sport.map(|s| s.to_string())),
+            sub_sport: parsed.and_then(|p| {
+                p.sub_sport_name
+                    .clone()
+                    .or_else(|| p.sub_sport.map(|s| s.to_string()))
+            }),
             external_provider: Some("garmin_personal".to_owned()),
             external_id: Some(act.activity_id.clone()),
             distance_m: rm.as_ref().map(|m| m.distance_m).or(distance_m),
@@ -549,7 +576,7 @@ fn build_garmin_ingest_payload(
     }
 
     // Cycling / strength / other
-    let cm = if !telemetry.is_empty() && sport == "cycling" {
+    let cm = if !telemetry.is_empty() {
         Some(compute_ride_metrics(
             telemetry, ftp, lthr, hrmax, weight_kg, None,
         ))
@@ -561,7 +588,7 @@ fn build_garmin_ingest_payload(
         .as_ref()
         .map(|m| m.tss)
         .filter(|&t| t > 0.0)
-        .unwrap_or_else(|| to_fixed_dp((f64::from(duration_s) / 3600.0) * 50.0, 1));
+        .unwrap_or_else(|| to_fixed_dp((f64::from(duration_s) / 3600.0) * 40.0, 1));
 
     let summary = RideUploadSummary {
         ride_uuid,
@@ -615,7 +642,11 @@ fn build_garmin_ingest_payload(
         fit_bytes: Some(fit_bytes),
         skip_pmc_recompute: true,
         sport: Some(sport.to_owned()),
-        sub_sport: parsed.and_then(|p| p.sub_sport.map(|s| s.to_string())),
+        sub_sport: parsed.and_then(|p| {
+            p.sub_sport_name
+                .clone()
+                .or_else(|| p.sub_sport.map(|s| s.to_string()))
+        }),
         external_provider: Some("garmin_personal".to_owned()),
         external_id: Some(act.activity_id.clone()),
         distance_m,

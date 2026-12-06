@@ -6,6 +6,12 @@ Authentication:
 - CLI / Desktop clients (Antigravity, Claude Code, Cursor): `Authorization: Bearer <MCP_BEARER_TOKEN>` (validated with SHA-256 + `crypto.subtle.timingSafeEqual`).
 - Web / Mobile clients (Claude Web, ChatGPT Connectors): OAuth 2.1 via `@cloudflare/workers-oauth-provider` (Phase M3/M7).
 
+Current tool inventory:
+- **Read tools (16):** `get_health_and_training_brief`, `get_biometrics_history`, `get_athlete_context`, `get_fitness_overview`, `list_recent_rides`, `list_activities`, `get_ride_detail`, `get_activity_detail`, `get_ride_timeseries`, `get_calendar`, `list_workouts`, `get_workout`, `export_workout`, `compare_activities`, `get_aerobic_trends`, `get_training_history_summary`.
+- **Write tools (14):** `create_workout`, `update_workout`, `schedule_workout`, `schedule_batch`, `move_or_cancel_session`, `upsert_training_block`, `save_memory_note`, `update_memory_note`, `archive_memory_note`, `update_activity_metadata`, `archive_workout`, `save_coaching_note`, `archive_coaching_note`, `log_threshold_update`.
+
+Compatibility aliases: `list_recent_rides` remains an alias of `list_activities` with ride-oriented defaults, `get_ride_detail` remains an alias of `get_activity_detail`, and `save_coaching_note` remains an alias of `save_memory_note`. New integrations should use the standalone activity/memory tools.
+
 ---
 
 ## 1. Read Tools (Training Context & Analysis)
@@ -35,13 +41,20 @@ Returns complete baseline context in one call:
 ### `get_ride_timeseries` *(On-demand drill-down)*
 - Input: `{ ride_uuid: string, bucket_seconds?: number (default 30, min 5, max 300) }`
 - Reads `.fit` from R2 and returns downsampled `[{ t_s, watts, hr_bpm, cadence_rpm, target_watts }]` so the LLM can inspect a specific fade or anomaly without blowing context limits.
+- Timeseries is not requested when `fit_bytes` is zero. Running cadence is normalized by doubling the raw value; strength and cycling cadence are returned as stored.
 
 ### `get_calendar`
 - Input: `{ start_date: "YYYY-MM-DD", end_date: "YYYY-MM-DD" }`
+- The requested span is capped at 366 days.
 - Returns all `planned_sessions` (with embedded workout summary & predicted TSS/IF) and completed `rides` in that date window, plus projected CTL/ATL/TSB if all planned sessions are completed.
 
 ### `list_workouts` / `get_workout`
 - Lists saved library workouts (filtered by category or search query) or fetches full `WorkoutSpec` JSON + predicted load.
+- Text search escapes `\`, `%`, and `_` as literal characters.
+
+### `export_workout`
+- Input: `{ workout_id: string, format: "zwo" | "erg" | "mrc" | "fit" }`
+- Cycling, running, and strength workout exports support the `zwo`, `erg`, `mrc`, and `fit` formats as applicable. MRC output uses `MINUTES PERCENT` lines.
 
 ---
 
@@ -65,6 +78,7 @@ Every write tool validates strict Zod schemas + physiological guardrails and ret
 
 ### `move_or_cancel_session`
 - Input: `{ session_id: string, action: "move" | "skip" | "delete", new_date?: "YYYY-MM-DD", reason?: string }`
+- Move responses include schedule warnings for the target date. The moved session is excluded from those checks so it does not warn against itself.
 
 ### `upsert_training_block`
 - Input: `{ id?: string, name: string, goal_event?: string, target_date?: "YYYY-MM-DD", phase: "base"|"build"|"peak"|"taper"|"recovery", weekly_hours_target: number, constraints_json: Record<string, unknown>, active: boolean }`

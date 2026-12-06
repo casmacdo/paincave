@@ -124,6 +124,7 @@ pub fn map_fit_sport_code(
 
 pub fn map_fit_sub_sport_name(sub_sport: Option<u8>) -> Option<&'static str> {
     match sub_sport {
+        Some(0) => Some("generic"),
         Some(1) => Some("treadmill"),
         Some(2) => Some("street"),
         Some(3) => Some("trail"),
@@ -132,7 +133,31 @@ pub fn map_fit_sub_sport_name(sub_sport: Option<u8>) -> Option<&'static str> {
         Some(6) => Some("indoor_cycling"),
         Some(7) => Some("road"),
         Some(8) => Some("mountain"),
+        Some(9) => Some("downhill"),
+        Some(10) => Some("cyclocross"),
+        Some(11) => Some("handcycling"),
+        Some(12) => Some("track_cycling"),
+        Some(13) => Some("gravel"),
+        Some(14) => Some("e_bike"),
+        Some(16) => Some("gravel"),
         Some(20) => Some("strength_training"),
+        Some(26) => Some("indoor_cardio"),
+        Some(27) => Some("hiit"),
+        Some(28) => Some("rowing"),
+        Some(29) => Some("elliptical"),
+        Some(30) => Some("stair_climber"),
+        Some(31) => Some("skiing"),
+        Some(32) => Some("snowboarding"),
+        Some(33) => Some("cross_country_skiing"),
+        Some(34) => Some("stand_up_paddleboarding"),
+        Some(35) => Some("kayaking"),
+        Some(36) => Some("surfing"),
+        Some(37) => Some("wind_kitesurfing"),
+        Some(38) => Some("swim"),
+        Some(39) => Some("open_water"),
+        Some(40) => Some("pool"),
+        Some(41) => Some("walking"),
+        Some(42) => Some("hiking"),
         Some(43..=45) => Some("mobility"),
         Some(58) => Some("virtual_activity"),
         _ => None,
@@ -328,7 +353,8 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         let mut distance_m: Option<f64> = None;
         let mut lat_deg: Option<f64> = None;
         let mut lon_deg: Option<f64> = None;
-        let mut elevation_m: Option<f64> = None;
+        let mut legacy_elevation_m: Option<f64> = None;
+        let mut enhanced_elevation_m: Option<f64> = None;
 
         let mut lap_start_ts: Option<u32> = None;
         let mut lap_elapsed_s: Option<u32> = None;
@@ -376,10 +402,15 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                         }
                     }
                     (2, 2) if val != 0xffff => {
-                        elevation_m = Some(to_fixed_dp(f64::from(val) / 5.0 - 500.0, 1));
+                        legacy_elevation_m = Some(to_fixed_dp(f64::from(val) / 5.0 - 500.0, 1));
                     }
                     (78, 4) if val != u32::MAX => {
-                        elevation_m = Some(to_fixed_dp(f64::from(val) / 5.0 - 500.0, 1));
+                        if let Some(raw) = read_sint32(fit_bytes, field_offset, def.little_endian)
+                            && raw != i32::MAX
+                        {
+                            enhanced_elevation_m =
+                                Some(to_fixed_dp(f64::from(raw) / 5.0 - 500.0, 1));
+                        }
                     }
                     (3, 1) if val != 0xff => hr = Some(val as u8),
                     (4, 1) if val != 0xff => cadence = Some(val as u8),
@@ -472,7 +503,7 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                 distance_m,
                 lat_deg,
                 lon_deg,
-                elevation_m,
+                elevation_m: enhanced_elevation_m.or(legacy_elevation_m),
             });
         } else if def.global_msg_num == 19 {
             if laps.len() >= MAX_FIT_LAPS {

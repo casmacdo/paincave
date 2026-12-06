@@ -67,6 +67,10 @@ impl TestRuntime {
                 "0007",
                 include_str!("../../migrations/0007_routes_default_and_loop.sql"),
             ),
+            (
+                "0008",
+                include_str!("../../migrations/0008_audit_hardening.sql"),
+            ),
         ] {
             conn.execute_batch(sql)
                 .map_err(|e| format!("migration {idx} failed: {e}"))?;

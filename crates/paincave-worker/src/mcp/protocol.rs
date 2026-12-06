@@ -198,10 +198,13 @@ async fn handle_single_rpc(rt: &dyn Runtime, user_id: &str, raw: &Value) -> Opti
                         "structuredContent": structured,
                     })
                 }
-                Err(msg) => json!({
-                    "isError": true,
-                    "content": [{ "type": "text", "text": msg }],
-                }),
+                Err(err) => {
+                    err.log(rt, tool_name);
+                    json!({
+                        "isError": true,
+                        "content": [{ "type": "text", "text": err.client_message() }],
+                    })
+                }
             };
 
             Some(json!({

@@ -10,6 +10,17 @@ use crate::workout::schema::{
 };
 
 const MAX_IMPORT_BYTES: usize = 512 * 1024;
+const MAX_IMPORT_STEPS: usize = 100;
+
+fn ensure_step_limit(steps: &[WorkoutStep], kind: &str) -> Result<(), String> {
+    if steps.len() > MAX_IMPORT_STEPS {
+        return Err(format!(
+            "{kind} file contains {} steps, exceeding the {MAX_IMPORT_STEPS}-step limit; simplify or merge steps and re-import",
+            steps.len()
+        ));
+    }
+    Ok(())
+}
 
 static RE_ZWO_ATTR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"([A-Za-z_][A-Za-z0-9_:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
@@ -244,10 +255,13 @@ fn find_closing_tag_ci(haystack: &str, from: usize, tag_lower: &str) -> Option<(
 }
 
 /// Scans top-level ZWO workout step elements without needing regex backreferences.
+/// A malformed element (no closing tag, or one that would swallow a later element of the
+/// same type) is skipped on its own; it never discards well-formed siblings.
 fn scan_zwo_elements(body: &str) -> Vec<ZwoElement<'_>> {
     let mut elements = Vec::new();
     let mut search_from = 0usize;
-    let mut missing_close = [false; 6];
+    // Once no closing tag exists past a position for a tag type, later searches can't succeed either.
+    let mut no_close_from: [Option<usize>; 6] = [None; 6];
 
     while let Some(caps) = RE_ZWO_OPEN_STEP.captures_at(body, search_from) {
         let Some(full_match) = caps.get(0) else {
@@ -256,29 +270,36 @@ fn scan_zwo_elements(body: &str) -> Vec<ZwoElement<'_>> {
         let Some(tag_match) = caps.get(1) else {
             break;
         };
-        let raw_tag = tag_match.as_str();
-        let tag_lower = raw_tag.to_ascii_lowercase();
+        let tag_lower = tag_match.as_str().to_ascii_lowercase();
         let raw_attrs = caps.get(2).map_or("", |m| m.as_str());
 
-        if let Some(stripped) = raw_attrs.strip_suffix('/') {
+        if let Some(stripped) = raw_attrs.trim_end().strip_suffix('/') {
             elements.push(ZwoElement {
                 tag_lower,
                 attrs_str: stripped,
                 inner: "",
             });
             search_from = full_match.end();
+            continue;
+        }
+
+        let slot = match tag_lower.as_str() {
+            "steadystate" => 0,
+            "warmup" => 1,
+            "cooldown" => 2,
+            "ramp" => 3,
+            "intervalst" => 4,
+            _ => 5,
+        };
+        let closable = no_close_from[slot].is_none_or(|p| full_match.end() < p);
+        let close = if closable {
+            find_closing_tag_ci(body, full_match.end(), &tag_lower)
         } else {
-            let slot = match tag_lower.as_str() {
-                "steadystate" => 0,
-                "warmup" => 1,
-                "cooldown" => 2,
-                "ramp" => 3,
-                "intervalst" => 4,
-                _ => 5,
-            };
-            if !missing_close[slot]
-                && let Some((c_start, c_end)) =
-                    find_closing_tag_ci(body, full_match.end(), &tag_lower)
+            None
+        };
+        match close {
+            Some((c_start, c_end))
+                if !contains_open_tag(&body[full_match.end()..c_start], &tag_lower) =>
             {
                 elements.push(ZwoElement {
                     tag_lower,
@@ -286,13 +307,29 @@ fn scan_zwo_elements(body: &str) -> Vec<ZwoElement<'_>> {
                     inner: &body[full_match.end()..c_start],
                 });
                 search_from = c_end;
-            } else {
-                missing_close[slot] = true;
+            }
+            Some(_) => search_from = full_match.end(),
+            None => {
+                if closable {
+                    no_close_from[slot] = Some(full_match.end());
+                }
                 search_from = full_match.end();
             }
         }
     }
     elements
+}
+
+/// Whether `inner` holds a non-self-closing opening tag of the same type, meaning the
+/// enclosing element was never closed itself and its closing tag belongs to a later sibling.
+fn contains_open_tag(inner: &str, tag_lower: &str) -> bool {
+    RE_ZWO_OPEN_STEP.captures_iter(inner).any(|c| {
+        c.get(1)
+            .is_some_and(|m| m.as_str().eq_ignore_ascii_case(tag_lower))
+            && !c
+                .get(2)
+                .is_some_and(|a| a.as_str().trim_end().ends_with('/'))
+    })
 }
 
 pub fn import_zwo_xml(xml_text: &str, fallback_name: &str) -> Result<WorkoutSpec, String> {
@@ -475,7 +512,7 @@ pub fn import_zwo_xml(xml_text: &str, fallback_name: &str) -> Result<WorkoutSpec
         return Err("No valid workout intervals found in .zwo file".to_string());
     }
 
-    steps.truncate(100);
+    ensure_step_limit(&steps, ".zwo")?;
     let resolved_cat = category.unwrap_or_else(|| infer_category_from_steps(&steps));
     let mut spec = WorkoutSpec {
         schema_version: 1,
@@ -634,7 +671,7 @@ pub fn import_erg_or_mrc_text(
         return Err("Could not extract any valid intervals from .erg/.mrc data".to_string());
     }
 
-    steps.truncate(100);
+    ensure_step_limit(&steps, ".erg/.mrc")?;
     let fb = strip_extension(options.fallback_name.as_deref().unwrap_or(""));
     let hf = strip_extension(&header_file_name);
     let resolved_name_base = if !fb.is_empty() {
@@ -684,4 +721,64 @@ pub fn import_workout_file(
             format_hint,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok<T>(r: Result<T, String>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    fn expect_err<T>(r: Result<T, String>) -> String {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        }
+    }
+
+    fn zwo(body: &str) -> String {
+        format!("<workout_file><name>T</name><workout>{body}</workout></workout_file>")
+    }
+
+    #[test]
+    fn erg_over_step_limit_is_an_error_not_truncated() {
+        let mut text =
+            String::from("[COURSE HEADER]\nMINUTES PERCENT\n[END COURSE HEADER]\n[COURSE DATA]\n");
+        for i in 0..=100 {
+            let pct = if i % 2 == 0 { 50 } else { 90 };
+            text.push_str(&format!("{} {pct}\n{} {pct}\n", i * 2, i * 2 + 1));
+        }
+        text.push_str("[END COURSE DATA]\n");
+        let err = expect_err(import_erg_or_mrc_text(
+            &text,
+            &ErgMrcImportOptions::default(),
+        ));
+        assert!(err.contains("100-step limit"), "{err}");
+    }
+
+    #[test]
+    fn unclosed_zwo_tag_only_skips_itself() {
+        let xml = zwo(concat!(
+            r#"<SteadyState Duration="300" Power="0.5">"#,
+            r#"<SteadyState Duration="300" Power="0.6"></SteadyState>"#,
+            r#"<SteadyState Duration="300" Power="0.7"></SteadyState>"#,
+        ));
+        let spec = ok(import_zwo_xml(&xml, "t.zwo"));
+        assert_eq!(spec.steps.len(), 2);
+    }
+
+    #[test]
+    fn spaced_self_closing_zwo_tag_does_not_swallow_siblings() {
+        let xml = zwo(concat!(
+            r#"<Warmup Duration="300" PowerLow="0.4" PowerHigh="0.6" / >"#,
+            r#"<Warmup Duration="300" PowerLow="0.4" PowerHigh="0.7"></Warmup>"#,
+        ));
+        let spec = ok(import_zwo_xml(&xml, "t.zwo"));
+        assert_eq!(spec.steps.len(), 2);
+    }
 }

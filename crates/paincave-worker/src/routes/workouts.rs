@@ -302,10 +302,10 @@ async fn flattened_workout(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResp
             Err(e) => return AppResponse::error(400, e),
         },
         AnyWorkoutSpec::Running(run) => {
-            json!(paincave_core::workout::flatten_run_workout(
-                run,
-                threshold_pace
-            ))
+            match paincave_core::workout::flatten_run_workout(run, threshold_pace) {
+                Ok(s) => json!(s),
+                Err(e) => return AppResponse::error(400, e),
+            }
         }
         AnyWorkoutSpec::Strength(_) => json!([]),
     };

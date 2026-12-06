@@ -1,3 +1,4 @@
+use chrono::{TimeZone, Utc};
 use paincave_worker::runtime::{Runtime, SqlVal, shift_day, today_utc_day};
 use serde_json::json;
 
@@ -313,5 +314,79 @@ fn health_brief_with_hrv_deltas_running_acwr_laps_memory_notes_and_isolation() {
         assert_eq!(cb["recent_activities"].as_array().map(Vec::len), Some(0));
         assert_eq!(cb["upcoming_calendar"].as_array().map(Vec::len), Some(0));
         assert_eq!(cb["active_memory_notes"].as_array().map(Vec::len), Some(0));
+    });
+}
+
+#[test]
+fn health_brief_uses_athlete_local_today_for_same_day_calendar() {
+    run_local(|rt| async move {
+        let user_id = "local-tz-brief-user";
+        let token = "local-tz-brief-token";
+        mint_device_token(&rt, user_id, "mcp", token).await;
+        let now = match Utc.with_ymd_and_hms(2026, 12, 6, 1, 0, 0).single() {
+            Some(now) => now,
+            None => panic!("invalid test timestamp"),
+        };
+        rt.set_now(now);
+        let profile = mcp_call(&rt, token, "get_athlete_context", json!({})).await;
+        assert_eq!(profile["isError"], json!(false));
+        if let Err(err) = rt
+            .db_run(
+                "UPDATE athlete_profile SET timezone = ? WHERE user_id = ?",
+                &[SqlVal::from("America/Toronto"), SqlVal::from(user_id)],
+            )
+            .await
+        {
+            panic!("failed to set test timezone: {err}");
+        }
+
+        let workout = mcp_call(
+            &rt,
+            token,
+            "create_workout",
+            json!({
+                "spec": {
+                    "schema_version": 1,
+                    "sport": "cycling",
+                    "name": "Rolling Over-Unders",
+                    "category": "sweet_spot",
+                    "steps": [{ "type": "steady", "duration_s": 600, "target_ftp": 0.68 }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(workout["isError"], json!(false));
+        let workout_id = workout["structuredContent"]["workout_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+
+        let scheduled = mcp_call(
+            &rt,
+            token,
+            "schedule_workout",
+            json!({
+                "scheduled_date": "2026-12-05",
+                "workout_id": workout_id
+            }),
+        )
+        .await;
+        assert_eq!(scheduled["isError"], json!(false));
+
+        let brief = mcp_call(
+            &rt,
+            token,
+            "get_health_and_training_brief",
+            json!({ "days": 14 }),
+        )
+        .await;
+        assert_eq!(brief["isError"], json!(false));
+        assert!(
+            brief["structuredContent"]["upcoming_calendar"]
+                .as_array()
+                .unwrap_or(&vec![])
+                .iter()
+                .any(|session| session["scheduled_date"] == json!("2026-12-05"))
+        );
     });
 }

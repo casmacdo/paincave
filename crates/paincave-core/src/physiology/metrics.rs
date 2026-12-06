@@ -60,7 +60,7 @@ pub fn compute_normalized_power(power_series: &[f64]) -> f64 {
 
 pub fn compute_power_zones(power_series: &[f64], ftp_watts: u16) -> PowerZoneSeconds {
     let mut zones = PowerZoneSeconds::default();
-    if ftp_watts == 0 {
+    if ftp_watts == 0 || power_series.iter().all(|&w| !w.is_finite() || w <= 0.0) {
         return zones;
     }
     let ftp = f64::from(ftp_watts);
@@ -333,7 +333,10 @@ pub fn compute_ride_metrics(
     planned_steps: Option<&[FlattenedStep]>,
 ) -> RideMetricsResult {
     let n = samples.len();
+    let effective_lthr =
+        lthr_bpm.or_else(|| hrmax_bpm.map(|hrmax| js_round(f64::from(hrmax) * 0.88) as u16));
     let mut power_series = Vec::with_capacity(n);
+    let mut valid_power_series = Vec::with_capacity(n);
     let mut total_watts = 0.0_f64;
     let mut valid_power_count = 0usize;
     let mut power_dropouts = 0u32;
@@ -346,18 +349,25 @@ pub fn compute_ride_metrics(
     let mut cad_count = 0usize;
     let mut hr_zones = HrZoneSeconds::default();
 
-    let hrmax_threshold = hrmax_bpm.map(|h| 0.9 * f64::from(h));
+    let hrmax_threshold = hrmax_bpm.map(|h| 0.90 * f64::from(h));
+
+    // Some(0) is coasting (sensor present); None is a dropout. Files with no positive
+    // power at all are treated as power-less so they never emit power metrics.
+    let has_any_positive_power = samples.iter().any(|s| s.watts.is_some_and(|w| w > 0));
 
     for s in samples {
-        match s.watts {
+        match s.watts.filter(|_| has_any_positive_power) {
             Some(w) => {
                 let wf = f64::from(w);
                 power_series.push(wf);
+                valid_power_series.push(wf);
                 total_watts += wf;
                 valid_power_count += 1;
             }
             None => {
-                power_dropouts += 1;
+                if s.watts.is_none() {
+                    power_dropouts += 1;
+                }
                 power_series.push(0.0);
             }
         }
@@ -368,10 +378,10 @@ pub fn compute_ride_metrics(
                 hr_sum += hrf;
                 hr_count += 1;
                 max_hr = max_hr.max(u16::from(hr));
-                if hrmax_threshold.is_some_and(|thr| hrf >= thr) {
+                if hrmax_threshold.is_some_and(|thr| hrf > thr) {
                     time_gt_90_hrmax += 1;
                 }
-                if let Some(lthr) = lthr_bpm.filter(|l| *l > 0) {
+                if let Some(lthr) = effective_lthr.filter(|l| *l > 0) {
                     let pct = (hrf / f64::from(lthr)) * 100.0;
                     if pct < 81.0 {
                         hr_zones.z1 += 1;
@@ -407,13 +417,18 @@ pub fn compute_ride_metrics(
 
     let ftp_f = f64::from(ftp_watts);
     let work_kj = to_fixed_dp(total_watts / 1000.0, 1);
+    let power_coverage = if n > 0 {
+        (valid_power_count as f64) / (n as f64)
+    } else {
+        0.0
+    };
     let avg_power = if valid_power_count > 0 && n > 0 {
-        Some(js_round(total_watts / (n as f64)) as u16)
+        Some(js_round(total_watts / (valid_power_count as f64)) as u16)
     } else {
         None
     };
 
-    let np_raw = if valid_power_count > 0 {
+    let np_raw = if power_coverage >= 0.70 {
         Some(compute_normalized_power(&power_series))
     } else {
         None
@@ -423,18 +438,6 @@ pub fn compute_ride_metrics(
         Some(np) if ftp_watts > 0 => Some(to_fixed_dp(np / ftp_f, 3)),
         _ => None,
     };
-    let tss = match np_raw {
-        Some(np) if ftp_watts > 0 => to_fixed_dp(
-            (((n as f64) * np * (np / ftp_f)) / (ftp_f * 3600.0)) * 100.0,
-            1,
-        ),
-        _ => 0.0,
-    };
-    let variability_index = match (np_raw, avg_power) {
-        (Some(np), Some(avg)) if avg > 0 => Some(to_fixed_dp(np / f64::from(avg), 2)),
-        _ => None,
-    };
-
     let avg_hr = if hr_count > 0 {
         Some(js_round(hr_sum / (hr_count as f64)) as u16)
     } else {
@@ -445,6 +448,40 @@ pub fn compute_ride_metrics(
     } else {
         0.0
     };
+    let moving_s = if samples
+        .iter()
+        .any(|s| s.speed_kph.is_some_and(|speed| speed > 0.5))
+    {
+        samples
+            .iter()
+            .filter(|s| s.speed_kph.is_some_and(|speed| speed > 0.5))
+            .count() as u32
+    } else {
+        elapsed_s
+    };
+    // Active recorded samples (not wall-clock elapsed) so pause gaps don't inflate TSS.
+    let duration_s = n as u32;
+    let tss = if let Some(np) = np_raw.filter(|_| ftp_watts > 0) {
+        to_fixed_dp(
+            (((f64::from(duration_s)) * np * (np / ftp_f)) / (ftp_f * 3600.0)) * 100.0,
+            1,
+        )
+    } else if hr_coverage >= 0.70 && effective_lthr.is_some() && avg_hr.is_some() {
+        let lthr = f64::from(effective_lthr.unwrap_or(170));
+        let hr_rest = 52.0_f64;
+        let avg = f64::from(avg_hr.unwrap_or(52));
+        let hr_ratio = ((avg - hr_rest) / (lthr - hr_rest).max(40.0)).clamp(0.4, 1.15);
+        to_fixed_dp(
+            (f64::from(moving_s) / 3600.0) * hr_ratio * hr_ratio * 95.0,
+            1,
+        )
+    } else {
+        to_fixed_dp((f64::from(moving_s) / 3600.0) * 40.0, 1)
+    };
+    let variability_index = match (np_raw, avg_power) {
+        (Some(np), Some(avg)) if avg > 0 => Some(to_fixed_dp(np / f64::from(avg), 2)),
+        _ => None,
+    };
     let efficiency_factor = match (np_raw, avg_hr) {
         (Some(np), Some(hr)) if hr > 0 && hr_coverage >= 0.8 => {
             Some(to_fixed_dp(np / f64::from(hr), 2))
@@ -452,18 +489,34 @@ pub fn compute_ride_metrics(
         _ => None,
     };
 
-    let pw_hr_decoupling = compute_pw_hr_decoupling(samples);
-    let hrr_60s = compute_hrr_60s(samples, &power_series, ftp_watts);
-    let power_zones = compute_power_zones(&power_series, ftp_watts);
+    let pw_hr_decoupling = if power_coverage >= 0.70 {
+        compute_pw_hr_decoupling(samples)
+    } else {
+        None
+    };
+    let hrr_60s = if power_coverage >= 0.70 {
+        compute_hrr_60s(samples, &power_series, ftp_watts)
+    } else {
+        None
+    };
+    let power_zones = if power_coverage >= 0.70 {
+        compute_power_zones(&valid_power_series, ftp_watts)
+    } else {
+        PowerZoneSeconds::default()
+    };
     let intervals = match planned_steps {
         Some(steps) => compute_interval_executions(samples, steps),
         None => Vec::new(),
     };
     let compliance_pct = compute_compliance_pct(&intervals);
-    let peaks = compute_mmp_curve(&power_series, weight_kg);
+    let peaks = if power_coverage >= 0.70 {
+        compute_mmp_curve(&power_series, weight_kg)
+    } else {
+        Vec::new()
+    };
 
     RideMetricsResult {
-        duration_s: n as u32,
+        duration_s,
         elapsed_s,
         work_kj,
         avg_power,
@@ -492,5 +545,125 @@ pub fn compute_ride_metrics(
         },
         intervals,
         peaks,
+    }
+}
+
+#[cfg(test)]
+mod ride_metrics_hardening_tests {
+    use super::compute_ride_metrics;
+    use crate::protocol::TelemetrySample;
+
+    fn sample(t_s: u32, hr: Option<u8>, speed_kph: Option<f64>) -> TelemetrySample {
+        TelemetrySample {
+            t_s,
+            watts: None,
+            hr_bpm: hr,
+            cadence_rpm: None,
+            speed_kph,
+            target_watts: None,
+            step_index: None,
+            erg_bias_pct: None,
+            synthetic_route: false,
+            lat_deg: None,
+            lon_deg: None,
+            elevation_m: None,
+            distance_m: None,
+            grade_pct: None,
+        }
+    }
+
+    #[test]
+    fn no_power_uses_hr_tss_and_never_emits_power_metrics() {
+        let low_hr: Vec<TelemetrySample> =
+            (0..600).map(|t| sample(t, Some(88), Some(20.0))).collect();
+        let metrics = compute_ride_metrics(&low_hr, 250, Some(170), Some(190), None, None);
+        assert!(metrics.tss > 0.0 && metrics.tss < 20.0);
+        assert_eq!(metrics.avg_power, None);
+        assert_eq!(metrics.np_watts, None);
+        assert!(metrics.peaks.is_empty());
+        assert_eq!(metrics.power_zones.z1, 0);
+        assert_eq!(metrics.power_zones.z2, 0);
+
+        let hr140: Vec<TelemetrySample> = (0..3600)
+            .map(|t| sample(t, Some(140), Some(20.0)))
+            .collect();
+        let metrics = compute_ride_metrics(&hr140, 250, Some(170), Some(190), None, None);
+        assert!(metrics.tss >= 40.0 && metrics.tss < 70.0);
+    }
+
+    #[test]
+    fn duration_fallback_excludes_stationary_speed_gaps() {
+        let mut samples = Vec::with_capacity(5876);
+        for t in 0..839 {
+            samples.push(sample(t, None, Some(0.0)));
+        }
+        for t in 839..5876 {
+            samples.push(sample(t, None, Some(20.0)));
+        }
+        let metrics = compute_ride_metrics(&samples, 250, None, None, None, None);
+        assert!(metrics.tss >= 55.0 && metrics.tss <= 57.0);
+        assert!(metrics.peaks.is_empty());
+    }
+
+    fn power_sample(t_s: u32, watts: Option<u16>, hr: Option<u8>) -> TelemetrySample {
+        TelemetrySample {
+            watts,
+            ..sample(t_s, hr, None)
+        }
+    }
+
+    #[test]
+    fn coasting_zero_watts_is_not_a_dropout_and_counts_in_z1() {
+        // 65% pedalling at 200 W, 35% coasting at Some(0).
+        let samples: Vec<TelemetrySample> = (0..3600)
+            .map(|t| power_sample(t, Some(if t % 20 < 13 { 200 } else { 0 }), Some(140)))
+            .collect();
+        let m = compute_ride_metrics(&samples, 250, Some(170), Some(190), None, None);
+        assert_eq!(m.quality_flags.power_dropouts_s, 0);
+        assert!(m.np_watts.is_some());
+        assert!(!m.peaks.is_empty());
+        assert!(m.power_zones.z1 >= 1260);
+        assert_eq!(m.avg_power, Some(130));
+    }
+
+    #[test]
+    fn missing_power_samples_are_dropouts() {
+        let samples: Vec<TelemetrySample> = (0..100)
+            .map(|t| power_sample(t, if t < 90 { Some(200) } else { None }, None))
+            .collect();
+        let m = compute_ride_metrics(&samples, 250, None, None, None, None);
+        assert_eq!(m.quality_flags.power_dropouts_s, 10);
+    }
+
+    #[test]
+    fn power_tss_ignores_pause_gap() {
+        let mut samples: Vec<TelemetrySample> = (0..1800)
+            .map(|t| power_sample(t, Some(250), Some(140)))
+            .collect();
+        samples.extend((3600..5400).map(|t| power_sample(t, Some(250), Some(140))));
+        let m = compute_ride_metrics(&samples, 250, Some(170), Some(190), None, None);
+        assert_eq!(m.duration_s, 3600);
+        assert_eq!(m.elapsed_s, 5400);
+        assert!((m.tss - 100.0).abs() < 1.0, "tss {}", m.tss);
+    }
+
+    #[test]
+    fn single_power_spike_on_hr_only_ride_has_no_decoupling() {
+        let samples: Vec<TelemetrySample> = (0..3000)
+            .map(|t| power_sample(t, if t == 1500 { Some(900) } else { None }, Some(140)))
+            .collect();
+        let m = compute_ride_metrics(&samples, 250, Some(170), Some(190), None, None);
+        assert_eq!(m.pw_hr_decoupling, None);
+        assert_eq!(m.np_watts, None);
+    }
+
+    #[test]
+    fn time_gt_90_hrmax_is_strictly_greater_than_90_percent() {
+        let samples = vec![
+            sample(0, Some(180), Some(20.0)),
+            sample(1, Some(181), Some(20.0)),
+        ];
+        let metrics = compute_ride_metrics(&samples, 250, Some(170), Some(200), None, None);
+        assert_eq!(metrics.time_gt_90_hrmax_s, 1);
     }
 }

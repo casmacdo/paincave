@@ -1,5 +1,5 @@
 use paincave_worker::multipart::MultipartBuilder;
-use paincave_worker::runtime::{HttpMethod, today_utc_day};
+use paincave_worker::runtime::{HttpMethod, R2PutMeta, Runtime, SqlVal, shift_day, today_utc_day};
 use serde_json::{Value, json};
 
 use crate::common::{TEST_BRIDGE_TOKEN, TEST_MCP_TOKEN, mcp_call, resp_val, run_local};
@@ -81,7 +81,7 @@ fn challenges_unauthenticated_mcp_with_rfc9728_and_exercises_read_tools() {
             .as_array()
             .cloned()
             .unwrap_or_default();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 30);
         assert!(
             tools
                 .iter()
@@ -321,5 +321,482 @@ fn challenges_unauthenticated_mcp_with_rfc9728_and_exercises_read_tools() {
         )
         .await;
         assert_eq!(gw["structuredContent"]["id"], json!(workout_id));
+    });
+}
+
+#[test]
+fn rejects_invalid_sports_and_inverted_calendar_ranges() {
+    run_local(|rt| async move {
+        let invalid_sport = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "list_activities",
+            json!({ "sport": "invalid_sport" }),
+        )
+        .await;
+        assert_eq!(invalid_sport["isError"], json!(true));
+        assert!(
+            invalid_sport["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unknown sport")
+        );
+
+        let reversed = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_calendar",
+            json!({
+                "start_date": "2026-12-10",
+                "end_date": "2026-12-01"
+            }),
+        )
+        .await;
+        assert_eq!(reversed["isError"], json!(true));
+        assert!(
+            reversed["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("start_date must be on or before end_date")
+        );
+    });
+}
+
+struct SeedRide<'a> {
+    uuid: &'a str,
+    user_id: &'a str,
+    day: &'a str,
+    sport: &'a str,
+    fit_bytes: i64,
+    pace: Option<f64>,
+}
+
+async fn seed_ride(rt: &dyn Runtime, r: &SeedRide<'_>) {
+    let res = rt
+        .db_run(
+            "INSERT INTO rides (ride_uuid, user_id, name, source, started_at, ride_day, r2_fit_key,
+                                fit_bytes, duration_s, elapsed_s, tss, ftp_snapshot, sport,
+                                avg_pace_s_per_km, efficiency_factor)
+             VALUES (?, ?, ?, 'external_sync', ?, ?, ?, ?, 3600, 3600, 50, 250, ?, ?, 1.5)",
+            &[
+                SqlVal::from(r.uuid),
+                SqlVal::from(r.user_id),
+                SqlVal::from(format!("Ride {}", r.uuid)),
+                SqlVal::from(format!("{}T08:00:00Z", r.day)),
+                SqlVal::from(r.day),
+                SqlVal::from(format!("rides/{}.fit", r.uuid)),
+                SqlVal::from(r.fit_bytes),
+                SqlVal::from(r.sport),
+                SqlVal::from(r.pace),
+            ],
+        )
+        .await;
+    assert!(res.is_ok(), "seed ride failed: {res:?}");
+}
+
+async fn seed_drift(rt: &dyn Runtime, uuid: &str, step: i64, drift: Option<i64>) {
+    let res = rt
+        .db_run(
+            "INSERT INTO ride_intervals (ride_uuid, step_index, label, mode, planned_duration_s,
+                                         actual_duration_s, status, hr_drift_bpm)
+             VALUES (?, ?, 'Step', 'erg', 300, 300, 'completed', ?)",
+            &[SqlVal::from(uuid), SqlVal::from(step), SqlVal::from(drift)],
+        )
+        .await;
+    assert!(res.is_ok(), "seed interval failed: {res:?}");
+}
+
+fn tool_text(res: &Value) -> String {
+    res["content"][0]["text"].as_str().unwrap_or("").to_owned()
+}
+
+#[test]
+fn compare_activities_preserves_order_reports_all_missing_and_scopes_user() {
+    run_local(|rt| async move {
+        let today = today_utc_day(rt.as_ref());
+        for (uuid, user) in [
+            ("a-1", "default_owner"),
+            ("a-2", "default_owner"),
+            ("a-3", "someone_else"),
+        ] {
+            seed_ride(
+                rt.as_ref(),
+                &SeedRide {
+                    uuid,
+                    user_id: user,
+                    day: &today,
+                    sport: "cycling",
+                    fit_bytes: 0,
+                    pace: None,
+                },
+            )
+            .await;
+        }
+
+        let ok = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "compare_activities",
+            json!({ "activity_uuids": ["a-2", "a-1", "a-2"] }),
+        )
+        .await;
+        assert_eq!(ok["isError"], json!(false));
+        let order: Vec<&str> = ok["structuredContent"]["activities"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|x| x["ride_uuid"].as_str()).collect())
+            .unwrap_or_default();
+        assert_eq!(order, vec!["a-2", "a-1", "a-2"]);
+
+        let missing = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "compare_activities",
+            json!({ "activity_uuids": ["a-1", "nope", "a-3"] }),
+        )
+        .await;
+        assert_eq!(missing["isError"], json!(true));
+        assert_eq!(tool_text(&missing), "Activity not found: nope, a-3");
+    });
+}
+
+#[test]
+fn aerobic_trends_averages_interval_drift_in_one_grouped_query() {
+    run_local(|rt| async move {
+        let today = today_utc_day(rt.as_ref());
+        for uuid in ["d-1", "d-2"] {
+            seed_ride(
+                rt.as_ref(),
+                &SeedRide {
+                    uuid,
+                    user_id: "default_owner",
+                    day: &today,
+                    sport: "cycling",
+                    fit_bytes: 0,
+                    pace: None,
+                },
+            )
+            .await;
+        }
+        seed_drift(rt.as_ref(), "d-1", 0, Some(2)).await;
+        seed_drift(rt.as_ref(), "d-1", 1, Some(5)).await;
+        seed_drift(rt.as_ref(), "d-1", 2, None).await;
+
+        let res = mcp_call(&rt, TEST_MCP_TOKEN, "get_aerobic_trends", json!({})).await;
+        assert_eq!(res["isError"], json!(false));
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["count"], json!(2));
+        let drift_for = |uuid: &str| {
+            sc["points"]
+                .as_array()
+                .and_then(|p| p.iter().find(|x| x["ride_uuid"] == json!(uuid)))
+                .map(|x| x["interval_hr_drift_bpm"].clone())
+        };
+        assert_eq!(drift_for("d-1"), Some(json!(3.5)));
+        assert_eq!(drift_for("d-2"), Some(Value::Null));
+        assert_eq!(sc["mean_interval_hr_drift_bpm"], json!(3.5));
+    });
+}
+
+#[test]
+fn history_summary_groups_by_year_month_and_sport_in_sql() {
+    run_local(|rt| async move {
+        let today = today_utc_day(rt.as_ref());
+        let day = shift_day(&today, -400).unwrap_or_default();
+        let year = day[..4].to_owned();
+        let month = day[..7].to_owned();
+        for (uuid, sport, pace) in [
+            ("h-1", "running", Some(300.0)),
+            ("h-2", "running", Some(280.0)),
+            ("h-3", "cycling", None),
+        ] {
+            seed_ride(
+                rt.as_ref(),
+                &SeedRide {
+                    uuid,
+                    user_id: "default_owner",
+                    day: &day,
+                    sport,
+                    fit_bytes: 0,
+                    pace,
+                },
+            )
+            .await;
+        }
+        seed_ride(
+            rt.as_ref(),
+            &SeedRide {
+                uuid: "h-x",
+                user_id: "someone_else",
+                day: &day,
+                sport: "running",
+                fit_bytes: 0,
+                pace: Some(200.0),
+            },
+        )
+        .await;
+
+        let res = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_training_history_summary",
+            json!({}),
+        )
+        .await;
+        assert_eq!(res["isError"], json!(false));
+        let sc = &res["structuredContent"];
+        assert_eq!(sc["total_activities"], json!(3));
+        let yearly = sc["yearly_rollups"].as_array().cloned().unwrap_or_default();
+        assert_eq!(yearly.len(), 2);
+        assert_eq!(yearly[0]["year"], json!(year));
+        assert_eq!(yearly[0]["sport"], json!("cycling"));
+        assert_eq!(yearly[1]["sport"], json!("running"));
+        assert_eq!(yearly[1]["sessions"], json!(2));
+        assert_eq!(yearly[1]["hours"], json!(2.0));
+        assert_eq!(yearly[1]["fastest_pace_s_per_km"], json!(280.0));
+        let monthly = sc["monthly_rollups"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(monthly.len(), 2);
+        assert_eq!(monthly[0]["month"], json!(month));
+        assert_eq!(monthly[0]["sport"], json!("running"));
+
+        let filtered = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_training_history_summary",
+            json!({ "sport": "cycling" }),
+        )
+        .await;
+        assert_eq!(filtered["structuredContent"]["total_activities"], json!(1));
+    });
+}
+
+#[test]
+fn calendar_span_is_capped_at_366_days() {
+    run_local(|rt| async move {
+        let ok = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_calendar",
+            json!({ "start_date": "2026-01-01", "end_date": "2027-01-01" }),
+        )
+        .await;
+        assert_eq!(ok["isError"], json!(false), "{}", tool_text(&ok));
+
+        let too_long = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_calendar",
+            json!({ "start_date": "2026-01-01", "end_date": "2027-01-02" }),
+        )
+        .await;
+        assert_eq!(too_long["isError"], json!(true));
+        assert!(tool_text(&too_long).contains("at most 366 days"));
+    });
+}
+
+#[test]
+fn timeseries_checks_fit_bytes_doubles_cadence_for_running_only_and_sanitizes_internal_errors() {
+    run_local(|rt| async move {
+        let today = today_utc_day(rt.as_ref());
+        let fit = build_minimal_fit(30, 1_164_640_000);
+        for (uuid, sport, fit_bytes) in [
+            ("t-run", "running", fit.len() as i64),
+            ("t-str", "strength", fit.len() as i64),
+            ("t-none", "running", 0),
+            ("t-bad", "cycling", 7),
+        ] {
+            seed_ride(
+                rt.as_ref(),
+                &SeedRide {
+                    uuid,
+                    user_id: "default_owner",
+                    day: &today,
+                    sport,
+                    fit_bytes,
+                    pace: None,
+                },
+            )
+            .await;
+        }
+        for uuid in ["t-run", "t-str"] {
+            let put = rt
+                .r2_put(
+                    &format!("rides/{uuid}.fit"),
+                    fit.clone(),
+                    R2PutMeta {
+                        content_type: None,
+                        custom: vec![],
+                    },
+                )
+                .await;
+            assert!(put.is_ok());
+        }
+        // Even if bytes exist in R2, fit_bytes == 0 means no telemetry.
+        let _ = rt
+            .r2_put(
+                "rides/t-none.fit",
+                fit.clone(),
+                R2PutMeta {
+                    content_type: None,
+                    custom: vec![],
+                },
+            )
+            .await;
+        let _ = rt
+            .r2_put(
+                "rides/t-bad.fit",
+                b"garbage".to_vec(),
+                R2PutMeta {
+                    content_type: None,
+                    custom: vec![],
+                },
+            )
+            .await;
+
+        let cadence = |res: &Value| res["structuredContent"]["points"][0]["cadence_rpm"].clone();
+        let run = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_ride_timeseries",
+            json!({ "ride_uuid": "t-run" }),
+        )
+        .await;
+        assert_eq!(run["isError"], json!(false), "{}", tool_text(&run));
+        assert_eq!(cadence(&run), json!(180));
+        let strength = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_ride_timeseries",
+            json!({ "ride_uuid": "t-str" }),
+        )
+        .await;
+        assert_eq!(cadence(&strength), json!(90));
+
+        let none = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_ride_timeseries",
+            json!({ "ride_uuid": "t-none" }),
+        )
+        .await;
+        assert_eq!(none["isError"], json!(true));
+        assert!(tool_text(&none).contains("FIT telemetry not available"));
+
+        let bad = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "get_ride_timeseries",
+            json!({ "ride_uuid": "t-bad" }),
+        )
+        .await;
+        assert_eq!(bad["isError"], json!(true));
+        assert_eq!(
+            tool_text(&bad),
+            "Internal error while processing the request"
+        );
+    });
+}
+
+#[test]
+fn list_workouts_query_treats_like_wildcards_literally() {
+    run_local(|rt| async move {
+        for name in ["Sweet%Spot 2x20", "Sweet Spot 2x20", "Under_Over"] {
+            let created = mcp_call(
+                &rt,
+                TEST_MCP_TOKEN,
+                "create_workout",
+                json!({ "spec": {
+                    "schema_version": 1,
+                    "sport": "cycling",
+                    "name": name,
+                    "category": "endurance",
+                    "steps": [{ "type": "steady", "duration_s": 1800, "target_ftp": 0.6 }]
+                }}),
+            )
+            .await;
+            assert_eq!(created["isError"], json!(false), "{}", tool_text(&created));
+        }
+        let names = |res: &Value| -> Vec<String> {
+            res["structuredContent"]["workouts"]
+                .as_array()
+                .map(|w| {
+                    w.iter()
+                        .filter_map(|x| x["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let pct = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "list_workouts",
+            json!({ "query": "sweet%spot" }),
+        )
+        .await;
+        assert_eq!(names(&pct), vec!["Sweet%Spot 2x20".to_owned()]);
+        let under = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "list_workouts",
+            json!({ "query": "r_o" }),
+        )
+        .await;
+        assert_eq!(names(&under), vec!["Under_Over".to_owned()]);
+        let wildcard_only = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "list_workouts",
+            json!({ "query": "%" }),
+        )
+        .await;
+        assert_eq!(names(&wildcard_only), vec!["Sweet%Spot 2x20".to_owned()]);
+    });
+}
+
+#[test]
+fn export_workout_mrc_uses_percent_format_distinct_from_erg() {
+    run_local(|rt| async move {
+        let created = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "create_workout",
+            json!({ "spec": {
+                "schema_version": 1,
+                "sport": "cycling",
+                "name": "Export me",
+                "category": "endurance",
+                "steps": [{ "type": "steady", "duration_s": 1200, "target_ftp": 0.5 }]
+            }}),
+        )
+        .await;
+        let wid = created["structuredContent"]["workout_id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        let mrc = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "export_workout",
+            json!({ "workout_id": wid, "format": "mrc" }),
+        )
+        .await;
+        assert_eq!(mrc["isError"], json!(false), "{}", tool_text(&mrc));
+        let text = mrc["structuredContent"]["text"].as_str().unwrap_or("");
+        assert!(text.contains("MINUTES PERCENT") && text.contains("0.000\t50.0"));
+        let erg = mcp_call(
+            &rt,
+            TEST_MCP_TOKEN,
+            "export_workout",
+            json!({ "workout_id": wid, "format": "erg" }),
+        )
+        .await;
+        assert!(
+            erg["structuredContent"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("MINUTES WATTS")
+        );
     });
 }

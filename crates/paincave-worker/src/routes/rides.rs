@@ -461,7 +461,7 @@ async fn ride_timeseries(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
 
     let Some(ride) = rt
         .db_first(
-            "SELECT name, r2_fit_key, fit_bytes FROM rides WHERE ride_uuid = ? AND user_id = ?",
+            "SELECT name, sport, r2_fit_key, fit_bytes FROM rides WHERE ride_uuid = ? AND user_id = ?",
             &[SqlVal::from(ride_uuid), SqlVal::from(auth.user_id.as_str())],
         )
         .await
@@ -486,7 +486,15 @@ async fn ride_timeseries(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
         Ok(p) => p,
         Err(e) => return AppResponse::error(422, format!("Failed to parse FIT records: {e}")),
     };
-    let points = downsample_records(&parsed.samples, bucket_s);
+    let mut points = downsample_records(&parsed.samples, bucket_s);
+    let sport = row_str(&ride, "sport");
+    if matches!(sport.as_str(), "running" | "strength") {
+        for point in &mut points {
+            if let Some(cadence) = point.cadence_rpm.filter(|&c| c > 0 && c < 120) {
+                point.cadence_rpm = Some(cadence.saturating_mul(2));
+            }
+        }
+    }
 
     AppResponse::json(
         200,

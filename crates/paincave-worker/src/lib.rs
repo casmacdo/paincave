@@ -3,6 +3,8 @@
 //! All domain routing, auth, MCP, and physiology handlers run cleanly across
 //! both `wasm32-unknown-unknown` (via `cf_runtime`) and native `rusqlite` tests.
 
+#![recursion_limit = "512"]
+
 pub mod auth;
 #[cfg(target_arch = "wasm32")]
 pub mod cf_runtime;

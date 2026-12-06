@@ -1,16 +1,288 @@
-//! 11 state-mutating MCP tools with physiological guardrails, dry-run checks, and coaching memory notes.
+//! 14 state-mutating MCP tools (including the `save_coaching_note` / `archive_coaching_note` compatibility aliases) with physiological guardrails, dry-run checks, and coaching memory notes.
 
 use serde_json::{Map, Value, json};
 
+use crate::mcp::error::ToolError;
 use crate::mcp::read_tools::{McpToolSpec, arg_opt_bool, arg_opt_f64, arg_opt_i64, arg_opt_str};
-use crate::runtime::{Runtime, SqlVal, is_valid_day, now_iso_utc, row_bool, row_opt_str, row_str};
+use crate::runtime::{
+    Runtime, SqlVal, is_valid_day, now_iso_utc, row_bool, row_f64, row_opt_i64, row_opt_str,
+    row_str,
+};
 use crate::services::pmc_store::{format_block_row, project_pmc_with_planned_sessions};
 use crate::services::workouts_service::{
-    check_schedule_warnings, create_workout_record, prepare_and_validate_workout,
-    update_workout_record,
+    ScheduleExclusion, check_schedule_warnings_excluding, create_workout_record,
+    prepare_and_validate_workout, update_workout_record,
 };
 
-/// Catalog of all 11 state-mutating MCP tools.
+/// Per-type variants mirror the `#[serde(deny_unknown_fields)]` cycling step structs.
+fn cycling_atomic_step_schemas() -> Vec<Value> {
+    let common = |step_type: &str, extra: Value| {
+        let mut props = json!({
+            "type": { "const": step_type },
+            "duration_s": { "type": "integer", "minimum": 5, "maximum": 14400 },
+            "label": { "type": "string", "maxLength": 80 },
+            "cadence_rpm": { "type": "integer", "minimum": 40, "maximum": 140 },
+            "text_cue": { "type": "string", "maxLength": 200 }
+        });
+        if let (Some(base), Some(extra)) = (props.as_object_mut(), extra.as_object()) {
+            for (k, v) in extra {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        let mut required = vec!["type", "duration_s"];
+        if step_type == "slope" {
+            required.push("grade_pct");
+        }
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": required,
+            "properties": props
+        })
+    };
+    vec![
+        common(
+            "steady",
+            json!({
+                "target_ftp": { "type": "number", "exclusiveMinimum": 0 },
+                "target_watts": { "type": "integer", "minimum": 1, "maximum": 2500 }
+            }),
+        ),
+        common(
+            "ramp",
+            json!({
+                "start_ftp": { "type": "number", "exclusiveMinimum": 0 },
+                "end_ftp": { "type": "number", "exclusiveMinimum": 0 },
+                "start_watts": { "type": "integer", "minimum": 1, "maximum": 2500 },
+                "end_watts": { "type": "integer", "minimum": 1, "maximum": 2500 }
+            }),
+        ),
+        common(
+            "slope",
+            json!({ "grade_pct": { "type": "number", "minimum": -10, "maximum": 20 } }),
+        ),
+        common(
+            "free_ride",
+            json!({ "resistance_pct": { "type": "number", "minimum": 0, "maximum": 100 } }),
+        ),
+    ]
+}
+
+fn running_atomic_step_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type"],
+        "properties": {
+            "type": { "enum": ["warmup","steady","interval","recovery","cooldown"] },
+            "duration_s": { "type": "integer", "minimum": 10, "maximum": 21600 },
+            "distance_m": { "type": "integer", "minimum": 50, "maximum": 100000 },
+            "pace_zone": { "type": "string", "enum": ["recovery","easy","marathon","threshold","interval","repetition"] },
+            "pace_range_s_per_km": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number", "minimum": 120, "maximum": 900 } },
+            "hr_zone": { "type": "string", "enum": ["Z1","Z2","Z3","Z4","Z5"] },
+            "hr_range_bpm": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer", "minimum": 60, "maximum": 230 } },
+            "rpe": { "type": "number", "minimum": 1, "maximum": 10 },
+            "open_target": { "type": "boolean" },
+            "label": { "type": "string", "maxLength": 80 },
+            "text_cue": { "type": "string", "maxLength": 200 }
+        }
+    })
+}
+
+fn workout_spec_json_schema() -> Value {
+    let cycling_atomic = cycling_atomic_step_schemas();
+    let mut cycling_step_variants = vec![json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type","count","steps"],
+        "properties": {
+            "type": { "const": "repeat" },
+            "label": { "type": "string", "maxLength": 80 },
+            "count": { "type": "integer", "minimum": 2, "maximum": 50 },
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 20,
+                "items": { "oneOf": cycling_atomic.clone() }
+            }
+        }
+    })];
+    cycling_step_variants.extend(cycling_atomic);
+    let running_atomic = running_atomic_step_schema();
+    let cycling = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema_version", "sport", "name", "category", "steps"],
+        "properties": {
+            "schema_version": { "type": "integer", "const": 1 },
+            "sport": { "type": "string", "const": "cycling" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "description": { "type": "string", "maxLength": 1000 },
+            "category": { "type": "string", "enum": ["recovery","endurance","tempo","sweet_spot","threshold","vo2max","anaerobic","sprint","test","custom"] },
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "items": { "oneOf": cycling_step_variants }
+            }
+        }
+    });
+    let running = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema_version", "sport", "name", "category", "steps"],
+        "properties": {
+            "schema_version": { "type": "integer", "const": 1 },
+            "sport": { "type": "string", "const": "running" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "description": { "type": "string", "maxLength": 1000 },
+            "category": { "type": "string", "enum": ["recovery","easy","long_run","tempo","threshold","intervals","hills","strides","race","custom"] },
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 100,
+                "items": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["type","count","steps"],
+                            "properties": {
+                                "type": { "const": "repeat" },
+                                "label": { "type": "string", "maxLength": 80 },
+                                "count": { "type": "integer", "minimum": 2, "maximum": 50 },
+                                "steps": { "type": "array", "minItems": 1, "maxItems": 12, "items": running_atomic.clone() }
+                            }
+                        },
+                        running_atomic
+                    ]
+                }
+            }
+        }
+    });
+    let strength = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schema_version","sport","name","category","blocks"],
+        "properties": {
+            "schema_version": { "type": "integer", "const": 1 },
+            "sport": { "type": "string", "const": "strength" },
+            "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "description": { "type": "string", "maxLength": 1000 },
+            "category": { "type": "string", "enum": ["full_body","lower_body","upper_body","core_stability","power_plyo","mobility_prehab","custom"] },
+            "estimated_duration_min": { "type": "integer", "minimum": 10, "maximum": 180 },
+            "blocks": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 12,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["label","exercises"],
+                    "properties": {
+                        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+                        "block_type": { "type": "string", "enum": ["warmup","main","superset","circuit","accessory","mobility"] },
+                        "exercises": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 20,
+                            "items": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["name","sets","reps"],
+                                "properties": {
+                                    "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+                                    "movement_pattern": { "type": "string", "enum": ["squat","hinge","lunge","push","pull","core","plyo","carry","full_body","mobility"] },
+                                    "sets": { "type": "integer", "minimum": 1, "maximum": 20 },
+                                    "reps": { "oneOf": [{"type":"integer","minimum":1,"maximum":200},{"type":"string","minLength":1,"maxLength":40}] },
+                                    "target_rpe_or_rir": { "type": "string", "maxLength": 40 },
+                                    "load_notes": { "type": "string", "maxLength": 120 },
+                                    "rest_s": { "type": "integer", "minimum": 0, "maximum": 600 },
+                                    "tempo": { "type": "string", "maxLength": 24 },
+                                    "notes": { "type": "string", "maxLength": 240 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+    json!({
+        "oneOf": [cycling, running, strength]
+    })
+}
+
+fn training_constraints_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mon": { "type": "string", "enum": ["rest","train"] },
+            "tue": { "type": "string", "enum": ["rest","train"] },
+            "wed": { "type": "string", "enum": ["rest","train"] },
+            "thu": { "type": "string", "enum": ["rest","train"] },
+            "fri": { "type": "string", "enum": ["rest","train"] },
+            "sat": { "type": "string", "enum": ["rest","train"] },
+            "sun": { "type": "string", "enum": ["rest","train"] },
+            "mon_max_min": { "type": "integer", "minimum": 0, "maximum": 1440 },
+            "tue_max_min": { "type": "integer", "minimum": 0, "maximum": 1440 },
+            "wed_max_min": { "type": "integer", "minimum": 0, "maximum": 1440 },
+            "thu_max_min": { "type": "integer", "minimum": 0, "maximum": 1440 },
+            "fri_max_min": { "type": "integer", "minimum": 0, "maximum": 1440 },
+            "sat_max_min": { "type": "integer", "minimum": 0, "maximum": 1440 },
+            "sun_max_min": { "type": "integer", "minimum": 0, "maximum": 1440 }
+        }
+    })
+}
+
+fn validate_training_constraints(value: &Value) -> Result<(), ToolError> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| ToolError::invalid("constraints must be an object"))?;
+    let allowed = [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri",
+        "sat",
+        "sun",
+        "mon_max_min",
+        "tue_max_min",
+        "wed_max_min",
+        "thu_max_min",
+        "fri_max_min",
+        "sat_max_min",
+        "sun_max_min",
+    ];
+    for (key, val) in obj {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ToolError::invalid(format!(
+                "unknown training block constraint field '{key}'"
+            )));
+        }
+        if key.ends_with("_max_min") {
+            let Some(n) = val.as_i64() else {
+                return Err(ToolError::invalid(format!(
+                    "constraint '{key}' must be an integer"
+                )));
+            };
+            if !(0..=1440).contains(&n) {
+                return Err(ToolError::invalid(format!(
+                    "constraint '{key}' must be within 0..=1440"
+                )));
+            }
+        } else if val.as_str().is_none_or(|v| v != "rest" && v != "train") {
+            return Err(ToolError::invalid(format!(
+                "constraint '{key}' must be 'rest' or 'train'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Catalog of all 14 state-mutating MCP tools.
 pub fn write_tool_specs() -> &'static [McpToolSpec] {
     &[
         McpToolSpec {
@@ -21,7 +293,7 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                     "type": "object",
                     "required": ["spec"],
                     "properties": {
-                        "spec": { "type": "object" },
+                        "spec": workout_spec_json_schema(),
                         "dry_run": { "type": "boolean" }
                     }
                 })
@@ -36,7 +308,7 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                     "required": ["workout_id", "spec"],
                     "properties": {
                         "workout_id": { "type": "string" },
-                        "spec": { "type": "object" },
+                        "spec": workout_spec_json_schema(),
                         "dry_run": { "type": "boolean" }
                     }
                 })
@@ -53,7 +325,37 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                         "scheduled_date": { "type": "string" },
                         "workout_id": { "type": "string" },
                         "coach_rationale": { "type": "string" },
-                        "replace_existing": { "type": "boolean" }
+                        "replace_existing": { "type": "boolean" },
+                        "dry_run": { "type": "boolean" }
+                    }
+                })
+            },
+        },
+        McpToolSpec {
+            name: "schedule_batch",
+            description: "Schedule or dry-run multiple saved workouts in one request.",
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "required": ["sessions"],
+                    "properties": {
+                        "sessions": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 50,
+                            "items": {
+                                "type": "object",
+                                "required": ["scheduled_date","workout_id"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "scheduled_date": { "type": "string", "format": "date" },
+                                    "workout_id": { "type": "string" },
+                                    "coach_rationale": { "type": "string" },
+                                    "replace_existing": { "type": "boolean" }
+                                }
+                            }
+                        },
+                        "dry_run": { "type": "boolean" }
                     }
                 })
             },
@@ -91,7 +393,7 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                         "start_date": { "type": "string" },
                         "end_date": { "type": "string" },
                         "weekly_hours_target": { "type": "number" },
-                        "constraints": { "type": "object" },
+                        "constraints": training_constraints_json_schema(),
                         "active": { "type": "boolean" }
                     }
                 })
@@ -142,8 +444,40 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
             },
         },
         McpToolSpec {
+            name: "update_activity_metadata",
+            description: "Update activity name, debrief RPE/feel, notes, linked workout, or TSS override.",
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "required": ["activity_uuid"],
+                    "properties": {
+                        "activity_uuid": { "type": "string" },
+                        "name": { "type": "string", "maxLength": 200 },
+                        "notes": { "type": "string", "maxLength": 2000 },
+                        "rpe": { "type": ["integer","null"], "minimum": 1, "maximum": 10 },
+                        "feel": { "type": ["integer","null"], "minimum": 1, "maximum": 5 },
+                        "workout_id": { "type": ["string","null"] },
+                        "tss_override": { "type": ["number","null"], "minimum": 0, "maximum": 1000 }
+                    }
+                })
+            },
+        },
+        McpToolSpec {
+            name: "archive_workout",
+            description: "Soft-archive a superseded workout from the active library.",
+            input_schema: || {
+                json!({
+                    "type": "object",
+                    "required": ["workout_id"],
+                    "properties": {
+                        "workout_id": { "type": "string" }
+                    }
+                })
+            },
+        },
+        McpToolSpec {
             name: "save_coaching_note",
-            description: "Save a coaching preference, injury, equipment, or schedule note.",
+            description: "Deprecated alias kept for compatibility; prefer save_memory_note. Saves a coaching preference, injury, equipment, or schedule note.",
             input_schema: || {
                 json!({
                     "type": "object",
@@ -158,7 +492,7 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
         },
         McpToolSpec {
             name: "archive_coaching_note",
-            description: "Archive a coaching note.",
+            description: "Deprecated alias kept for compatibility; prefer archive_memory_note. Archives a coaching note.",
             input_schema: || {
                 json!({
                     "type": "object",
@@ -200,11 +534,12 @@ pub async fn dispatch_write_tool(
     user_id: &str,
     name: &str,
     args: &Map<String, Value>,
-) -> Option<Result<Value, String>> {
+) -> Option<Result<Value, ToolError>> {
     match name {
         "create_workout" => Some(tool_create_workout(rt, user_id, args).await),
         "update_workout" => Some(tool_update_workout(rt, user_id, args).await),
         "schedule_workout" => Some(tool_schedule_workout(rt, user_id, args).await),
+        "schedule_batch" => Some(tool_schedule_batch(rt, user_id, args).await),
         "move_or_cancel_session" => Some(tool_move_or_cancel_session(rt, user_id, args).await),
         "upsert_training_block" => Some(tool_upsert_training_block(rt, user_id, args).await),
         "save_memory_note" | "save_coaching_note" => Some(tool_save_note(rt, user_id, args).await),
@@ -212,6 +547,8 @@ pub async fn dispatch_write_tool(
         "archive_memory_note" | "archive_coaching_note" => {
             Some(tool_archive_note(rt, user_id, args).await)
         }
+        "update_activity_metadata" => Some(tool_update_activity_metadata(rt, user_id, args).await),
+        "archive_workout" => Some(tool_archive_workout(rt, user_id, args).await),
         "log_threshold_update" => Some(tool_log_threshold_update(rt, user_id, args).await),
         _ => None,
     }
@@ -221,15 +558,17 @@ async fn tool_create_workout(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     let spec = args
         .get("spec")
         .cloned()
-        .ok_or_else(|| "spec object is required".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("spec object is required"))?;
     let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
 
     if dry_run {
-        let prep = prepare_and_validate_workout(rt, user_id, spec).await?;
+        let prep = prepare_and_validate_workout(rt, user_id, spec)
+            .await
+            .map_err(ToolError::from_service)?;
         return Ok(json!({
             "dry_run": true,
             "valid": true,
@@ -239,7 +578,9 @@ async fn tool_create_workout(
         }));
     }
 
-    let (workout, predicted, warnings) = create_workout_record(rt, user_id, spec, "llm").await?;
+    let (workout, predicted, warnings) = create_workout_record(rt, user_id, spec, "llm")
+        .await
+        .map_err(ToolError::from_service)?;
     let workout_id = workout["id"].as_str().unwrap_or("").to_owned();
     let sport = workout["sport"].as_str().unwrap_or("cycling").to_owned();
     Ok(json!({
@@ -256,16 +597,28 @@ async fn tool_update_workout(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
-    let wid = arg_opt_str(args, "workout_id").ok_or_else(|| "workout_id is required".to_owned())?;
+) -> Result<Value, ToolError> {
+    let wid = arg_opt_str(args, "workout_id")
+        .ok_or_else(|| ToolError::invalid("workout_id is required"))?;
+    let existing = rt
+        .db_first(
+            "SELECT id FROM workouts WHERE id = ? AND user_id = ? AND archived = 0",
+            &[SqlVal::from(wid.as_str()), SqlVal::from(user_id)],
+        )
+        .await?;
+    if existing.is_none() {
+        return Err(ToolError::not_found(format!("Workout not found: {wid}")));
+    }
     let spec = args
         .get("spec")
         .cloned()
-        .ok_or_else(|| "spec object is required".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("spec object is required"))?;
     let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
 
     if dry_run {
-        let prep = prepare_and_validate_workout(rt, user_id, spec).await?;
+        let prep = prepare_and_validate_workout(rt, user_id, spec)
+            .await
+            .map_err(ToolError::from_service)?;
         return Ok(json!({
             "dry_run": true,
             "workout_id": wid,
@@ -276,8 +629,9 @@ async fn tool_update_workout(
     }
 
     let (workout, predicted, warnings) = update_workout_record(rt, user_id, &wid, spec)
-        .await?
-        .ok_or_else(|| format!("Workout not found: {wid}"))?;
+        .await
+        .map_err(ToolError::from_service)?
+        .ok_or_else(|| ToolError::not_found(format!("Workout not found: {wid}")))?;
     Ok(json!({
         "dry_run": false,
         "workout_id": wid,
@@ -292,16 +646,17 @@ async fn tool_schedule_workout(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     let scheduled_date = arg_opt_str(args, "scheduled_date")
-        .ok_or_else(|| "scheduled_date is required".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("scheduled_date is required"))?;
     if !is_valid_day(&scheduled_date) {
-        return Err("scheduled_date must be YYYY-MM-DD".to_owned());
+        return Err(ToolError::invalid("scheduled_date must be YYYY-MM-DD"));
     }
-    let workout_id =
-        arg_opt_str(args, "workout_id").ok_or_else(|| "workout_id is required".to_owned())?;
+    let workout_id = arg_opt_str(args, "workout_id")
+        .ok_or_else(|| ToolError::invalid("workout_id is required"))?;
     let coach_rationale = arg_opt_str(args, "coach_rationale").unwrap_or_default();
     let replace = arg_opt_bool(args, "replace_existing")?.unwrap_or(false);
+    let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
 
     let workout = rt
         .db_first(
@@ -309,7 +664,7 @@ async fn tool_schedule_workout(
             &[SqlVal::from(workout_id.as_str()), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| format!("Workout not found: {workout_id}"))?;
+        .ok_or_else(|| ToolError::not_found(format!("Workout not found: {workout_id}")))?;
 
     if !replace
         && rt
@@ -320,10 +675,31 @@ async fn tool_schedule_workout(
             .await?
             .is_some()
     {
-        return Err("A planned session already exists on that date; set replace_existing=true to overwrite".to_owned());
+        return Err(ToolError::invalid("A planned session already exists on that date; set replace_existing=true to overwrite"));
     }
 
-    let warnings = check_schedule_warnings(rt, user_id, &scheduled_date, &workout).await?;
+    let exclusion = if replace {
+        ScheduleExclusion::PlannedOnDate(&scheduled_date)
+    } else {
+        ScheduleExclusion::None
+    };
+    let warnings =
+        check_schedule_warnings_excluding(rt, user_id, &scheduled_date, &workout, exclusion)
+            .await?;
+    if dry_run {
+        let projected = project_pmc_with_planned_sessions(rt, user_id, &scheduled_date).await?;
+        let projected_on_date = projected.into_iter().find(|p| p.day == scheduled_date);
+        return Ok(json!({
+            "dry_run": true,
+            "scheduled": false,
+            "would_schedule": true,
+            "scheduled_date": scheduled_date,
+            "workout_id": workout_id,
+            "replace_existing": replace,
+            "warnings": warnings,
+            "projected_pmc_on_date": projected_on_date,
+        }));
+    }
 
     let id = paincave_core::crypto::generate_uuid_v4();
     let now = now_iso_utc(rt);
@@ -365,14 +741,253 @@ async fn tool_schedule_workout(
     }))
 }
 
+async fn tool_schedule_batch(
+    rt: &dyn Runtime,
+    user_id: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let sessions = args
+        .get("sessions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ToolError::invalid("sessions must be an array"))?;
+    if sessions.is_empty() || sessions.len() > 50 {
+        return Err(ToolError::invalid("sessions must contain 1..=50 entries"));
+    }
+    let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
+    let mut results = Vec::with_capacity(sessions.len());
+    let mut errors = Vec::<Value>::new();
+
+    for (index, session) in sessions.iter().enumerate() {
+        let Some(obj) = session.as_object() else {
+            errors.push(json!({ "index": index, "error": "session must be an object" }));
+            continue;
+        };
+        let scheduled_date = obj
+            .get("scheduled_date")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let workout_id = obj
+            .get("workout_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let (Some(scheduled_date), Some(workout_id)) = (scheduled_date, workout_id) else {
+            errors.push(json!({
+                "index": index,
+                "error": "scheduled_date and workout_id are required"
+            }));
+            continue;
+        };
+
+        let mut call = Map::new();
+        call.insert("scheduled_date".to_owned(), json!(scheduled_date));
+        call.insert("workout_id".to_owned(), json!(workout_id));
+        if let Some(rationale) = obj.get("coach_rationale").and_then(Value::as_str) {
+            call.insert("coach_rationale".to_owned(), json!(rationale));
+        }
+        if let Some(replace) = obj.get("replace_existing").and_then(Value::as_bool) {
+            call.insert("replace_existing".to_owned(), json!(replace));
+        }
+        call.insert("dry_run".to_owned(), json!(dry_run));
+
+        match tool_schedule_workout(rt, user_id, &call).await {
+            Ok(result) => results.push(result),
+            Err(error) => {
+                error.log(rt, "schedule_batch");
+                errors.push(json!({ "index": index, "error": error.client_message() }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "dry_run": dry_run,
+        "scheduled": !dry_run && errors.is_empty(),
+        "sessions": results,
+        "errors": errors,
+    }))
+}
+
+async fn tool_update_activity_metadata(
+    rt: &dyn Runtime,
+    user_id: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let activity_uuid = arg_opt_str(args, "activity_uuid")
+        .ok_or_else(|| ToolError::invalid("activity_uuid is required"))?;
+    let existing = rt
+        .db_first(
+            "SELECT * FROM rides WHERE ride_uuid = ? AND user_id = ?",
+            &[SqlVal::from(activity_uuid.as_str()), SqlVal::from(user_id)],
+        )
+        .await?
+        .ok_or_else(|| ToolError::not_found(format!("Activity not found: {activity_uuid}")))?;
+
+    let name = match args.get("name") {
+        Some(Value::String(name)) => {
+            let name = name.trim();
+            if name.is_empty() || name.chars().count() > 200 {
+                return Err(ToolError::invalid("name must be 1..=200 characters"));
+            }
+            name.to_owned()
+        }
+        Some(_) => return Err(ToolError::invalid("name must be a string")),
+        None => row_str(&existing, "name"),
+    };
+    let notes = match args.get("notes") {
+        Some(Value::String(notes)) => {
+            if notes.chars().count() > 2000 {
+                return Err(ToolError::invalid("notes must be at most 2000 characters"));
+            }
+            notes.to_owned()
+        }
+        Some(_) => return Err(ToolError::invalid("notes must be a string")),
+        None => row_str(&existing, "notes"),
+    };
+    let rpe = match args.get("rpe") {
+        Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let value = n
+                .as_i64()
+                .ok_or_else(|| ToolError::invalid("rpe must be an integer"))?;
+            if !(1..=10).contains(&value) {
+                return Err(ToolError::invalid("rpe must be between 1 and 10"));
+            }
+            Some(value)
+        }
+        Some(_) => return Err(ToolError::invalid("rpe must be an integer or null")),
+        None => row_opt_i64(&existing, "rpe"),
+    };
+    let feel = match args.get("feel") {
+        Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let value = n
+                .as_i64()
+                .ok_or_else(|| ToolError::invalid("feel must be an integer"))?;
+            if !(1..=5).contains(&value) {
+                return Err(ToolError::invalid("feel must be between 1 and 5"));
+            }
+            Some(value)
+        }
+        Some(_) => return Err(ToolError::invalid("feel must be an integer or null")),
+        None => row_opt_i64(&existing, "feel"),
+    };
+    let workout_id = match args.get("workout_id") {
+        Some(Value::Null) => None,
+        Some(Value::String(wid)) => {
+            let wid = wid.trim();
+            if wid.is_empty() {
+                None
+            } else {
+                let workout = rt
+                    .db_first(
+                        "SELECT id FROM workouts WHERE id = ? AND user_id = ?",
+                        &[SqlVal::from(wid), SqlVal::from(user_id)],
+                    )
+                    .await?;
+                if workout.is_none() {
+                    return Err(ToolError::not_found(format!("Workout not found: {wid}")));
+                }
+                Some(wid.to_owned())
+            }
+        }
+        Some(_) => return Err(ToolError::invalid("workout_id must be a string or null")),
+        None => row_opt_str(&existing, "workout_id"),
+    };
+    let (tss, tss_source) = match args.get("tss_override") {
+        Some(Value::Null) => (
+            row_f64(&existing, "tss"),
+            row_opt_str(&existing, "tss_source").unwrap_or_else(|| "duration_fallback".to_owned()),
+        ),
+        Some(Value::Number(n)) => {
+            let tss = n
+                .as_f64()
+                .ok_or_else(|| ToolError::invalid("tss_override must be a number"))?;
+            if !tss.is_finite() || !(0.0..=1000.0).contains(&tss) {
+                return Err(ToolError::invalid(
+                    "tss_override must be finite and within 0..=1000",
+                ));
+            }
+            (tss, "manual".to_owned())
+        }
+        Some(_) => return Err(ToolError::invalid("tss_override must be a number or null")),
+        None => (
+            row_f64(&existing, "tss"),
+            row_opt_str(&existing, "tss_source").unwrap_or_else(|| "duration_fallback".to_owned()),
+        ),
+    };
+    let now = now_iso_utc(rt);
+    rt.db_run(
+        "UPDATE rides SET name = ?, notes = ?, rpe = ?, feel = ?, workout_id = ?, tss = ?, tss_source = ?, updated_at = ?
+         WHERE ride_uuid = ? AND user_id = ?",
+        &[
+            SqlVal::from(name.clone()),
+            SqlVal::from(notes.clone()),
+            SqlVal::from(rpe),
+            SqlVal::from(feel),
+            SqlVal::from(workout_id.clone()),
+            SqlVal::from(tss),
+            SqlVal::from(tss_source.clone()),
+            SqlVal::from(now),
+            SqlVal::from(activity_uuid.as_str()),
+            SqlVal::from(user_id),
+        ],
+    )
+    .await?;
+
+    Ok(json!({
+        "updated": true,
+        "activity_uuid": activity_uuid,
+        "name": name,
+        "rpe": rpe,
+        "feel": feel,
+        "workout_id": workout_id,
+        "tss": tss,
+        "tss_source": tss_source,
+    }))
+}
+
+async fn tool_archive_workout(
+    rt: &dyn Runtime,
+    user_id: &str,
+    args: &Map<String, Value>,
+) -> Result<Value, ToolError> {
+    let workout_id = arg_opt_str(args, "workout_id")
+        .ok_or_else(|| ToolError::invalid("workout_id is required"))?;
+    let existing = rt
+        .db_first(
+            "SELECT id FROM workouts WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(workout_id.as_str()), SqlVal::from(user_id)],
+        )
+        .await?;
+    if existing.is_none() {
+        return Err(ToolError::not_found(format!(
+            "Workout not found: {workout_id}"
+        )));
+    }
+    let now = now_iso_utc(rt);
+    rt.db_run(
+        "UPDATE workouts SET archived = 1, updated_at = ? WHERE id = ? AND user_id = ?",
+        &[
+            SqlVal::from(now),
+            SqlVal::from(workout_id.as_str()),
+            SqlVal::from(user_id),
+        ],
+    )
+    .await?;
+    Ok(json!({
+        "archived": true,
+        "workout_id": workout_id,
+    }))
+}
+
 async fn tool_move_or_cancel_session(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
-    let session_id =
-        arg_opt_str(args, "session_id").ok_or_else(|| "session_id is required".to_owned())?;
-    let action = arg_opt_str(args, "action").ok_or_else(|| "action is required".to_owned())?;
+) -> Result<Value, ToolError> {
+    let session_id = arg_opt_str(args, "session_id")
+        .ok_or_else(|| ToolError::invalid("session_id is required"))?;
+    let action =
+        arg_opt_str(args, "action").ok_or_else(|| ToolError::invalid("action is required"))?;
     let now = now_iso_utc(rt);
 
     let existing = rt
@@ -381,7 +996,7 @@ async fn tool_move_or_cancel_session(
             &[SqlVal::from(session_id.as_str()), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| format!("Session not found: {session_id}"))?;
+        .ok_or_else(|| ToolError::not_found(format!("Session not found: {session_id}")))?;
 
     match action.as_str() {
         "delete" => {
@@ -409,9 +1024,9 @@ async fn tool_move_or_cancel_session(
         }
         "move" => {
             let new_date = arg_opt_str(args, "new_date")
-                .ok_or_else(|| "new_date is required for move action".to_owned())?;
+                .ok_or_else(|| ToolError::invalid("new_date is required for move action"))?;
             if !is_valid_day(&new_date) {
-                return Err("new_date must be YYYY-MM-DD".to_owned());
+                return Err(ToolError::invalid("new_date must be YYYY-MM-DD"));
             }
             let reason = arg_opt_str(args, "reason")
                 .unwrap_or_else(|| row_str(&existing, "coach_rationale"));
@@ -426,14 +1041,34 @@ async fn tool_move_or_cancel_session(
                 ],
             )
             .await?;
+            let mut warnings = Vec::new();
+            if let Some(workout_id) =
+                row_opt_str(&existing, "workout_id").filter(|id| !id.is_empty())
+                && let Some(workout) = rt
+                    .db_first(
+                        "SELECT * FROM workouts WHERE id = ? AND user_id = ? AND archived = 0",
+                        &[SqlVal::from(workout_id.as_str()), SqlVal::from(user_id)],
+                    )
+                    .await?
+            {
+                warnings = check_schedule_warnings_excluding(
+                    rt,
+                    user_id,
+                    &new_date,
+                    &workout,
+                    ScheduleExclusion::Session(session_id.as_str()),
+                )
+                .await?;
+            }
             Ok(json!({
                 "ok": true,
                 "session_id": session_id,
                 "action": "move",
                 "new_date": new_date,
+                "warnings": warnings,
             }))
         }
-        _ => Err("action must be move, skip, or delete".to_owned()),
+        _ => Err(ToolError::invalid("action must be move, skip, or delete")),
     }
 }
 
@@ -441,41 +1076,71 @@ async fn tool_upsert_training_block(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
-    let name = arg_opt_str(args, "name").ok_or_else(|| "name is required".to_owned())?;
-    let phase = arg_opt_str(args, "phase").ok_or_else(|| "phase is required".to_owned())?;
+) -> Result<Value, ToolError> {
+    let name = arg_opt_str(args, "name").ok_or_else(|| ToolError::invalid("name is required"))?;
+    let phase =
+        arg_opt_str(args, "phase").ok_or_else(|| ToolError::invalid("phase is required"))?;
     if !matches!(
         phase.as_str(),
         "base" | "build" | "peak" | "taper" | "recovery"
     ) {
-        return Err("phase must be base, build, peak, taper, or recovery".to_owned());
+        return Err(ToolError::invalid(
+            "phase must be base, build, peak, taper, or recovery",
+        ));
     }
-    let start_date =
-        arg_opt_str(args, "start_date").ok_or_else(|| "start_date is required".to_owned())?;
+    let start_date = arg_opt_str(args, "start_date")
+        .ok_or_else(|| ToolError::invalid("start_date is required"))?;
     if !is_valid_day(&start_date) {
-        return Err("start_date must be YYYY-MM-DD".to_owned());
+        return Err(ToolError::invalid("start_date must be YYYY-MM-DD"));
     }
     let end_date = arg_opt_str(args, "end_date");
     if let Some(ref e) = end_date
         && !is_valid_day(e)
     {
-        return Err("end_date must be YYYY-MM-DD".to_owned());
+        return Err(ToolError::invalid("end_date must be YYYY-MM-DD"));
+    }
+    if let Some(ref end) = end_date
+        && start_date > *end
+    {
+        return Err(ToolError::invalid(
+            "start_date must be on or before end_date",
+        ));
     }
     let weekly_hours_target = arg_opt_f64(args, "weekly_hours_target")?
-        .ok_or_else(|| "weekly_hours_target is required".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("weekly_hours_target is required"))?;
     if !(weekly_hours_target > 0.0 && weekly_hours_target <= 35.0) {
-        return Err("weekly_hours_target must be > 0 and <= 35".to_owned());
+        return Err(ToolError::invalid(
+            "weekly_hours_target must be > 0 and <= 35",
+        ));
     }
 
     let sport = arg_opt_str(args, "sport");
+    if let Some(ref sport) = sport
+        && !matches!(
+            sport.as_str(),
+            "cycling" | "running" | "strength" | "mobility" | "other"
+        )
+    {
+        return Err(ToolError::invalid(format!(
+            "INVALID_REQUEST: unknown sport '{sport}'"
+        )));
+    }
     let goal_event = arg_opt_str(args, "goal_event");
     let target_date = arg_opt_str(args, "target_date");
+    if let Some(ref target) = target_date
+        && !is_valid_day(target)
+    {
+        return Err(ToolError::invalid("target_date must be YYYY-MM-DD"));
+    }
     let active = arg_opt_bool(args, "active")?.unwrap_or(true);
-    let constraints_json = args
-        .get("constraints")
-        .filter(|v| v.is_object())
-        .and_then(|v| serde_json::to_string(v).ok())
-        .unwrap_or_else(|| "{}".to_owned());
+    let constraints = args.get("constraints").unwrap_or(&Value::Null);
+    let constraints_json = if constraints.is_null() {
+        "{}".to_owned()
+    } else {
+        validate_training_constraints(constraints)?;
+        serde_json::to_string(constraints)
+            .map_err(|e| format!("Serialize constraints error: {e}"))?
+    };
     let now = now_iso_utc(rt);
 
     let existing_id = arg_opt_str(args, "id");
@@ -505,7 +1170,9 @@ async fn tool_upsert_training_block(
             )
             .await?;
         if updated.changes == 0 {
-            return Err(format!("Training block not found: {bid}"));
+            return Err(ToolError::not_found(format!(
+                "Training block not found: {bid}"
+            )));
         }
         bid.clone()
     } else {
@@ -542,7 +1209,7 @@ async fn tool_upsert_training_block(
             &[SqlVal::from(block_id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| "Training block missing".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("Training block missing"))?;
     Ok(json!({ "block": format_block_row(&row) }))
 }
 
@@ -550,14 +1217,14 @@ async fn tool_save_note(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     let category =
-        arg_opt_str(args, "category").ok_or_else(|| "category is required".to_owned())?;
+        arg_opt_str(args, "category").ok_or_else(|| ToolError::invalid("category is required"))?;
     if !matches!(
         category.as_str(),
         "injury" | "preference" | "response" | "equipment" | "schedule" | "health" | "general"
     ) {
-        return Err("Invalid category".to_owned());
+        return Err(ToolError::invalid("Invalid category"));
     }
     let sport = arg_opt_str(args, "sport");
     if let Some(ref s) = sport
@@ -566,11 +1233,14 @@ async fn tool_save_note(
             "cycling" | "running" | "strength" | "mobility" | "other"
         )
     {
-        return Err("Invalid sport tag".to_owned());
+        return Err(ToolError::invalid("Invalid sport tag"));
     }
-    let content = arg_opt_str(args, "content").ok_or_else(|| "content is required".to_owned())?;
+    let content =
+        arg_opt_str(args, "content").ok_or_else(|| ToolError::invalid("content is required"))?;
     if content.chars().count() > 1000 {
-        return Err("Note content max length is 1000 characters".to_owned());
+        return Err(ToolError::invalid(
+            "Note content max length is 1000 characters",
+        ));
     }
 
     let id = paincave_core::crypto::generate_uuid_v4();
@@ -596,7 +1266,7 @@ async fn tool_save_note(
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| "Note missing after insert".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("Note missing after insert"))?;
 
     Ok(json!({
         "note": {
@@ -614,15 +1284,16 @@ async fn tool_update_note(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
-    let note_id = arg_opt_str(args, "note_id").ok_or_else(|| "note_id is required".to_owned())?;
+) -> Result<Value, ToolError> {
+    let note_id =
+        arg_opt_str(args, "note_id").ok_or_else(|| ToolError::invalid("note_id is required"))?;
     let existing = rt
         .db_first(
             "SELECT * FROM coaching_notes WHERE id = ? AND user_id = ?",
             &[SqlVal::from(note_id.as_str()), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| format!("Note not found: {note_id}"))?;
+        .ok_or_else(|| ToolError::not_found(format!("Note not found: {note_id}")))?;
 
     let category = arg_opt_str(args, "category").unwrap_or_else(|| row_str(&existing, "category"));
     let sport = arg_opt_str(args, "sport").or_else(|| row_opt_str(&existing, "sport"));
@@ -648,7 +1319,7 @@ async fn tool_update_note(
             &[SqlVal::from(note_id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| "Note missing after update".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("Note missing after update"))?;
 
     Ok(json!({
         "note": {
@@ -667,8 +1338,9 @@ async fn tool_archive_note(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
-    let note_id = arg_opt_str(args, "note_id").ok_or_else(|| "note_id is required".to_owned())?;
+) -> Result<Value, ToolError> {
+    let note_id =
+        arg_opt_str(args, "note_id").ok_or_else(|| ToolError::invalid("note_id is required"))?;
     let now = now_iso_utc(rt);
     let res = rt
         .db_run(
@@ -681,7 +1353,7 @@ async fn tool_archive_note(
         )
         .await?;
     if res.changes == 0 {
-        return Err(format!("Note not found: {note_id}"));
+        return Err(ToolError::not_found(format!("Note not found: {note_id}")));
     }
     Ok(json!({ "ok": true, "archived": note_id }))
 }
@@ -690,11 +1362,11 @@ async fn tool_log_threshold_update(
     rt: &dyn Runtime,
     user_id: &str,
     args: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Value, ToolError> {
     let effective_from = arg_opt_str(args, "effective_from")
-        .ok_or_else(|| "effective_from is required".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("effective_from is required"))?;
     if !is_valid_day(&effective_from) {
-        return Err("effective_from must be YYYY-MM-DD".to_owned());
+        return Err(ToolError::invalid("effective_from must be YYYY-MM-DD"));
     }
     let ftp_watts = arg_opt_i64(args, "ftp_watts")?;
     let threshold_pace = arg_opt_f64(args, "threshold_pace_s_per_km")?;
@@ -737,7 +1409,7 @@ async fn tool_log_threshold_update(
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| "Threshold snapshot missing after insert".to_owned())?;
+        .ok_or_else(|| ToolError::invalid("Threshold snapshot missing after insert"))?;
 
     Ok(json!({ "threshold": row }))
 }

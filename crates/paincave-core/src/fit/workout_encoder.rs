@@ -17,6 +17,9 @@ const FIT_PROFILE_VERSION: u16 = 2140;
 const STEP_NAME_BYTES: usize = 32;
 const WORKOUT_NAME_BYTES: usize = 32;
 
+/// Garmin Edge/Forerunner devices silently drop or reject workouts with more steps than this.
+pub const GARMIN_MAX_WORKOUT_STEPS: usize = 50;
+
 pub const FIT_FILE_TYPE_WORKOUT: u8 = 5;
 pub const FIT_SPORT_RUNNING: u8 = 1;
 pub const FIT_SPORT_CYCLING: u8 = 2;
@@ -400,6 +403,23 @@ fn build_workout_steps(
     }
 }
 
+/// Number of `workout_step` messages (including repeat steps) the FIT encoder emits for `spec`.
+pub fn fit_workout_step_count(spec: &AnyWorkoutSpec) -> usize {
+    build_workout_steps(spec, 250, DEFAULT_THRESHOLD_PACE_S_PER_KM)
+        .2
+        .len()
+}
+
+/// Returns a warning when the encoded workout exceeds Garmin's 50-step device limit.
+pub fn fit_workout_step_limit_warning(spec: &AnyWorkoutSpec) -> Option<String> {
+    let count = fit_workout_step_count(spec);
+    (count > GARMIN_MAX_WORKOUT_STEPS).then(|| {
+        format!(
+            "Workout encodes to {count} FIT steps; Garmin devices support at most {GARMIN_MAX_WORKOUT_STEPS}"
+        )
+    })
+}
+
 /// Pure-Rust Garmin .FIT Workout binary encoder (`file_type = 5`).
 pub fn encode_workout_to_fit(spec: &AnyWorkoutSpec, options: &EncodeFitWorkoutOptions) -> Vec<u8> {
     let ftp_watts = options.ftp_watts.filter(|&w| w > 50).unwrap_or(250);
@@ -560,6 +580,7 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
         little_endian: bool,
         global_msg: u16,
         fields: Vec<(u8, u8)>,
+        dev_data_size: usize,
     }
 
     let mut defs: HashMap<u8, Def> = HashMap::new();
@@ -575,8 +596,14 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
     while cursor < data_end {
         let hdr = bytes[cursor];
         cursor += 1;
-        let is_def = (hdr & 0x40) != 0;
-        let local_num = hdr & 0x0f;
+        // Compressed-timestamp headers carry the local message type in bits 5-6 and are data-only.
+        let compressed_timestamp = (hdr & 0x80) != 0;
+        let is_def = !compressed_timestamp && (hdr & 0x40) != 0;
+        let local_num = if compressed_timestamp {
+            (hdr >> 5) & 0x03
+        } else {
+            hdr & 0x0f
+        };
 
         if is_def {
             if cursor + 5 > data_end {
@@ -601,12 +628,28 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
                 fields.push((bytes[cursor], bytes[cursor + 1]));
                 cursor += 3;
             }
+            let mut dev_data_size = 0usize;
+            if (hdr & 0x20) != 0 {
+                let Some(&num_dev_fields) = bytes.get(cursor).filter(|_| cursor < data_end) else {
+                    break;
+                };
+                cursor += 1;
+                let num_dev_fields = usize::from(num_dev_fields);
+                if cursor + num_dev_fields * 3 > data_end {
+                    break;
+                }
+                for _ in 0..num_dev_fields {
+                    dev_data_size += usize::from(bytes[cursor + 1]);
+                    cursor += 3;
+                }
+            }
             defs.insert(
                 local_num,
                 Def {
                     little_endian,
                     global_msg,
                     fields,
+                    dev_data_size,
                 },
             );
             continue;
@@ -683,6 +726,8 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
             }
         }
 
+        cursor = cursor.saturating_add(def.dev_data_size).min(data_end);
+
         if def.global_msg == 27 && !def.fields.is_empty() && steps.len() < 1_000 {
             steps.push(step_rec);
         }
@@ -698,5 +743,61 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
         workout_name,
         num_valid_steps,
         steps,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap_fit(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; 14 + data.len() + 2];
+        out[0] = 14;
+        out[1] = FIT_PROTOCOL_VERSION;
+        out[2..4].copy_from_slice(&FIT_PROFILE_VERSION.to_le_bytes());
+        out[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        out[8..12].copy_from_slice(b".FIT");
+        let header_crc = compute_fit_crc16(&out, 0, 12);
+        out[12..14].copy_from_slice(&header_crc.to_le_bytes());
+        out[14..14 + data.len()].copy_from_slice(data);
+        let file_crc = compute_fit_crc16(&out, 0, 14 + data.len());
+        out[14 + data.len()..].copy_from_slice(&file_crc.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn decoder_skips_developer_fields_and_compressed_timestamps() {
+        let data = [
+            // workout_step definition (local 1) with one developer field of 2 bytes
+            0x61, 0x00, 0x00, 27, 0x00, 1, 1, 1, 0x00, 1, 0, 2, 1,
+            // normal data message: duration_type = 0 + 2 developer bytes
+            0x01, 0, 0xaa,
+            0xbb, // compressed-timestamp data message (local 1): duration_type = 5
+            0xa5, 5, 0xcc, 0xdd, // normal data message again to prove alignment is preserved
+            0x01, 1, 0xee, 0xff,
+        ];
+        let decoded = decode_fit_workout(&wrap_fit(&data));
+        assert!(decoded.valid_header && decoded.valid_file_crc);
+        let types: Vec<u8> = decoded.steps.iter().map(|s| s.duration_type).collect();
+        assert_eq!(types, vec![0, 5, 1]);
+    }
+
+    #[test]
+    fn warns_when_workout_exceeds_garmin_step_limit() -> Result<(), serde_json::Error> {
+        let spec = |n: usize| -> Result<AnyWorkoutSpec, serde_json::Error> {
+            let steps: Vec<_> = (0..n)
+                .map(|_| serde_json::json!({"type": "steady", "duration_s": 60, "target_ftp": 0.6}))
+                .collect();
+            let ws = serde_json::from_value(serde_json::json!({
+                "schema_version": 1, "name": "Many steps", "steps": steps
+            }))?;
+            Ok(AnyWorkoutSpec::Cycling(ws))
+        };
+        let ok = spec(GARMIN_MAX_WORKOUT_STEPS)?;
+        assert_eq!(fit_workout_step_count(&ok), GARMIN_MAX_WORKOUT_STEPS);
+        assert!(fit_workout_step_limit_warning(&ok).is_none());
+        let too_many = spec(GARMIN_MAX_WORKOUT_STEPS + 1)?;
+        assert!(fit_workout_step_limit_warning(&too_many).is_some());
+        Ok(())
     }
 }

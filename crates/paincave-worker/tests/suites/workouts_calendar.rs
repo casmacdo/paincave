@@ -1,5 +1,8 @@
 use paincave_core::fit::decode_fit_workout;
-use paincave_worker::runtime::HttpMethod;
+use paincave_worker::runtime::{HttpMethod, Runtime, SqlRow, SqlVal};
+use paincave_worker::services::workouts_service::{
+    ScheduleExclusion, check_schedule_warnings_excluding, create_workout_record,
+};
 use serde_json::json;
 
 use crate::common::{create_test_session, resp_text, resp_val, run_local};
@@ -262,5 +265,191 @@ fn validates_guardrails_saves_workouts_exports_zwo_erg_fit_and_calendar_constrai
             .cloned()
             .unwrap_or_default();
         assert!(!list.iter().any(|w| w["id"] == json!(workout_id)));
+    });
+}
+
+fn must<T, E: std::fmt::Display>(r: Result<T, E>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => panic!("unexpected error: {e}"),
+    }
+}
+
+async fn insert_run_ride(
+    rt: &dyn Runtime,
+    user_id: &str,
+    uuid: &str,
+    day: &str,
+    distance_m: f64,
+    intensity_factor: f64,
+) {
+    must(
+rt.db_run(
+        "INSERT INTO rides
+          (ride_uuid, user_id, sport, name, source, started_at, ride_day, duration_s, elapsed_s,
+           distance_m, intensity_factor, tss, ftp_snapshot, r2_fit_key, fit_bytes)
+         VALUES (?, ?, 'running', 'Logged Run', 'external_sync', ?, ?, 3600, 3600, ?, ?, 50, 250, ?, 0)",
+        &[
+            SqlVal::from(uuid),
+            SqlVal::from(user_id),
+            SqlVal::from(format!("{day}T07:00:00Z")),
+            SqlVal::from(day),
+            SqlVal::from(distance_m),
+            SqlVal::from(intensity_factor),
+            SqlVal::from(format!("users/{user_id}/fit/{uuid}.fit")),
+        ],
+    )
+    .await,
+);
+}
+
+async fn insert_planned(
+    rt: &dyn Runtime,
+    user_id: &str,
+    id: &str,
+    day: &str,
+    workout_id: &str,
+    status: &str,
+    ride_uuid: Option<&str>,
+) {
+    must(
+rt.db_run(
+        "INSERT INTO planned_sessions (id, user_id, scheduled_date, workout_id, status, completed_ride_uuid)
+         VALUES (?, ?, ?, ?, ?, ?)",
+        &[
+            SqlVal::from(id),
+            SqlVal::from(user_id),
+            SqlVal::from(day),
+            SqlVal::from(workout_id),
+            SqlVal::from(status),
+            SqlVal::from(ride_uuid),
+        ],
+    )
+    .await,
+);
+}
+
+async fn create_run(rt: &dyn Runtime, user_id: &str, spec: serde_json::Value) -> (String, SqlRow) {
+    let (json_row, _, _) = must(create_workout_record(rt, user_id, spec, "user").await);
+    let id = json_row["id"].as_str().unwrap_or("").to_owned();
+    let row = match must(
+        rt.db_first(
+            "SELECT * FROM workouts WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(id.as_str()), SqlVal::from(user_id)],
+        )
+        .await,
+    ) {
+        Some(r) => r,
+        None => panic!("workout {id} missing"),
+    };
+    (id, row)
+}
+
+#[test]
+fn schedule_warnings_count_completed_rides_and_honor_exclusions() {
+    run_local(|rt| async move {
+        let rt = rt.as_ref();
+        let user = "sched-warn-user";
+        // Wednesday of ISO week 2026-11-16..2026-11-22; trailing 4-week avg is 10 km/week.
+        let day = "2026-11-18";
+
+        for (i, d) in ["2026-10-21", "2026-10-28", "2026-11-04", "2026-11-11"]
+            .iter()
+            .enumerate()
+        {
+            insert_run_ride(rt, user, &format!("trail-{i}"), d, 10_000.0, 0.7).await;
+        }
+
+        let (easy_id, easy_row) = create_run(
+            rt,
+            user,
+            json!({
+                "schema_version": 1, "sport": "running", "name": "Easy 5k", "category": "easy",
+                "steps": [{ "type": "steady", "distance_m": 5000, "pace_zone": "easy" }]
+            }),
+        )
+        .await;
+        let (quality_id, quality_row) = create_run(
+            rt,
+            user,
+            json!({
+                "schema_version": 1, "sport": "running", "name": "Threshold Run", "category": "threshold",
+                "steps": [
+                    { "type": "warmup", "duration_s": 600, "pace_zone": "easy" },
+                    { "type": "interval", "duration_s": 1200, "pace_zone": "threshold" },
+                    { "type": "cooldown", "duration_s": 600, "pace_zone": "easy" }
+                ]
+            }),
+        )
+        .await;
+
+        let warn = |row: &SqlRow, excl: ScheduleExclusion<'static>| {
+            let row = row.clone();
+            async move { must(check_schedule_warnings_excluding(rt, user, day, &row, excl).await) }
+        };
+        let has = |ws: &[String], needle: &str| ws.iter().any(|w| w.contains(needle));
+
+        // Baseline: nothing scheduled or completed this week.
+        let ws = warn(&easy_row, ScheduleExclusion::None).await;
+        assert!(!has(&ws, "Weekly running volume"), "{ws:?}");
+
+        // A completed (unplanned) 20 km run earlier in the week counts toward the volume.
+        insert_run_ride(rt, user, "wk-ride-1", "2026-11-16", 20_000.0, 0.7).await;
+        let ws = warn(&easy_row, ScheduleExclusion::None).await;
+        assert!(has(&ws, "25.0 km vs 10.0 km"), "{ws:?}");
+
+        // A completed planned session is counted once, by its actual ride distance.
+        insert_run_ride(rt, user, "wk-ride-2", "2026-11-17", 3_000.0, 0.7).await;
+        insert_planned(
+            rt,
+            user,
+            "ps-done",
+            "2026-11-17",
+            &easy_id,
+            "completed",
+            Some("wk-ride-2"),
+        )
+        .await;
+        let ws = warn(&easy_row, ScheduleExclusion::None).await;
+        assert!(has(&ws, "28.0 km vs 10.0 km"), "{ws:?}");
+
+        // A planned session on the target date is dropped when it is being replaced.
+        insert_planned(rt, user, "ps-same-day", day, &easy_id, "planned", None).await;
+        let ws = warn(&easy_row, ScheduleExclusion::None).await;
+        assert!(has(&ws, "33.0 km vs 10.0 km"), "{ws:?}");
+        let ws = warn(&easy_row, ScheduleExclusion::PlannedOnDate(day)).await;
+        assert!(has(&ws, "28.0 km vs 10.0 km"), "{ws:?}");
+        let ws = warn(&easy_row, ScheduleExclusion::Session("ps-same-day")).await;
+        assert!(has(&ws, "28.0 km vs 10.0 km"), "{ws:?}");
+
+        // Back-to-back quality: a completed hard run the day before (no planned session) interferes.
+        let ws = warn(&quality_row, ScheduleExclusion::None).await;
+        assert!(!has(&ws, "Back-to-back quality"), "{ws:?}");
+        insert_run_ride(rt, user, "hard-ride", "2026-11-17", 8_000.0, 0.95).await;
+        let ws = warn(&quality_row, ScheduleExclusion::None).await;
+        assert!(has(&ws, "Back-to-back quality"), "{ws:?}");
+
+        // A planned quality run the day before interferes unless it is the session being moved.
+        insert_planned(
+            rt,
+            user,
+            "ps-quality",
+            "2026-11-19",
+            &quality_id,
+            "planned",
+            None,
+        )
+        .await;
+        must(
+            rt.db_run(
+                "DELETE FROM rides WHERE ride_uuid = 'hard-ride' AND user_id = ?",
+                &[SqlVal::from(user)],
+            )
+            .await,
+        );
+        let ws = warn(&quality_row, ScheduleExclusion::None).await;
+        assert!(has(&ws, "Back-to-back quality"), "{ws:?}");
+        let ws = warn(&quality_row, ScheduleExclusion::Session("ps-quality")).await;
+        assert!(!has(&ws, "Back-to-back quality"), "{ws:?}");
     });
 }

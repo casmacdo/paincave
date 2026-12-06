@@ -1,4 +1,5 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use serde_json::Value;
 
 use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::PowerZoneSeconds;
@@ -152,6 +153,7 @@ impl RunAtomicStepType {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunAtomicStep {
     #[serde(rename = "type")]
     pub step_type: RunAtomicStepType,
@@ -167,6 +169,8 @@ pub struct RunAtomicStep {
     pub hr_zone: Option<RunHrZone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hr_range_bpm: Option<[u16; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpe: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_target: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +209,27 @@ impl RunAtomicStep {
         {
             return Err("hr_range_bpm values must be within 60..=230".to_string());
         }
+        if let Some(rpe) = self.rpe
+            && (!rpe.is_finite() || !(1.0..=10.0).contains(&rpe))
+        {
+            return Err("rpe must be within 1..=10".to_string());
+        }
+        let has_intensity_target = self.pace_zone.is_some()
+            || self.pace_range_s_per_km.is_some()
+            || self.hr_zone.is_some()
+            || self.hr_range_bpm.is_some()
+            || self.rpe.is_some()
+            || self.open_target.is_some_and(|open| open);
+        if matches!(
+            self.step_type,
+            RunAtomicStepType::Steady | RunAtomicStepType::Interval
+        ) && !has_intensity_target
+        {
+            return Err(
+                "running steady and interval steps must specify pace, HR, RPE, or open_target"
+                    .to_string(),
+            );
+        }
         if let Some(l) = &self.label {
             let t = l.trim();
             if t.is_empty() || t.chars().count() > 80 {
@@ -222,6 +247,7 @@ impl RunAtomicStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunRepeatStep {
     #[serde(rename = "type")]
     pub step_type: RepeatLiteral,
@@ -252,11 +278,61 @@ impl RunRepeatStep {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RunWorkoutStep {
     Repeat(RunRepeatStep),
     Atomic(RunAtomicStep),
+}
+
+impl Serialize for RunWorkoutStep {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Self::Repeat(repeat) => repeat.serialize(serializer),
+            Self::Atomic(atomic) => atomic.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RunWorkoutStep {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = Value::deserialize(deserializer)?;
+        if let Some(duration) = value.get("duration_s").and_then(Value::as_i64)
+            && duration < 0
+        {
+            return Err(D::Error::custom(
+                "running step field 'duration_s' must be a positive integer",
+            ));
+        }
+        if let Some(steps) = value.get("steps").and_then(Value::as_array) {
+            for step in steps {
+                if let Some(duration) = step.get("duration_s").and_then(Value::as_i64)
+                    && duration < 0
+                {
+                    return Err(D::Error::custom(
+                        "running step field 'duration_s' must be a positive integer",
+                    ));
+                }
+            }
+        }
+        let step_type = value
+            .get("type")
+            .and_then(Value::as_str)
+            .ok_or_else(|| D::Error::custom("running workout step requires string field 'type'"))?;
+        if step_type == "repeat" {
+            return serde_json::from_value::<RunRepeatStep>(value)
+                .map(Self::Repeat)
+                .map_err(D::Error::custom);
+        }
+        serde_json::from_value::<RunAtomicStep>(value)
+            .map(Self::Atomic)
+            .map_err(D::Error::custom)
+    }
 }
 
 impl RunWorkoutStep {
@@ -269,6 +345,7 @@ impl RunWorkoutStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunWorkoutSpec {
     pub schema_version: u32,
     pub sport: String,
@@ -301,6 +378,10 @@ impl RunWorkoutSpec {
         }
         for s in &self.steps {
             s.validate()?;
+        }
+        let expanded = flattened_run_step_count(self);
+        if expanded > MAX_FLATTENED_RUN_STEPS {
+            return Err(run_step_limit_error(expanded));
         }
         Ok(())
     }
@@ -342,7 +423,49 @@ fn sanitize_threshold_pace(tp: f64) -> f64 {
     }
 }
 
+const MAX_FLATTENED_RUN_STEPS: usize = 1_000;
+
+/// Pace as a multiple of threshold pace for an RPE (1..=10), linearly interpolated.
+fn rpe_pace_multiplier(rpe: f64) -> f64 {
+    const TABLE: [f64; 10] = [1.35, 1.30, 1.24, 1.18, 1.12, 1.07, 1.0, 0.95, 0.90, 0.86];
+    let pos = (rpe.clamp(1.0, 10.0) - 1.0).min(8.999_999);
+    let lo = pos.floor() as usize;
+    let frac = pos - pos.floor();
+    TABLE[lo] + (TABLE[lo + 1] - TABLE[lo]) * frac
+}
+
+/// Intensity factor for a heart rate expressed as a fraction of LTHR, linearly interpolated.
+fn hr_fraction_intensity_factor(frac: f64) -> f64 {
+    const POINTS: [(f64, f64); 6] = [
+        (0.70, 0.55),
+        (0.81, 0.65),
+        (0.89, 0.78),
+        (0.95, 0.88),
+        (1.00, 0.98),
+        (1.06, 1.08),
+    ];
+    if frac <= POINTS[0].0 {
+        return POINTS[0].1;
+    }
+    for w in POINTS.windows(2) {
+        let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+        if frac <= x1 {
+            return y0 + (y1 - y0) * (frac - x0) / (x1 - x0);
+        }
+    }
+    POINTS[POINTS.len() - 1].1
+}
+
 pub fn estimate_run_step_pace_s_per_km(step: &RunAtomicStep, threshold_pace_s_per_km: f64) -> f64 {
+    estimate_run_step_pace_with_lthr(step, threshold_pace_s_per_km, None)
+}
+
+/// Like [`estimate_run_step_pace_s_per_km`], additionally mapping `hr_range_bpm` through `lthr_bpm`.
+pub fn estimate_run_step_pace_with_lthr(
+    step: &RunAtomicStep,
+    threshold_pace_s_per_km: f64,
+    lthr_bpm: Option<u16>,
+) -> f64 {
     let tp = sanitize_threshold_pace(threshold_pace_s_per_km);
     if let Some([p0, p1]) = step.pace_range_s_per_km {
         return (p0 + p1) / 2.0;
@@ -353,6 +476,15 @@ pub fn estimate_run_step_pace_s_per_km(step: &RunAtomicStep, threshold_pace_s_pe
     if let Some(hz) = step.hr_zone {
         return tp / hz.intensity_factor();
     }
+    if let (Some([h0, h1]), Some(lthr)) = (step.hr_range_bpm, lthr_bpm)
+        && lthr > 0
+    {
+        let frac = (f64::from(h0) + f64::from(h1)) / 2.0 / f64::from(lthr);
+        return tp / hr_fraction_intensity_factor(frac);
+    }
+    if let Some(rpe) = step.rpe.filter(|r| r.is_finite()) {
+        return tp * rpe_pace_multiplier(rpe);
+    }
     match step.step_type {
         RunAtomicStepType::Interval => tp * RunPaceZone::Threshold.multiplier(),
         RunAtomicStepType::Warmup
@@ -362,18 +494,45 @@ pub fn estimate_run_step_pace_s_per_km(step: &RunAtomicStep, threshold_pace_s_pe
     }
 }
 
+/// Number of atomic steps `spec` expands to once repeats are unrolled.
+fn flattened_run_step_count(spec: &RunWorkoutSpec) -> usize {
+    spec.steps
+        .iter()
+        .map(|s| match s {
+            RunWorkoutStep::Repeat(r) => usize::from(r.count) * r.steps.len(),
+            RunWorkoutStep::Atomic(_) => 1,
+        })
+        .sum()
+}
+
+fn run_step_limit_error(count: usize) -> String {
+    format!(
+        "running workout expands to {count} steps, exceeding the {MAX_FLATTENED_RUN_STEPS}-step limit"
+    )
+}
+
 pub fn flatten_run_workout(
     spec: &RunWorkoutSpec,
     threshold_pace_s_per_km: f64,
-) -> Vec<FlattenedRunStep> {
+) -> Result<Vec<FlattenedRunStep>, String> {
+    flatten_run_workout_with_lthr(spec, threshold_pace_s_per_km, None)
+}
+
+/// Like [`flatten_run_workout`], mapping `hr_range_bpm` targets through `lthr_bpm` when provided.
+pub fn flatten_run_workout_with_lthr(
+    spec: &RunWorkoutSpec,
+    threshold_pace_s_per_km: f64,
+    lthr_bpm: Option<u16>,
+) -> Result<Vec<FlattenedRunStep>, String> {
+    let count = flattened_run_step_count(spec);
+    if count > MAX_FLATTENED_RUN_STEPS {
+        return Err(run_step_limit_error(count));
+    }
     let tp = sanitize_threshold_pace(threshold_pace_s_per_km);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(count);
 
     let mut push_atomic = |step: &RunAtomicStep, repeat_prefix: Option<&str>| {
-        if out.len() >= 1_000 {
-            return;
-        }
-        let pace = estimate_run_step_pace_s_per_km(step, tp);
+        let pace = estimate_run_step_pace_with_lthr(step, tp, lthr_bpm);
         let duration_s = match step.duration_s {
             Some(d) => d,
             None => {
@@ -436,14 +595,24 @@ pub fn flatten_run_workout(
         }
     }
 
-    out
+    Ok(out)
 }
 
 pub fn predict_run_workout_load(
     spec: &RunWorkoutSpec,
     threshold_pace_s_per_km: f64,
 ) -> RunWorkoutLoadPrediction {
-    let flat = flatten_run_workout(spec, threshold_pace_s_per_km);
+    predict_run_workout_load_with_lthr(spec, threshold_pace_s_per_km, None)
+}
+
+pub fn predict_run_workout_load_with_lthr(
+    spec: &RunWorkoutSpec,
+    threshold_pace_s_per_km: f64,
+    lthr_bpm: Option<u16>,
+) -> RunWorkoutLoadPrediction {
+    // Oversized specs are rejected by validation; they predict as empty here.
+    let flat =
+        flatten_run_workout_with_lthr(spec, threshold_pace_s_per_km, lthr_bpm).unwrap_or_default();
     let mut total_duration_s = 0u32;
     let mut total_distance_m = 0u32;
     let mut weighted_if_sq = 0.0_f64;
@@ -505,5 +674,101 @@ pub fn predict_run_workout_load(
         avg_pace_s_per_km: avg_pace,
         is_quality_session: is_quality,
         zone_seconds: zones,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok<T>(r: Result<T, String>) -> T {
+        match r {
+            Ok(v) => v,
+            Err(e) => panic!("unexpected error: {e}"),
+        }
+    }
+
+    fn expect_err<T>(r: Result<T, String>) -> String {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        }
+    }
+
+    fn atomic(step_type: RunAtomicStepType) -> RunAtomicStep {
+        RunAtomicStep {
+            step_type,
+            duration_s: Some(600),
+            distance_m: None,
+            pace_zone: None,
+            pace_range_s_per_km: None,
+            hr_zone: None,
+            hr_range_bpm: None,
+            rpe: None,
+            open_target: None,
+            label: None,
+            text_cue: None,
+        }
+    }
+
+    fn spec_with(steps: Vec<RunWorkoutStep>) -> RunWorkoutSpec {
+        RunWorkoutSpec {
+            schema_version: 1,
+            sport: "running".to_owned(),
+            name: "Test".to_owned(),
+            description: String::new(),
+            category: RunWorkoutCategory::Custom,
+            steps,
+        }
+    }
+
+    fn repeat_of(count: u16, inner: usize) -> RunWorkoutStep {
+        RunWorkoutStep::Repeat(RunRepeatStep {
+            step_type: RepeatLiteral::Repeat,
+            label: None,
+            count,
+            steps: (0..inner)
+                .map(|_| atomic(RunAtomicStepType::Warmup))
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn flatten_errors_instead_of_truncating_past_1000_steps() {
+        let mut spec = spec_with(vec![repeat_of(50, 12), repeat_of(50, 12)]);
+        let err = expect_err(flatten_run_workout(&spec, 270.0));
+        assert!(err.contains("1200 steps"), "{err}");
+        assert!(expect_err(spec.validate()).contains("1000-step limit"));
+
+        let within = spec_with(vec![repeat_of(50, 12), repeat_of(50, 8)]);
+        assert_eq!(ok(flatten_run_workout(&within, 270.0)).len(), 1000);
+    }
+
+    #[test]
+    fn rpe_maps_to_pace_and_is_monotonic() {
+        let mut step = atomic(RunAtomicStepType::Steady);
+        step.rpe = Some(7.0);
+        assert!((estimate_run_step_pace_s_per_km(&step, 300.0) - 300.0).abs() < 1e-9);
+        let mut last = f64::MAX;
+        for rpe in [1.0, 2.5, 4.0, 5.5, 7.0, 8.5, 10.0] {
+            step.rpe = Some(rpe);
+            let pace = estimate_run_step_pace_s_per_km(&step, 300.0);
+            assert!(pace < last, "rpe {rpe} pace {pace} not faster than {last}");
+            last = pace;
+        }
+    }
+
+    #[test]
+    fn hr_range_maps_through_lthr_only_when_known() {
+        let mut step = atomic(RunAtomicStepType::Steady);
+        step.hr_range_bpm = Some([150, 160]);
+        let default_easy = 300.0 * RunPaceZone::Easy.multiplier();
+        assert!((estimate_run_step_pace_s_per_km(&step, 300.0) - default_easy).abs() < 1e-9);
+
+        let z4 = estimate_run_step_pace_with_lthr(&step, 300.0, Some(155));
+        assert!((z4 - 300.0 / 0.98).abs() < 1e-6, "{z4}");
+        step.hr_range_bpm = Some([120, 130]);
+        let easy = estimate_run_step_pace_with_lthr(&step, 300.0, Some(170));
+        assert!(easy > 300.0 * 1.2, "{easy}");
     }
 }

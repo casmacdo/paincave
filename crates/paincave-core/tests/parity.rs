@@ -275,13 +275,18 @@ fn parity_golden_workouts_fit_zwo_erg_guardrails() -> TestResult {
         DecodedFitWorkout::from(fixture.bike_fit_decoded)
     );
 
-    let run_flattened = flatten_run_workout(&fixture.run_spec, 270.0);
+    let run_flattened = match flatten_run_workout(&fixture.run_spec, 270.0) {
+        Ok(flat) => flat,
+        Err(e) => panic!("run flatten failed: {e}"),
+    };
     assert_eq!(run_flattened, fixture.run_flattened_270);
 
     let run_guardrail = validate_run_workout_guardrails(
         &fixture.run_spec,
         &RunGuardrailContext {
             threshold_pace_s_per_km: Some(270.0),
+            lthr_bpm: None,
+            hrmax_bpm: None,
             recent_weekly_km: Some(30.0),
             planned_week_km_before_this: Some(28.0),
             adjacent_quality_run: true,

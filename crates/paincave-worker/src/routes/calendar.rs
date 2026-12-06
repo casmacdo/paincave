@@ -9,7 +9,7 @@ use crate::runtime::{
     row_i64, row_opt_f64, row_opt_str, row_str,
 };
 use crate::services::rides_service::format_ride_row;
-use crate::services::workouts_service::check_schedule_warnings;
+use crate::services::workouts_service::{ScheduleExclusion, check_schedule_warnings_excluding};
 
 #[derive(Debug, Deserialize)]
 struct ScheduleSessionBody {
@@ -53,11 +53,14 @@ pub async fn handle_calendar_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRe
 async fn get_calendar(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppResponse {
     let start = req.query_param("start").unwrap_or_default();
     let end = req.query_param("end").unwrap_or_default();
-    if !is_valid_day(&start) || !is_valid_day(&end) || start > end {
+    if !is_valid_day(&start) || !is_valid_day(&end) {
         return AppResponse::error(
             400,
             "start and end query parameters must be valid YYYY-MM-DD",
         );
+    }
+    if start > end {
+        return AppResponse::error(400, "start_date must be on or before end_date");
     }
 
     let planned = match rt
@@ -166,7 +169,19 @@ async fn schedule_session(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
         );
     }
 
-    let warnings = match check_schedule_warnings(rt, user_id, &body.scheduled_date, &workout).await
+    let exclusion = if replace {
+        ScheduleExclusion::PlannedOnDate(&body.scheduled_date)
+    } else {
+        ScheduleExclusion::None
+    };
+    let warnings = match check_schedule_warnings_excluding(
+        rt,
+        user_id,
+        &body.scheduled_date,
+        &workout,
+        exclusion,
+    )
+    .await
     {
         Ok(w) => w,
         Err(e) => return AppResponse::error(500, e),

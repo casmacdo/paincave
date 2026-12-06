@@ -13,8 +13,7 @@ use crate::services::pmc_store::{
 };
 use paincave_core::workout::{
     AnyWorkoutSpec, MultiSportGuardrailContext, WorkoutSport, is_heavy_lower_body_strength,
-    predict_run_workout_load, predict_strength_workout_load, predict_workout_load,
-    validate_any_workout_guardrails,
+    predict_run_workout_load_with_lthr, validate_any_workout_guardrails,
 };
 
 /// Predicted physiological metrics stored alongside a saved workout.
@@ -72,6 +71,26 @@ pub fn format_workout_row(r: &SqlRow) -> Value {
     })
 }
 
+/// Compact workout projection for list tools.
+pub fn format_workout_summary_row(r: &SqlRow) -> Value {
+    json!({
+        "id": row_str(r, "id"),
+        "sport": row_str(r, "sport"),
+        "name": row_str(r, "name"),
+        "description": row_str(r, "description"),
+        "category": row_str(r, "category"),
+        "duration_s": row_i64(r, "duration_s"),
+        "predicted_np": row_opt_i64(r, "predicted_np"),
+        "predicted_if": row_opt_f64(r, "predicted_if"),
+        "predicted_tss": row_opt_f64(r, "predicted_tss"),
+        "version": row_i64(r, "version"),
+        "archived": row_bool(r, "archived"),
+        "created_by": row_str(r, "created_by"),
+        "created_at": row_str(r, "created_at"),
+        "updated_at": row_str(r, "updated_at"),
+    })
+}
+
 /// Validate a raw JSON workout spec against `paincave-core` schema & guardrails, returning predicted load.
 pub async fn prepare_and_validate_workout(
     rt: &dyn Runtime,
@@ -92,12 +111,23 @@ pub async fn prepare_and_validate_workout(
     let threshold_pace = thresholds
         .threshold_pace_s_per_km
         .unwrap_or(DEFAULT_THRESHOLD_PACE_S_PER_KM);
+    let lthr_bpm = thresholds
+        .lthr_bpm
+        .and_then(|lthr| u16::try_from(lthr.clamp(60, 230)).ok());
+    let hrmax_bpm = thresholds
+        .hrmax_bpm
+        .and_then(|hrmax| u16::try_from(hrmax.clamp(60, 230)).ok());
+    let effective_lthr = lthr_bpm.or_else(|| {
+        hrmax_bpm.map(|hrmax| paincave_core::physiology::js_round(f64::from(hrmax) * 0.88) as u16)
+    });
 
     let guardrail = validate_any_workout_guardrails(
         &spec,
         &MultiSportGuardrailContext {
             ftp_watts,
             threshold_pace_s_per_km: Some(threshold_pace),
+            lthr_bpm: effective_lthr,
+            hrmax_bpm,
             recent_weekly_km: None,
             planned_week_km_before_this: None,
             adjacent_quality_run: false,
@@ -111,49 +141,22 @@ pub async fn prepare_and_validate_workout(
         ));
     }
 
-    let prediction = match &spec {
-        AnyWorkoutSpec::Cycling(bike) => {
-            let load = predict_workout_load(bike, ftp_watts)?;
-            WorkoutPrediction {
-                sport: "cycling".to_owned(),
-                duration_s: load.duration_s,
-                np_watts: Some(load.np_watts),
-                intensity_factor: Some(load.intensity_factor),
-                tss: load.tss,
-                zone_distribution: serde_json::to_value(&load.zone_seconds).unwrap_or(json!({})),
-                is_quality_session: load.intensity_factor >= 0.85,
-                is_heavy_lower_body: false,
-                predicted_distance_m: 0,
-            }
-        }
-        AnyWorkoutSpec::Running(run) => {
-            let load = predict_run_workout_load(run, threshold_pace);
-            WorkoutPrediction {
-                sport: "running".to_owned(),
-                duration_s: load.duration_s,
-                np_watts: None,
-                intensity_factor: Some(load.intensity_factor),
-                tss: load.tss,
-                zone_distribution: serde_json::to_value(&load.zone_seconds).unwrap_or(json!({})),
-                is_quality_session: load.is_quality_session,
-                is_heavy_lower_body: false,
-                predicted_distance_m: load.distance_m,
-            }
-        }
-        AnyWorkoutSpec::Strength(strength) => {
-            let load = predict_strength_workout_load(strength);
-            WorkoutPrediction {
-                sport: "strength".to_owned(),
-                duration_s: load.duration_s,
-                np_watts: None,
-                intensity_factor: Some(load.intensity_factor),
-                tss: load.tss,
-                zone_distribution: serde_json::to_value(&load.zone_seconds).unwrap_or(json!({})),
-                is_quality_session: false,
-                is_heavy_lower_body: load.is_heavy_lower_body,
-                predicted_distance_m: 0,
-            }
-        }
+    let pred = &guardrail.predicted;
+    let (sport_key, is_quality_session) = match &spec {
+        AnyWorkoutSpec::Cycling(_) => ("cycling", pred.intensity_factor >= 0.85),
+        AnyWorkoutSpec::Running(_) => ("running", pred.is_quality_session.unwrap_or(false)),
+        AnyWorkoutSpec::Strength(_) => ("strength", false),
+    };
+    let prediction = WorkoutPrediction {
+        sport: sport_key.to_owned(),
+        duration_s: pred.duration_s,
+        np_watts: pred.np_watts,
+        intensity_factor: Some(pred.intensity_factor),
+        tss: pred.tss,
+        zone_distribution: serde_json::to_value(&pred.zone_seconds).unwrap_or(json!({})),
+        is_quality_session,
+        is_heavy_lower_body: pred.is_heavy_lower_body.unwrap_or(false),
+        predicted_distance_m: pred.distance_m.unwrap_or(0),
     };
 
     let spec_json = serde_json::to_string(&spec).map_err(|e| format!("Serialize error: {e}"))?;
@@ -189,36 +192,31 @@ pub async fn create_workout_record(
     let zones_json = serde_json::to_string(&prepared.prediction.zone_distribution)
         .unwrap_or_else(|_| "{}".to_owned());
 
-    rt.db_run(
-        "INSERT INTO workouts (
+    let row = rt
+        .db_first(
+            "INSERT INTO workouts (
            id, user_id, sport, name, description, category, spec_json,
            duration_s, predicted_np, predicted_if, predicted_tss,
            zone_distribution_json, version, archived, created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)",
-        &[
-            SqlVal::from(id.as_str()),
-            SqlVal::from(user_id),
-            SqlVal::from(prepared.sport.as_str()),
-            SqlVal::from(prepared.name.as_str()),
-            SqlVal::from(prepared.description.as_str()),
-            SqlVal::from(prepared.category.as_str()),
-            SqlVal::from(prepared.spec_json.as_str()),
-            SqlVal::from(i64::from(prepared.prediction.duration_s)),
-            SqlVal::from(prepared.prediction.np_watts.map(i64::from)),
-            SqlVal::from(prepared.prediction.intensity_factor),
-            SqlVal::from(prepared.prediction.tss),
-            SqlVal::from(zones_json),
-            SqlVal::from(created_by),
-            SqlVal::from(now.as_str()),
-            SqlVal::from(now),
-        ],
-    )
-    .await?;
-
-    let row = rt
-        .db_first(
-            "SELECT * FROM workouts WHERE id = ? AND user_id = ?",
-            &[SqlVal::from(id), SqlVal::from(user_id)],
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)
+         RETURNING *",
+            &[
+                SqlVal::from(id.as_str()),
+                SqlVal::from(user_id),
+                SqlVal::from(prepared.sport.as_str()),
+                SqlVal::from(prepared.name.as_str()),
+                SqlVal::from(prepared.description.as_str()),
+                SqlVal::from(prepared.category.as_str()),
+                SqlVal::from(prepared.spec_json.as_str()),
+                SqlVal::from(i64::from(prepared.prediction.duration_s)),
+                SqlVal::from(prepared.prediction.np_watts.map(i64::from)),
+                SqlVal::from(prepared.prediction.intensity_factor),
+                SqlVal::from(prepared.prediction.tss),
+                SqlVal::from(zones_json),
+                SqlVal::from(created_by),
+                SqlVal::from(now.as_str()),
+                SqlVal::from(now),
+            ],
         )
         .await?
         .ok_or_else(|| "Workout missing after insert".to_owned())?;
@@ -252,34 +250,29 @@ pub async fn update_workout_record(
     let zones_json = serde_json::to_string(&prepared.prediction.zone_distribution)
         .unwrap_or_else(|_| "{}".to_owned());
 
-    rt.db_run(
-        "UPDATE workouts SET
+    let row = rt
+        .db_first(
+            "UPDATE workouts SET
            sport = ?, name = ?, description = ?, category = ?, spec_json = ?,
            duration_s = ?, predicted_np = ?, predicted_if = ?, predicted_tss = ?,
            zone_distribution_json = ?, version = version + 1, updated_at = ?
-         WHERE id = ? AND user_id = ?",
-        &[
-            SqlVal::from(prepared.sport.as_str()),
-            SqlVal::from(prepared.name.as_str()),
-            SqlVal::from(prepared.description.as_str()),
-            SqlVal::from(prepared.category.as_str()),
-            SqlVal::from(prepared.spec_json.as_str()),
-            SqlVal::from(i64::from(prepared.prediction.duration_s)),
-            SqlVal::from(prepared.prediction.np_watts.map(i64::from)),
-            SqlVal::from(prepared.prediction.intensity_factor),
-            SqlVal::from(prepared.prediction.tss),
-            SqlVal::from(zones_json),
-            SqlVal::from(now),
-            SqlVal::from(workout_id),
-            SqlVal::from(user_id),
-        ],
-    )
-    .await?;
-
-    let row = rt
-        .db_first(
-            "SELECT * FROM workouts WHERE id = ? AND user_id = ?",
-            &[SqlVal::from(workout_id), SqlVal::from(user_id)],
+         WHERE id = ? AND user_id = ?
+         RETURNING *",
+            &[
+                SqlVal::from(prepared.sport.as_str()),
+                SqlVal::from(prepared.name.as_str()),
+                SqlVal::from(prepared.description.as_str()),
+                SqlVal::from(prepared.category.as_str()),
+                SqlVal::from(prepared.spec_json.as_str()),
+                SqlVal::from(i64::from(prepared.prediction.duration_s)),
+                SqlVal::from(prepared.prediction.np_watts.map(i64::from)),
+                SqlVal::from(prepared.prediction.intensity_factor),
+                SqlVal::from(prepared.prediction.tss),
+                SqlVal::from(zones_json),
+                SqlVal::from(now),
+                SqlVal::from(workout_id),
+                SqlVal::from(user_id),
+            ],
         )
         .await?
         .ok_or_else(|| "Workout missing after update".to_owned())?;
@@ -291,6 +284,31 @@ pub async fn update_workout_record(
     )))
 }
 
+/// Planned session(s) to ignore while checking a schedule change, so a moved or
+/// replaced session neither double-counts its own km nor interferes with itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleExclusion<'a> {
+    None,
+    /// Ignore this planned session (and the ride it completed) — e.g. when moving it.
+    Session(&'a str),
+    /// Ignore all `planned` sessions on this date — e.g. `replace_existing`.
+    PlannedOnDate(&'a str),
+}
+
+impl ScheduleExclusion<'_> {
+    /// SQL fragment (aliased `ps`) excluding the ignored sessions, with its bind params.
+    fn planned_clause(&self) -> (&'static str, Vec<SqlVal>) {
+        match self {
+            Self::None => ("", Vec::new()),
+            Self::Session(id) => (" AND ps.id != ?", vec![SqlVal::from(*id)]),
+            Self::PlannedOnDate(d) => (
+                " AND NOT (ps.scheduled_date = ? AND ps.status = 'planned')",
+                vec![SqlVal::from(*d)],
+            ),
+        }
+    }
+}
+
 /// Evaluate active training block constraints (rest day, `<day>_max_min`) plus
 /// multi-sport interference & running volume ramp warnings for scheduling `workout_row` on `scheduled_date`.
 pub async fn check_schedule_warnings(
@@ -298,6 +316,24 @@ pub async fn check_schedule_warnings(
     user_id: &str,
     scheduled_date: &str,
     workout_row: &SqlRow,
+) -> Result<Vec<String>, String> {
+    check_schedule_warnings_excluding(
+        rt,
+        user_id,
+        scheduled_date,
+        workout_row,
+        ScheduleExclusion::None,
+    )
+    .await
+}
+
+/// Like [`check_schedule_warnings`], ignoring the sessions named by `exclusion`.
+pub async fn check_schedule_warnings_excluding(
+    rt: &dyn Runtime,
+    user_id: &str,
+    scheduled_date: &str,
+    workout_row: &SqlRow,
+    exclusion: ScheduleExclusion<'_>,
 ) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     let duration_s = row_i64(workout_row, "duration_s");
@@ -346,23 +382,60 @@ pub async fn check_schedule_warnings(
     let threshold_pace = thresholds
         .threshold_pace_s_per_km
         .unwrap_or(DEFAULT_THRESHOLD_PACE_S_PER_KM);
+    let lthr_bpm = thresholds
+        .lthr_bpm
+        .and_then(|lthr| u16::try_from(lthr.clamp(60, 230)).ok());
+    let hrmax_bpm = thresholds
+        .hrmax_bpm
+        .and_then(|hrmax| u16::try_from(hrmax.clamp(60, 230)).ok());
+    let effective_lthr = lthr_bpm.or_else(|| {
+        hrmax_bpm.map(|hrmax| paincave_core::physiology::js_round(f64::from(hrmax) * 0.88) as u16)
+    });
 
     let day_prev = shift_day(scheduled_date, -1).unwrap_or_else(|| scheduled_date.to_owned());
     let day_next = shift_day(scheduled_date, 1).unwrap_or_else(|| scheduled_date.to_owned());
 
+    let (excl_sql, excl_params) = exclusion.planned_clause();
+    let mut adjacent_params = vec![
+        SqlVal::from(user_id),
+        SqlVal::from(day_prev.as_str()),
+        SqlVal::from(day_next.as_str()),
+    ];
+    adjacent_params.extend(excl_params.iter().cloned());
     let adjacent_planned = rt
         .db_all(
-            "SELECT ps.scheduled_date, w.sport, w.name, w.spec_json, w.predicted_if
-             FROM planned_sessions ps
-             INNER JOIN workouts w ON w.id = ps.workout_id
-             WHERE ps.user_id = ?
-               AND ps.status != 'skipped'
-               AND ps.scheduled_date IN (?, ?)",
-            &[
-                SqlVal::from(user_id),
-                SqlVal::from(day_prev.as_str()),
-                SqlVal::from(day_next.as_str()),
-            ],
+            &format!(
+                "SELECT ps.scheduled_date, w.sport, w.name, w.spec_json, w.predicted_if
+                 FROM planned_sessions ps
+                 INNER JOIN workouts w ON w.id = ps.workout_id
+                 WHERE ps.user_id = ?
+                   AND ps.status != 'skipped'
+                   AND ps.scheduled_date IN (?, ?){excl_sql}"
+            ),
+            &adjacent_params,
+        )
+        .await?;
+
+    // Completed rides not already represented by a planned session (dedupe via completed_ride_uuid).
+    let ride_params = vec![
+        SqlVal::from(user_id),
+        SqlVal::from(user_id),
+        SqlVal::from(day_prev.as_str()),
+        SqlVal::from(day_next.as_str()),
+    ];
+    let adjacent_rides = rt
+        .db_all(
+            "SELECT r.ride_day AS scheduled_date, r.sport, r.name,
+                        w.spec_json, COALESCE(w.predicted_if, r.intensity_factor) AS predicted_if
+                 FROM rides r
+                 LEFT JOIN workouts w ON w.id = r.workout_id AND w.user_id = r.user_id
+                 WHERE r.user_id = ?
+                   AND r.ride_uuid NOT IN (
+                     SELECT completed_ride_uuid FROM planned_sessions
+                     WHERE user_id = ? AND completed_ride_uuid IS NOT NULL AND status = 'completed'
+                   )
+                   AND r.ride_day IN (?, ?)",
+            &ride_params,
         )
         .await?;
 
@@ -370,17 +443,19 @@ pub async fn check_schedule_warnings(
     let mut adjacent_key_endurance: Option<String> = None;
     let mut adjacent_heavy_strength: Option<String> = None;
 
-    for row in &adjacent_planned {
+    for row in adjacent_planned.iter().chain(adjacent_rides.iter()) {
         let adj_day = row_str(row, "scheduled_date");
         let adj_sport = row_str(row, "sport");
         let adj_name = row_str(row, "name");
-        let adj_spec = serde_json::from_str::<AnyWorkoutSpec>(&row_str(row, "spec_json")).ok();
+        let adj_spec = row_opt_str(row, "spec_json")
+            .and_then(|j| serde_json::from_str::<AnyWorkoutSpec>(&j).ok());
         if adj_sport == "running" {
             let is_qual = match adj_spec {
                 Some(AnyWorkoutSpec::Running(ref rs)) => {
-                    predict_run_workout_load(rs, threshold_pace).is_quality_session
+                    predict_run_workout_load_with_lthr(rs, threshold_pace, effective_lthr)
+                        .is_quality_session
                 }
-                _ => false,
+                _ => row_opt_f64(row, "predicted_if").unwrap_or(0.0) >= 0.85,
             };
             if is_qual {
                 adjacent_quality_run = true;
@@ -444,18 +519,27 @@ pub async fn check_schedule_warnings(
                 .map(|m| m / 4000.0)
                 .filter(|km| *km > 0.0);
 
+            // Completed sessions count by actual ride distance; only unfinished (or ride-less)
+            // planned sessions count by predicted distance, so nothing is double-counted.
+            let mut week_params = vec![
+                SqlVal::from(user_id),
+                SqlVal::from(week_start.as_str()),
+                SqlVal::from(week_end.as_str()),
+            ];
+            week_params.extend(excl_params.iter().cloned());
             let planned_week_rows = rt
                 .db_all(
-                    "SELECT w.spec_json
-                     FROM planned_sessions ps
-                     INNER JOIN workouts w ON w.id = ps.workout_id
-                     WHERE ps.user_id = ? AND w.sport = 'running' AND ps.status != 'skipped'
-                       AND ps.scheduled_date >= ? AND ps.scheduled_date <= ?",
-                    &[
-                        SqlVal::from(user_id),
-                        SqlVal::from(week_start),
-                        SqlVal::from(week_end),
-                    ],
+                    &format!(
+                        "SELECT w.spec_json
+                         FROM planned_sessions ps
+                         INNER JOIN workouts w ON w.id = ps.workout_id
+                         LEFT JOIN rides r ON r.ride_uuid = ps.completed_ride_uuid AND r.user_id = ps.user_id
+                         WHERE ps.user_id = ? AND w.sport = 'running'
+                           AND ps.scheduled_date >= ? AND ps.scheduled_date <= ?
+                           AND (ps.status = 'planned'
+                                OR (ps.status = 'completed' AND COALESCE(r.distance_m, 0) <= 0)){excl_sql}"
+                    ),
+                    &week_params,
                 )
                 .await?;
             let mut planned_week_km = 0.0_f64;
@@ -463,16 +547,44 @@ pub async fn check_schedule_warnings(
                 if let Ok(AnyWorkoutSpec::Running(run_s)) =
                     serde_json::from_str::<AnyWorkoutSpec>(&row_str(pr, "spec_json"))
                 {
-                    planned_week_km +=
-                        f64::from(predict_run_workout_load(&run_s, threshold_pace).distance_m)
-                            / 1000.0;
+                    planned_week_km += f64::from(
+                        predict_run_workout_load_with_lthr(&run_s, threshold_pace, effective_lthr)
+                            .distance_m,
+                    ) / 1000.0;
                 }
             }
+
+            let mut done_params = vec![
+                SqlVal::from(user_id),
+                SqlVal::from(week_start.as_str()),
+                SqlVal::from(week_end.as_str()),
+            ];
+            let done_excl = if let ScheduleExclusion::Session(id) = exclusion {
+                done_params.push(SqlVal::from(id));
+                " AND ride_uuid NOT IN (SELECT completed_ride_uuid FROM planned_sessions WHERE id = ? AND completed_ride_uuid IS NOT NULL)"
+            } else {
+                ""
+            };
+            let done_row = rt
+                .db_first(
+                    &format!(
+                        "SELECT COALESCE(SUM(distance_m), 0) AS dist_m
+                         FROM rides
+                         WHERE user_id = ? AND sport = 'running' AND ride_day >= ? AND ride_day <= ?{done_excl}"
+                    ),
+                    &done_params,
+                )
+                .await?;
+            planned_week_km += done_row
+                .and_then(|r| row_opt_f64(&r, "dist_m"))
+                .map_or(0.0, |m| m / 1000.0);
 
             let rg = paincave_core::workout::validate_run_workout_guardrails(
                 rs,
                 &paincave_core::workout::RunGuardrailContext {
                     threshold_pace_s_per_km: Some(threshold_pace),
+                    lthr_bpm: effective_lthr,
+                    hrmax_bpm,
                     recent_weekly_km,
                     planned_week_km_before_this: if planned_week_km > 0.0 {
                         Some(planned_week_km)
@@ -484,7 +596,8 @@ pub async fn check_schedule_warnings(
             );
             warnings.extend(rg.warnings);
             if let Some(heavy_str) = adjacent_heavy_strength
-                && predict_run_workout_load(rs, threshold_pace).is_quality_session
+                && predict_run_workout_load_with_lthr(rs, threshold_pace, effective_lthr)
+                    .is_quality_session
             {
                 warnings.push(format!(
                     "Key run on {scheduled_date} is within 24h of heavy lower-body strength session {heavy_str}."

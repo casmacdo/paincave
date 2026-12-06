@@ -141,3 +141,33 @@ fn supports_isolated_multi_user_profiles_biometrics_laps_and_external_dedup() {
         );
     });
 }
+
+#[test]
+fn migration_0008_adds_tss_source_default() {
+    run_local(|rt| async move {
+        rt.db_run(
+            "INSERT INTO rides (
+               ride_uuid, user_id, sport, name, source, started_at, ride_day,
+               r2_fit_key, duration_s, elapsed_s, ftp_snapshot
+             ) VALUES (
+               'migration-0008-ride', 'default_owner', 'cycling', 'Migration Test',
+               'manual_fit', '2026-12-01T12:00:00Z', '2026-12-01',
+               '', 3600, 3600, 250
+             )",
+            &[],
+        )
+        .await
+        .unwrap_or_else(|e| panic!("insert migration ride: {e}"));
+
+        let row = rt
+            .db_first(
+                "SELECT tss_source FROM rides WHERE ride_uuid = 'migration-0008-ride'",
+                &[],
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        assert_eq!(row["tss_source"].as_str(), Some("duration_fallback"));
+    });
+}

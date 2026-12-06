@@ -3,7 +3,10 @@
 use serde::Deserialize;
 
 use crate::auth::require_ui_auth;
-use crate::runtime::{AppRequest, AppResponse, HttpMethod, Runtime, is_valid_day, today_utc_day};
+use crate::runtime::{
+    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, is_valid_day, local_day, row_str,
+    today_utc_day,
+};
 use crate::services::fitness_service::{get_biometrics_history, get_fitness_overview};
 use crate::services::rides_service::{BiometricsUpsertRow, upsert_daily_biometrics_batch};
 
@@ -63,7 +66,16 @@ pub async fn handle_fitness_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRes
                 Some(_) => {
                     return AppResponse::error(400, "day must use YYYY-MM-DD");
                 }
-                None => today_utc_day(rt),
+                None => match rt
+                    .db_first(
+                        "SELECT timezone FROM athlete_profile WHERE user_id = ?",
+                        &[SqlVal::from(auth.user_id.as_str())],
+                    )
+                    .await
+                {
+                    Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
+                    _ => today_utc_day(rt),
+                },
             };
             let raw_json = serde_json::json!({
                 "sensor": "polar_h10",
