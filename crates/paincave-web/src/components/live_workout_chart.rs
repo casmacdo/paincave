@@ -170,14 +170,14 @@ pub fn LiveWorkoutChart(
                                 Some(t)
                             };
                         });
-                        if let Some(cb) = on_step_click {
-                            if let Some(step) = steps.get_untracked().into_iter().find(|step| {
+                        if let Some(cb) = on_step_click
+                            && let Some(step) = steps.get_untracked().into_iter().find(|step| {
                                 let start = f64::from(step.start_offset_s);
                                 let end = start + f64::from(step.duration_s);
                                 t >= start && t < end
-                            }) {
-                                cb.run(step.step_index);
-                            }
+                            })
+                        {
+                            cb.run(step.step_index);
                         }
                     }
                 }

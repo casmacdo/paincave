@@ -6,9 +6,9 @@ use chrono::{Duration, NaiveDate};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AppRoute {
     #[default]
+    Workouts,
     Overview,
     Calendar,
-    Workouts,
     Trends,
     Measurements,
     Settings,
@@ -22,8 +22,9 @@ impl AppRoute {
     pub fn from_hash(raw: &str) -> Self {
         let clean = raw.trim().trim_start_matches('#').trim_start_matches('/');
         match clean {
+            "" | "workouts" => Self::Workouts,
+            "overview" => Self::Overview,
             "calendar" => Self::Calendar,
-            "workouts" => Self::Workouts,
             "trends" => Self::Trends,
             "measurements" => Self::Measurements,
             "settings" => Self::Settings,
@@ -251,7 +252,9 @@ mod tests {
 
     #[test]
     fn routes_and_chunks_and_update_tracker_work() {
-        assert_eq!(AppRoute::from_hash(""), AppRoute::Overview);
+        assert_eq!(AppRoute::from_hash(""), AppRoute::Workouts);
+        assert_eq!(AppRoute::from_hash("#overview"), AppRoute::Overview);
+        assert_eq!(AppRoute::from_hash("#measurements"), AppRoute::Measurements);
         assert_eq!(
             AppRoute::from_hash("#trainer/routes"),
             AppRoute::TrainerRoutes

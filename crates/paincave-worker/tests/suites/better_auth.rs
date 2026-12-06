@@ -86,6 +86,78 @@ fn reports_google_provider_and_parses_allowlists() {
 }
 
 #[test]
+fn provides_development_only_local_preview_sign_in() {
+    run_local(|rt| async move {
+        let me_local = rt
+            .req(
+                HttpMethod::Get,
+                "http://127.0.0.1:18787/api/auth/me",
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(me_local.status, 200);
+        let me_local_val = resp_val(&me_local);
+        assert_eq!(me_local_val["authenticated"], json!(false));
+        assert_eq!(me_local_val["local_preview"], json!(true));
+
+        let login = rt
+            .req(
+                HttpMethod::Post,
+                "http://127.0.0.1:18787/api/auth/local-preview",
+                vec![("Origin", "http://127.0.0.1:18787")],
+                vec![],
+            )
+            .await;
+        assert_eq!(login.status, 200);
+        assert_eq!(resp_val(&login)["authenticated"], json!(true));
+
+        let cookie_header = login
+            .header_all("Set-Cookie")
+            .into_iter()
+            .find(|v| v.starts_with("better-auth.session_token="))
+            .unwrap_or_else(|| panic!("local preview should set a session cookie"));
+        let cookie_pair = cookie_header.split(';').next().unwrap_or("");
+        assert!(!cookie_pair.is_empty());
+
+        let me_authed = rt
+            .req(
+                HttpMethod::Get,
+                "http://127.0.0.1:18787/api/auth/me",
+                vec![("Cookie", cookie_pair)],
+                vec![],
+            )
+            .await;
+        assert_eq!(me_authed.status, 200);
+        let me_authed_val = resp_val(&me_authed);
+        assert_eq!(me_authed_val["authenticated"], json!(true));
+        assert_eq!(me_authed_val["user"]["name"], json!("Local Preview"));
+
+        rt.set_env("APP_ENV", Some("production"));
+        let production_local = rt
+            .req(
+                HttpMethod::Post,
+                "http://127.0.0.1:18787/api/auth/local-preview",
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(production_local.status, 403);
+
+        rt.set_env("APP_ENV", Some("development"));
+        let remote = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/api/auth/local-preview",
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(remote.status, 403);
+    });
+}
+
+#[test]
 fn accepts_google_session_and_approves_mcp_oauth() {
     run_local(|rt| async move {
         rt.set_env("ALLOWED_OWNER_EMAIL", Some("owner@example.com"));

@@ -4,7 +4,7 @@ use leptos::prelude::*;
 use wasm_bindgen_futures::spawn_local;
 
 use crate::api::AuthState;
-use crate::api::client::{navigate_to, start_google_sign_in};
+use crate::api::client::{navigate_to, start_google_sign_in, start_local_preview_sign_in};
 use crate::i18n::{Locale, persist_locale, tr};
 use crate::state_helpers::sanitize_return_to;
 
@@ -40,6 +40,20 @@ pub fn AuthScreen(
             };
             match start_google_sign_in(&cb).await {
                 Ok(url) => navigate_to(&url),
+                Err(err) => {
+                    let _ = error_msg.try_set(Some(err));
+                    let _ = busy.try_set(false);
+                }
+            }
+        });
+    };
+
+    let on_local_preview_signin = move |_| {
+        busy.set(true);
+        error_msg.set(None);
+        spawn_local(async move {
+            match start_local_preview_sign_in().await {
+                Ok(()) => navigate_to("/#workouts"),
                 Err(err) => {
                     let _ = error_msg.try_set(Some(err));
                     let _ = busy.try_set(false);
@@ -116,8 +130,35 @@ pub fn AuthScreen(
                         .as_ref()
                         .and_then(|s| s.providers.as_ref().map(|p| p.google))
                         .unwrap_or(true);
+                    let local_preview = st
+                        .as_ref()
+                        .and_then(|s| s.local_preview)
+                        .unwrap_or(false);
                     let loc = locale.get();
-                    if !configured {
+                    if local_preview {
+                        view! {
+                            <>
+                                <div class="pc-alert pc-alert-ok">
+                                    {tr(loc, "auth.local_preview_hint")}
+                                </div>
+                                <button
+                                    class="pc-btn pc-btn-primary"
+                                    style="width: 100%; padding: 0.7rem 1rem;"
+                                    disabled=move || busy.get()
+                                    on:click=on_local_preview_signin
+                                >
+                                    {move || {
+                                        let loc = locale.get();
+                                        if busy.get() {
+                                            tr(loc, "auth.please_wait")
+                                        } else {
+                                            tr(loc, "auth.continue_local")
+                                        }
+                                    }}
+                                </button>
+                            </>
+                        }.into_any()
+                    } else if !configured {
                         view! {
                             <div class="pc-alert pc-alert-warn">
                                 {tr(loc, "auth.not_configured")}
