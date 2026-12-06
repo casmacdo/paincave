@@ -96,8 +96,13 @@ pub fn resolve_encryption_secrets(rt: &dyn Runtime) -> Vec<String> {
     secrets
 }
 
-/// Encrypt a provider token or credential using the primary configured master secret.
-pub fn encrypt_provider_secret(rt: &dyn Runtime, plaintext: &str) -> Result<String, String> {
+/// Encrypt a provider token or credential using a v2 AES-GCM payload bound to owner/provider.
+pub fn encrypt_provider_secret(
+    rt: &dyn Runtime,
+    user_id: &str,
+    provider: &str,
+    plaintext: &str,
+) -> Result<String, String> {
     let secrets = resolve_encryption_secrets(rt);
     let Some(master) = secrets.first() else {
         return Err(
@@ -105,24 +110,41 @@ pub fn encrypt_provider_secret(rt: &dyn Runtime, plaintext: &str) -> Result<Stri
                 .to_owned(),
         );
     };
-    paincave_core::crypto::encrypt_secret(plaintext, master)
+    let aad = paincave_core::crypto::secret_aad(user_id, provider);
+    paincave_core::crypto::encrypt_secret_v2(plaintext, master, &aad)
         .map_err(|e| format!("Failed to encrypt provider secret: {e}"))
 }
 
-/// Decrypt a stored provider secret (`enc:v1:...`), falling back cleanly for legacy plaintext rows.
-pub fn decrypt_provider_secret(rt: &dyn Runtime, stored: &str) -> Result<String, String> {
-    if !stored.starts_with("enc:v1:") {
+/// Decrypt a stored provider secret, rejecting unknown encrypted formats and authenticating v2 AAD.
+pub fn decrypt_provider_secret(
+    rt: &dyn Runtime,
+    user_id: &str,
+    provider: &str,
+    stored: &str,
+) -> Result<String, String> {
+    let secrets = resolve_encryption_secrets(rt);
+    if !stored.starts_with("enc:") {
         return Ok(stored.to_owned());
     }
-    let secrets = resolve_encryption_secrets(rt);
+    if !stored.starts_with("enc:v1:") && !stored.starts_with("enc:v2:") {
+        return Err("Unrecognized encrypted provider secret format".to_owned());
+    }
     if secrets.is_empty() {
         return Err(
             "Encryption secret (BETTER_AUTH_SECRET / SESSION_SIGNING_SECRET) is not configured"
                 .to_owned(),
         );
     }
+    let aad = paincave_core::crypto::secret_aad(user_id, provider);
     for secret in &secrets {
-        if let Ok(plain) = paincave_core::crypto::decrypt_secret(stored, secret) {
+        if stored.starts_with("enc:v2:")
+            && let Ok(plain) = paincave_core::crypto::decrypt_secret_v2(stored, secret, &aad)
+        {
+            return Ok(plain);
+        }
+        if stored.starts_with("enc:v1:")
+            && let Ok(plain) = paincave_core::crypto::decrypt_secret(stored, secret)
+        {
             return Ok(plain);
         }
     }
@@ -757,9 +779,8 @@ async fn handle_auth_me(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
 }
 
 fn is_local_preview_request(rt: &dyn Runtime, req: &AppRequest) -> bool {
-    let development = env_non_empty(rt, "APP_ENV")
-        .unwrap_or_else(|| "development".to_owned())
-        .eq_ignore_ascii_case("development");
+    let development =
+        env_non_empty(rt, "APP_ENV").is_some_and(|value| value.eq_ignore_ascii_case("development"));
     if !development {
         return false;
     }
@@ -921,15 +942,15 @@ async fn handle_logout(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     AppResponse::json(200, &json!({ "ok": true, "success": true }))
         .append_header(
             "Set-Cookie",
-            clear_cookie_header(SESSION_COOKIE_HTTPS, true),
+            clear_cookie_header(SESSION_COOKIE_HTTPS, "/", true),
         )
         .append_header(
             "Set-Cookie",
-            clear_cookie_header(SESSION_COOKIE_HTTP, is_https),
+            clear_cookie_header(SESSION_COOKIE_HTTP, "/", is_https),
         )
         .append_header(
             "Set-Cookie",
-            clear_cookie_header(LEGACY_SESSION_COOKIE, is_https),
+            clear_cookie_header(LEGACY_SESSION_COOKIE, "/", is_https),
         )
 }
 
@@ -1024,11 +1045,15 @@ fn with_cleared_google_state_cookie(
     let is_https = is_https_request(rt, req);
     resp.append_header(
         "Set-Cookie",
-        clear_cookie_header(GOOGLE_STATE_COOKIE_HTTPS, true),
+        clear_cookie_header(GOOGLE_STATE_COOKIE_HTTPS, "/api/auth/callback/google", true),
     )
     .append_header(
         "Set-Cookie",
-        clear_cookie_header(GOOGLE_STATE_COOKIE_HTTP, is_https),
+        clear_cookie_header(
+            GOOGLE_STATE_COOKIE_HTTP,
+            "/api/auth/callback/google",
+            is_https,
+        ),
     )
 }
 
@@ -1540,14 +1565,34 @@ pub fn is_https_request(rt: &dyn Runtime, req: &AppRequest) -> bool {
 }
 
 /// Build an expiring `Set-Cookie` header value clearing `name`.
-pub fn clear_cookie_header(name: &str, secure: bool) -> String {
+pub fn clear_cookie_header(name: &str, path: &str, secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
-    format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{sec}")
+    format!("{name}=; Path={path}; HttpOnly; SameSite=Lax; Max-Age=0{sec}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{append_error_query, sanitize_relative_redirect};
+    use super::{append_error_query, clear_cookie_header, sanitize_relative_redirect};
+
+    #[test]
+    fn cleared_oauth_cookies_use_callback_paths() {
+        assert!(
+            clear_cookie_header(
+                "__Secure-paincave_oauth_state",
+                "/api/auth/callback/google",
+                true,
+            )
+            .contains("Path=/api/auth/callback/google")
+        );
+        assert!(
+            clear_cookie_header(
+                "__Secure-paincave_strava_state",
+                "/api/strava/callback",
+                true,
+            )
+            .contains("Path=/api/strava/callback")
+        );
+    }
 
     #[test]
     fn sanitize_relative_redirect_blocks_open_redirects_and_control_chars() {

@@ -249,13 +249,13 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             stored_row
                 .get("access_token")
                 .and_then(|v| v.as_str())
-                .is_some_and(|s| s.starts_with("enc:v1:"))
+                .is_some_and(|s| s.starts_with("enc:v2:"))
         );
         assert!(
             stored_row
                 .get("refresh_token")
                 .and_then(|v| v.as_str())
-                .is_some_and(|s| s.starts_with("enc:v1:"))
+                .is_some_and(|s| s.starts_with("enc:v2:"))
         );
 
         let replay = rt
@@ -474,6 +474,28 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
         assert_eq!(up_skip.status, 201);
         assert_eq!(resp_val(&up_skip)["strava_upload_status"], json!("skipped"));
         assert_eq!(upload_calls.get(), 3);
+
+        let disconnect = rt
+            .req(
+                HttpMethod::Delete,
+                "https://paincave.test/api/strava/disconnect",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(disconnect.status, 200);
+        assert_eq!(resp_val(&disconnect)["connected"], json!(false));
+
+        let status_after_disconnect = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/strava/status",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(status_after_disconnect["connected"], json!(false));
     });
 }
 
@@ -523,7 +545,7 @@ fn handles_public_app_url_and_bridge_mode_json_and_description_format() {
             .req(
                 HttpMethod::Get,
                 "https://paincave.test/api/strava/connect?mode=json",
-                vec![("X-Bridge-Token", TEST_BRIDGE_TOKEN)],
+                vec![("Cookie", &cookie)],
                 vec![],
             )
             .await;

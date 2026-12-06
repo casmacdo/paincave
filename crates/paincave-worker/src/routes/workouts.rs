@@ -10,10 +10,39 @@ use crate::services::pmc_store::{
     DEFAULT_FTP_WATTS, DEFAULT_THRESHOLD_PACE_S_PER_KM, get_effective_thresholds,
 };
 use crate::services::workouts_service::{
-    create_workout_record, format_workout_row, update_workout_record,
+    create_workout_record, format_workout_row, prepare_and_validate_workout, update_workout_record,
 };
 use paincave_core::fit::{EncodeFitWorkoutOptions, encode_workout_to_fit};
-use paincave_core::workout::{AnyWorkoutSpec, flatten_workout, to_erg_text, to_zwo_xml};
+use paincave_core::workout::{
+    AnyWorkoutSpec, flatten_workout, to_erg_text, to_mrc_text, to_zwo_xml,
+};
+
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn workout_error_status(msg: &str) -> u16 {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("d1")
+        || lower.contains("database")
+        || lower.contains("sql")
+        || lower.contains("db ")
+        || lower.contains("no such table")
+        || lower.contains("missing after")
+        || lower.contains("write failure")
+    {
+        500
+    } else {
+        400
+    }
+}
 
 /// Dispatch all `/api/workouts/*` routes.
 pub async fn handle_workout_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -46,6 +75,12 @@ pub async fn handle_workout_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRes
             return AppResponse::error(405, "Method not allowed");
         }
         return export_workout(rt, uid, &pct_decode(id), "erg").await;
+    }
+    if let Some(id) = rest.strip_suffix("/export.mrc") {
+        if req.method != HttpMethod::Get {
+            return AppResponse::error(405, "Method not allowed");
+        }
+        return export_workout(rt, uid, &pct_decode(id), "mrc").await;
     }
     if let Some(id) = rest.strip_suffix("/export.fit") {
         if req.method != HttpMethod::Get {
@@ -98,8 +133,10 @@ async fn list_workouts(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> App
         params.push(SqlVal::from(c.as_str()));
     }
     if let Some(ref query) = q {
-        sql.push_str(" AND (lower(name) LIKE ? OR lower(description) LIKE ?)");
-        let pat = format!("%{}%", query.trim().to_ascii_lowercase());
+        sql.push_str(
+            " AND (lower(name) LIKE ? ESCAPE '\\' OR lower(description) LIKE ? ESCAPE '\\')",
+        );
+        let pat = format!("%{}%", escape_like(&query.trim().to_ascii_lowercase()));
         params.push(SqlVal::from(pat.clone()));
         params.push(SqlVal::from(pat));
     }
@@ -133,6 +170,9 @@ async fn create_workout(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> Ap
         Ok(v) => v,
         Err(e) => return AppResponse::error(400, e),
     };
+    if let Err(msg) = prepare_and_validate_workout(rt, user_id, raw.clone()).await {
+        return AppResponse::error(workout_error_status(&msg), msg);
+    }
     let created_by = match req.query_param("source").as_deref() {
         Some("import") => "import",
         _ => "user",
@@ -147,7 +187,7 @@ async fn create_workout(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> Ap
                 "warnings": warnings,
             }),
         ),
-        Err(msg) => AppResponse::error(400, msg),
+        Err(msg) => AppResponse::error(workout_error_status(&msg), msg),
     }
 }
 
@@ -161,6 +201,9 @@ async fn update_workout(
         Ok(v) => v,
         Err(e) => return AppResponse::error(400, e),
     };
+    if let Err(msg) = prepare_and_validate_workout(rt, user_id, raw.clone()).await {
+        return AppResponse::error(workout_error_status(&msg), msg);
+    }
     match update_workout_record(rt, user_id, id, raw).await {
         Ok(Some((workout, predicted, warnings))) => AppResponse::json(
             200,
@@ -171,7 +214,7 @@ async fn update_workout(
             }),
         ),
         Ok(None) => AppResponse::error(404, "Workout not found"),
-        Err(msg) => AppResponse::error(400, msg),
+        Err(msg) => AppResponse::error(workout_error_status(&msg), msg),
     }
 }
 
@@ -192,8 +235,8 @@ async fn archive_workout(rt: &dyn Runtime, user_id: &str, id: &str) -> AppRespon
 
 async fn export_workout(rt: &dyn Runtime, user_id: &str, id: &str, format: &str) -> AppResponse {
     let fmt = format.to_ascii_lowercase();
-    if !matches!(fmt.as_str(), "fit" | "zwo" | "erg") {
-        return AppResponse::error(400, "Export format must be fit, zwo, or erg");
+    if !matches!(fmt.as_str(), "fit" | "zwo" | "erg" | "mrc") {
+        return AppResponse::error(400, "Export format must be fit, zwo, erg, or mrc");
     }
     let row = match rt
         .db_first(
@@ -248,6 +291,17 @@ async fn export_workout(rt: &dyn Runtime, user_id: &str, id: &str, format: &str)
                 Err(e) => AppResponse::error(400, e),
             },
             _ => AppResponse::error(400, "ERG export is only supported for cycling workouts"),
+        },
+        "mrc" => match spec {
+            AnyWorkoutSpec::Cycling(bike) => match to_mrc_text(&bike, ftp_watts) {
+                Ok(mrc) => AppResponse::bytes(200, "text/plain; charset=utf-8", mrc.into_bytes())
+                    .set_header(
+                        "Content-Disposition",
+                        format!("attachment; filename=\"{safe_name}.mrc\""),
+                    ),
+                Err(e) => AppResponse::error(400, e),
+            },
+            _ => AppResponse::error(400, "MRC export is only supported for cycling workouts"),
         },
         "fit" => {
             let bytes = encode_workout_to_fit(

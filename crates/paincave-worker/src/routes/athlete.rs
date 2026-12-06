@@ -56,6 +56,69 @@ struct CreateNoteBody {
     content: String,
 }
 
+fn validate_threshold_body(body: &CreateThresholdBody) -> Result<(), String> {
+    if !is_valid_day(&body.effective_from) {
+        return Err("effective_from must be YYYY-MM-DD".to_owned());
+    }
+    if body.ftp_watts.is_none()
+        && body.threshold_pace_s_per_km.is_none()
+        && body.lthr_bpm.is_none()
+        && body.hrmax_bpm.is_none()
+        && body.hrrest_bpm.is_none()
+        && body.cp_watts.is_none()
+        && body.w_prime_j.is_none()
+        && body.weight_kg.is_none()
+    {
+        return Err("At least one threshold metric is required".to_owned());
+    }
+    if let Some(v) = body.ftp_watts
+        && !(50..=600).contains(&v)
+    {
+        return Err("ftp_watts must be between 50 and 600".to_owned());
+    }
+    if let Some(v) = body.threshold_pace_s_per_km
+        && (!v.is_finite() || !(120.0..=900.0).contains(&v))
+    {
+        return Err("threshold_pace_s_per_km must be between 120 and 900".to_owned());
+    }
+    if let Some(v) = body.lthr_bpm
+        && !(100..=230).contains(&v)
+    {
+        return Err("lthr_bpm must be between 100 and 230".to_owned());
+    }
+    if let Some(v) = body.hrmax_bpm
+        && !(120..=240).contains(&v)
+    {
+        return Err("hrmax_bpm must be between 120 and 240".to_owned());
+    }
+    if let Some(v) = body.hrrest_bpm
+        && !(30..=120).contains(&v)
+    {
+        return Err("hrrest_bpm must be between 30 and 120".to_owned());
+    }
+    if let Some(v) = body.cp_watts
+        && !(50..=600).contains(&v)
+    {
+        return Err("cp_watts must be between 50 and 600".to_owned());
+    }
+    if let Some(v) = body.w_prime_j
+        && !(1000..=100000).contains(&v)
+    {
+        return Err("w_prime_j must be between 1000 and 100000".to_owned());
+    }
+    if let Some(v) = body.weight_kg
+        && (!v.is_finite() || !(35.0..=200.0).contains(&v))
+    {
+        return Err("weight_kg must be between 35 and 200".to_owned());
+    }
+    if let Some(ref notes) = body.notes
+        && notes.chars().count() > 500
+    {
+        return Err("notes must be at most 500 characters".to_owned());
+    }
+    Ok(())
+}
+
 /// Dispatch all `/api/athlete/*` routes.
 pub async fn handle_athlete_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     let auth = match require_ui_auth(rt, req).await {
@@ -222,23 +285,8 @@ async fn create_threshold(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
         Ok(b) => b,
         Err(e) => return AppResponse::error(400, e),
     };
-    if !is_valid_day(&body.effective_from) {
-        return AppResponse::error(400, "effective_from must be YYYY-MM-DD");
-    }
-    if let Some(ftp) = body.ftp_watts
-        && !(50..=600).contains(&ftp)
-    {
-        return AppResponse::error(400, "ftp_watts must be between 50 and 600");
-    }
-    if let Some(pace) = body.threshold_pace_s_per_km
-        && !(120.0..=900.0).contains(&pace)
-    {
-        return AppResponse::error(400, "threshold_pace_s_per_km must be between 120 and 900");
-    }
-    if let Some(w) = body.weight_kg
-        && !(35.0..=200.0).contains(&w)
-    {
-        return AppResponse::error(400, "weight_kg must be between 35 and 200");
+    if let Err(e) = validate_threshold_body(&body) {
+        return AppResponse::error(400, e);
     }
 
     let id = paincave_core::crypto::generate_uuid_v4();
@@ -267,7 +315,7 @@ async fn create_threshold(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
         )
         .await
     {
-        return AppResponse::error(400, e);
+        return AppResponse::error(500, e);
     }
 
     let row = match rt

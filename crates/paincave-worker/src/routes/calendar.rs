@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::auth::require_ui_auth;
 use crate::runtime::{
     AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, is_valid_day, now_iso_utc, pct_decode,
-    row_i64, row_opt_f64, row_opt_str, row_str,
+    row_i64, row_opt_f64, row_opt_str, row_str, shift_day,
 };
 use crate::services::rides_service::format_ride_row;
 use crate::services::workouts_service::{ScheduleExclusion, check_schedule_warnings_excluding};
@@ -25,6 +25,8 @@ struct PatchSessionBody {
     status: Option<String>,
     coach_rationale: Option<String>,
 }
+
+const MAX_CALENDAR_SPAN_DAYS: i64 = 366;
 
 /// Dispatch all `/api/calendar/*` routes.
 pub async fn handle_calendar_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -61,6 +63,16 @@ async fn get_calendar(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
     }
     if start > end {
         return AppResponse::error(400, "start_date must be on or before end_date");
+    }
+    let last_allowed = match shift_day(&start, MAX_CALENDAR_SPAN_DAYS - 1) {
+        Some(day) => day,
+        None => return AppResponse::error(400, "Invalid start date"),
+    };
+    if end > last_allowed {
+        return AppResponse::error(
+            400,
+            format!("Date range too large: calendar spans at most {MAX_CALENDAR_SPAN_DAYS} days"),
+        );
     }
 
     let planned = match rt
@@ -148,8 +160,8 @@ async fn schedule_session(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
     };
 
     let replace = body.replace_existing.unwrap_or(false);
-    if !replace
-        && rt
+    if !replace {
+        match rt
             .db_first(
                 "SELECT id FROM planned_sessions
                  WHERE user_id = ? AND scheduled_date = ? AND status = 'planned'",
@@ -159,14 +171,16 @@ async fn schedule_session(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
                 ],
             )
             .await
-            .ok()
-            .flatten()
-            .is_some()
-    {
-        return AppResponse::error(
-            409,
-            "A planned session already exists on this date; pass replace_existing=true to overwrite",
-        );
+        {
+            Ok(Some(_)) => {
+                return AppResponse::error(
+                    409,
+                    "A planned session already exists on this date; pass replace_existing=true to overwrite",
+                );
+            }
+            Ok(None) => {}
+            Err(e) => return AppResponse::error(500, e),
+        }
     }
 
     let exclusion = if replace {
@@ -242,16 +256,16 @@ async fn patch_session(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReque
         Ok(b) => b,
         Err(e) => return AppResponse::error(400, e),
     };
-    let Some(existing) = rt
+    let existing = match rt
         .db_first(
             "SELECT * FROM planned_sessions WHERE id = ? AND user_id = ?",
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Planned session not found");
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return AppResponse::error(404, "Planned session not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
 
     let scheduled_date = match body.scheduled_date {
@@ -276,6 +290,35 @@ async fn patch_session(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReque
         .coach_rationale
         .unwrap_or_else(|| row_str(&existing, "coach_rationale"));
     let now = now_iso_utc(rt);
+    let mut warnings = Vec::<String>::new();
+    if status == "planned"
+        && let Some(workout_id) = row_opt_str(&existing, "workout_id").filter(|wid| !wid.is_empty())
+    {
+        match rt
+            .db_first(
+                "SELECT * FROM workouts WHERE id = ? AND user_id = ? AND archived = 0",
+                &[SqlVal::from(workout_id.as_str()), SqlVal::from(user_id)],
+            )
+            .await
+        {
+            Ok(Some(workout)) => {
+                warnings = match check_schedule_warnings_excluding(
+                    rt,
+                    user_id,
+                    &scheduled_date,
+                    &workout,
+                    ScheduleExclusion::Session(id),
+                )
+                .await
+                {
+                    Ok(w) => w,
+                    Err(e) => return AppResponse::error(500, e),
+                };
+            }
+            Ok(None) => {}
+            Err(e) => return AppResponse::error(500, e),
+        }
+    }
 
     if let Err(e) = rt
         .db_run(
@@ -301,8 +344,9 @@ async fn patch_session(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReque
         )
         .await
     {
-        Ok(Some(row)) => AppResponse::json(200, &json!({ "session": row })),
-        _ => AppResponse::error(404, "Planned session not found"),
+        Ok(Some(row)) => AppResponse::json(200, &json!({ "session": row, "warnings": warnings })),
+        Ok(None) => AppResponse::error(404, "Planned session not found"),
+        Err(e) => AppResponse::error(500, e),
     }
 }
 

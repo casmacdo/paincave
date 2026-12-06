@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use serde_json::Value;
 use worker::wasm_bindgen::JsValue;
 use worker::{
@@ -17,7 +18,7 @@ use worker::{
 
 use crate::runtime::{
     AppRequest, AppResponse, DbMeta, HttpMethod, HttpRequestOut, HttpResponseOut, R2PutMeta,
-    Runtime, SqlRow, SqlVal,
+    Runtime, SqlRow, SqlVal, now_iso_utc, now_unix_s,
 };
 use crate::services::garmin_sync::sync_all_connected_garmin_users;
 use crate::services::strava_client::retry_pending_strava_uploads;
@@ -46,6 +47,52 @@ impl CfRuntime {
             .bucket("RIDES_BUCKET")
             .map_err(|e| format!("R2 binding error: {e}"))
     }
+}
+
+async fn read_bounded_request_body(req: &mut Request, max_body: usize) -> Result<Vec<u8>, String> {
+    let mut stream = req
+        .stream()
+        .map_err(|e| format!("Failed to read request body stream: {e}"))?;
+    let mut body = Vec::with_capacity(max_body.min(64 * 1024));
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("Failed to read request body chunk: {e}"))?;
+        if body.len().saturating_add(chunk.len()) > max_body {
+            return Err("Payload too large".to_owned());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn garbage_collect_expired_auth_rows(rt: &dyn Runtime) -> Result<(), String> {
+    let now_s = now_unix_s(rt);
+    let old_s = now_s.saturating_sub(7 * 24 * 3600);
+    let now_iso = now_iso_utc(rt);
+    rt.db_batch(vec![
+        (
+            "DELETE FROM session WHERE expiresAt < ?".to_owned(),
+            vec![SqlVal::from(now_iso.as_str())],
+        ),
+        (
+            "DELETE FROM verification WHERE expiresAt < ?".to_owned(),
+            vec![SqlVal::from(now_iso.as_str())],
+        ),
+        (
+            "DELETE FROM oauth_states WHERE expires_at < ?".to_owned(),
+            vec![SqlVal::from(old_s)],
+        ),
+        (
+            "DELETE FROM mcp_oauth_codes WHERE expires_at < ?".to_owned(),
+            vec![SqlVal::from(now_s)],
+        ),
+        (
+            "DELETE FROM mcp_oauth_tokens
+             WHERE refresh_expires_at < ? OR (revoked != 0 AND expires_at < ?)"
+                .to_owned(),
+            vec![SqlVal::from(old_s), SqlVal::from(old_s)],
+        ),
+    ])
+    .await
 }
 
 fn sql_vals_to_js(params: &[SqlVal]) -> Vec<JsValue> {
@@ -289,11 +336,25 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     let path = req.path();
     if !is_dynamic_worker_path(&path) {
         if let Ok(assets) = env.assets("ASSETS") {
+            let is_https = req
+                .url()
+                .map(|url| url.to_string().starts_with("https://"))
+                .unwrap_or(false);
             let mut asset_resp = assets.fetch_request(req).await?;
             let hdrs = asset_resp.headers_mut();
             let _ = hdrs.set("X-Content-Type-Options", "nosniff");
             let _ = hdrs.set("X-Frame-Options", "DENY");
             let _ = hdrs.set("Referrer-Policy", "no-referrer");
+            let _ = hdrs.set(
+                "Content-Security-Policy",
+                "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; worker-src 'self'",
+            );
+            if is_https {
+                let _ = hdrs.set(
+                    "Strict-Transport-Security",
+                    "max-age=31536000; includeSubDomains",
+                );
+            }
             return Ok(asset_resp);
         }
         return Response::error("Not Found", 404);
@@ -328,7 +389,23 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     let body = if matches!(method, HttpMethod::Get | HttpMethod::Head) {
         Vec::new()
     } else {
-        req.bytes().await.unwrap_or_default()
+        match read_bounded_request_body(&mut req, max_body).await {
+            Ok(body) => body,
+            Err(err) if err == "Payload too large" => {
+                return app_response_to_worker(crate::apply_security_headers(
+                    AppResponse::error(413, "Payload too large"),
+                    &path,
+                    method,
+                ));
+            }
+            Err(err) => {
+                return app_response_to_worker(crate::apply_security_headers(
+                    AppResponse::error(400, err),
+                    &path,
+                    method,
+                ));
+            }
+        }
     };
     if body.len() > max_body {
         return app_response_to_worker(crate::apply_security_headers(
@@ -360,6 +437,9 @@ pub async fn scheduled(_event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
     });
     let rt_run = Rc::clone(&rt);
     ctx.wait_until(async move {
+        if let Err(err) = garbage_collect_expired_auth_rows(rt_run.as_ref()).await {
+            rt_run.log_json("warn", "auth row gc error", Value::String(err));
+        }
         if let Err(err) = sync_all_connected_garmin_users(rt_run.as_ref()).await {
             rt_run.log_json("error", "garmin cron sweep error", Value::String(err));
         }

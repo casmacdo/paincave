@@ -2,15 +2,19 @@
 
 use std::collections::HashSet;
 
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 
 use crate::runtime::{
-    Runtime, SqlVal, is_valid_day, local_day, now_iso_utc, row_opt_str, row_str, shift_day,
-    today_utc_day,
+    Runtime, SqlVal, is_valid_day, local_day, normalize_timezone_name, now_iso_utc, row_opt_str,
+    row_str, shift_day,
 };
 use crate::services::garmin_client::{
     GarminClientError, download_garmin_activity_fit, fetch_garmin_activities,
     fetch_garmin_daily_biometrics, get_valid_garmin_access_token,
+    invalidate_and_refresh_garmin_access_token,
 };
 use crate::services::pmc_store::{
     DEFAULT_FTP_WATTS, DEFAULT_THRESHOLD_PACE_S_PER_KM, get_effective_thresholds,
@@ -99,18 +103,27 @@ pub async fn sync_garmin_user(
     };
     let had_prior_sync = row_opt_str(&conn, "last_sync_at").is_some();
 
-    let today = match rt
+    let timezone = match rt
         .db_first(
             "SELECT timezone FROM athlete_profile WHERE user_id = ?",
             &[SqlVal::from(user_id)],
         )
         .await
     {
-        Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
-        _ => today_utc_day(rt),
+        Ok(Some(row)) => normalize_timezone_name(row_str(&row, "timezone").as_str())
+            .unwrap_or_else(|| "UTC".to_owned()),
+        _ => "UTC".to_owned(),
     };
+    let today = local_day(rt, &timezone);
     let (start_day, end_day, default_cap) = match (&opts.start_date, &opts.end_date) {
         (Some(s), Some(e)) if is_valid_day(s) && is_valid_day(e) && s.as_str() <= e.as_str() => {
+            let start_date = NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .map_err(|_| "Invalid start_date".to_owned())?;
+            let end_date = NaiveDate::parse_from_str(e, "%Y-%m-%d")
+                .map_err(|_| "Invalid end_date".to_owned())?;
+            if (end_date - start_date).num_days() + 1 > 90 {
+                return Err("Explicit Garmin sync date range exceeds maximum of 90 days".to_owned());
+            }
             (s.clone(), e.clone(), 8usize)
         }
         (Some(_), _) | (_, Some(_)) => {
@@ -132,17 +145,36 @@ pub async fn sync_garmin_user(
     let cap = opts.max_activities.unwrap_or(default_cap).clamp(1, 50);
     let include_biometrics = opts.include_biometrics.unwrap_or(true);
 
-    let access_token = match get_valid_garmin_access_token(rt, user_id).await {
+    let mut access_token = match get_valid_garmin_access_token(rt, user_id).await {
         Ok(tok) => tok,
         Err(err) => {
             return Ok(build_error_result(rt, user_id, &start_day, &end_day, err).await);
         }
     };
+    let mut auth_refreshed = false;
 
     let chunks = split_date_range_chunks(&start_day, &end_day, 28);
     let mut all_activities = Vec::new();
     for (c_start, c_end) in &chunks {
-        match fetch_garmin_activities(rt, &access_token, c_start, c_end).await {
+        let mut chunk_result = fetch_garmin_activities(rt, &access_token, c_start, c_end).await;
+        if let Err(ref err) = chunk_result
+            && err.is_auth_failed()
+            && !auth_refreshed
+        {
+            match invalidate_and_refresh_garmin_access_token(rt, user_id).await {
+                Ok(fresh_token) => {
+                    auth_refreshed = true;
+                    access_token = fresh_token;
+                    chunk_result = fetch_garmin_activities(rt, &access_token, c_start, c_end).await;
+                }
+                Err(refresh_err) => {
+                    return Ok(
+                        build_error_result(rt, user_id, &start_day, &end_day, refresh_err).await,
+                    );
+                }
+            }
+        }
+        match chunk_result {
             Ok(mut list) => all_activities.append(&mut list),
             Err(err) => {
                 return Ok(build_error_result(rt, user_id, &start_day, &end_day, err).await);
@@ -182,32 +214,59 @@ pub async fn sync_garmin_user(
     let mut earliest_imported_day: Option<String> = None;
 
     for act in to_import {
-        let fit_bytes =
-            match download_garmin_activity_fit(rt, &access_token, &act.activity_id).await {
-                Ok(b) => b,
-                Err(err) => {
-                    if let Some(ref earliest) = earliest_imported_day
-                        && !opts.skip_pmc_recompute
-                    {
-                        let _ = recompute_pmc_from_day(rt, user_id, earliest).await;
-                    }
-                    return Ok(GarminSyncResult {
-                        activities_imported: imported_count,
-                        activities_skipped,
-                        activities_found,
-                        has_more,
-                        remaining_activities,
-                        pmc_recomputed_from: earliest_imported_day,
-                        ..build_error_result(rt, user_id, &start_day, &end_day, err).await
-                    });
+        let mut fit_result =
+            download_garmin_activity_fit(rt, &access_token, &act.activity_id).await;
+        if let Err(ref err) = fit_result
+            && err.is_auth_failed()
+            && !auth_refreshed
+        {
+            match invalidate_and_refresh_garmin_access_token(rt, user_id).await {
+                Ok(fresh_token) => {
+                    auth_refreshed = true;
+                    access_token = fresh_token;
+                    fit_result =
+                        download_garmin_activity_fit(rt, &access_token, &act.activity_id).await;
                 }
-            };
+                Err(refresh_err) => {
+                    let mut err_result =
+                        build_error_result(rt, user_id, &start_day, &end_day, refresh_err).await;
+                    err_result.activities_found = activities_found;
+                    err_result.activities_imported = imported_count;
+                    err_result.activities_skipped = activities_skipped;
+                    err_result.has_more = has_more;
+                    err_result.remaining_activities = remaining_activities;
+                    return Ok(err_result);
+                }
+            }
+        }
+        let fit_bytes = match fit_result {
+            Ok(b) => b,
+            Err(err) => {
+                let mut pmc_recomputed_from = None;
+                if let Some(ref earliest) = earliest_imported_day
+                    && !opts.skip_pmc_recompute
+                    && recompute_pmc_from_day(rt, user_id, earliest).await.is_ok()
+                {
+                    pmc_recomputed_from = Some(earliest.clone());
+                }
+                let mut err_result =
+                    build_error_result(rt, user_id, &start_day, &end_day, err).await;
+                err_result.activities_found = activities_found;
+                err_result.activities_imported = imported_count;
+                err_result.activities_skipped = activities_skipped;
+                err_result.has_more = has_more;
+                err_result.remaining_activities = remaining_activities;
+                err_result.pmc_recomputed_from = pmc_recomputed_from;
+                return Ok(err_result);
+            }
+        };
 
         let parsed = parse_fit_records(&fit_bytes).ok();
         let sport = match parsed.as_ref().map(|p| p.sport) {
             Some(NormalizedFitSport::Running) => "running",
             Some(NormalizedFitSport::Cycling) => "cycling",
             Some(NormalizedFitSport::Strength) => "strength",
+            Some(NormalizedFitSport::Mobility) => "mobility",
             _ => {
                 let (mapped, _) = map_archive_sport_name(&act.type_key);
                 mapped.as_str()
@@ -217,6 +276,7 @@ pub async fn sync_garmin_user(
         let (started_at, ride_day) = normalize_garmin_start_iso(
             parsed.as_ref().and_then(|p| p.start_time_iso.as_deref()),
             &act.start_time_gmt,
+            &timezone,
             &today,
         );
         let thresholds = get_effective_thresholds(rt, user_id, Some(&ride_day))
@@ -269,19 +329,59 @@ pub async fn sync_garmin_user(
     if include_biometrics {
         let mut all_bio = Vec::new();
         for (c_start, c_end) in &chunks {
-            match fetch_garmin_daily_biometrics(rt, &access_token, c_start, c_end).await {
+            let mut chunk_result =
+                fetch_garmin_daily_biometrics(rt, &access_token, c_start, c_end).await;
+            if let Err(ref err) = chunk_result
+                && err.is_auth_failed()
+                && !auth_refreshed
+            {
+                match invalidate_and_refresh_garmin_access_token(rt, user_id).await {
+                    Ok(fresh_token) => {
+                        auth_refreshed = true;
+                        access_token = fresh_token;
+                        chunk_result =
+                            fetch_garmin_daily_biometrics(rt, &access_token, c_start, c_end).await;
+                    }
+                    Err(refresh_err) => {
+                        let mut pmc_recomputed_from = None;
+                        if let Some(ref earliest) = earliest_imported_day
+                            && recompute_pmc_from_day(rt, user_id, earliest).await.is_ok()
+                        {
+                            pmc_recomputed_from = Some(earliest.clone());
+                        }
+                        let mut err_result =
+                            build_error_result(rt, user_id, &start_day, &end_day, refresh_err)
+                                .await;
+                        err_result.activities_found = activities_found;
+                        err_result.activities_imported = imported_count;
+                        err_result.activities_skipped = activities_skipped;
+                        err_result.has_more = has_more;
+                        err_result.remaining_activities = remaining_activities;
+                        err_result.biometrics_upserted = bio_count;
+                        err_result.pmc_recomputed_from = pmc_recomputed_from;
+                        return Ok(err_result);
+                    }
+                }
+            }
+            match chunk_result {
                 Ok(mut rows) => all_bio.append(&mut rows),
                 Err(err) => {
-                    return Ok(GarminSyncResult {
-                        activities_imported: imported_count,
-                        activities_skipped,
-                        activities_found,
-                        has_more,
-                        remaining_activities,
-                        biometrics_upserted: bio_count,
-                        pmc_recomputed_from: earliest_imported_day,
-                        ..build_error_result(rt, user_id, &start_day, &end_day, err).await
-                    });
+                    let mut pmc_recomputed_from = None;
+                    if let Some(ref earliest) = earliest_imported_day
+                        && recompute_pmc_from_day(rt, user_id, earliest).await.is_ok()
+                    {
+                        pmc_recomputed_from = Some(earliest.clone());
+                    }
+                    let mut err_result =
+                        build_error_result(rt, user_id, &start_day, &end_day, err).await;
+                    err_result.activities_found = activities_found;
+                    err_result.activities_imported = imported_count;
+                    err_result.activities_skipped = activities_skipped;
+                    err_result.has_more = has_more;
+                    err_result.remaining_activities = remaining_activities;
+                    err_result.biometrics_upserted = bio_count;
+                    err_result.pmc_recomputed_from = pmc_recomputed_from;
+                    return Ok(err_result);
                 }
             }
         }
@@ -365,12 +465,13 @@ async fn build_error_result(
 fn normalize_garmin_start_iso(
     fit_iso: Option<&str>,
     gmt_str: &str,
+    timezone: &str,
     fallback_day: &str,
 ) -> (String, String) {
     let candidate = if !gmt_str.trim().is_empty() {
         let s = gmt_str.trim();
         if s.contains('T') {
-            if s.ends_with('Z') {
+            if DateTime::parse_from_rfc3339(s).is_ok() {
                 s.to_owned()
             } else {
                 format!("{s}Z")
@@ -386,12 +487,37 @@ fn normalize_garmin_start_iso(
         fit_iso.unwrap_or("").to_owned()
     };
 
-    if candidate.len() >= 10 && is_valid_day(&candidate[0..10]) {
-        let day = candidate[0..10].to_owned();
-        (candidate, day)
-    } else {
-        (format!("{fallback_day}T12:00:00Z"), fallback_day.to_owned())
+    let utc_dt = parse_garmin_utc_timestamp(&candidate);
+    let Some(utc_dt) = utc_dt else {
+        return (format!("{fallback_day}T12:00:00Z"), fallback_day.to_owned());
+    };
+    let normalized_timezone = normalize_timezone_name(timezone).unwrap_or_else(|| "UTC".to_owned());
+    let ride_day = normalized_timezone
+        .parse::<Tz>()
+        .map(|tz| utc_dt.with_timezone(&tz).format("%Y-%m-%d").to_string())
+        .unwrap_or_else(|_| utc_dt.format("%Y-%m-%d").to_string());
+    let started_at = utc_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    (started_at, ride_day)
+}
+
+fn parse_garmin_utc_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
     }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(value) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S") {
+        return Some(DateTime::from_naive_utc_and_offset(dt, Utc));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S") {
+        return Some(DateTime::from_naive_utc_and_offset(dt, Utc));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.fZ") {
+        return Some(DateTime::from_naive_utc_and_offset(dt, Utc));
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,27 +573,23 @@ fn build_garmin_ingest_payload(
     let elevation_loss_m = parsed.and_then(|p| p.total_descent_m);
 
     if sport == "running" {
-        let rm = if !telemetry.is_empty() || !laps.is_empty() {
-            Some(compute_running_metrics(
-                telemetry,
-                &RunningThresholds {
-                    threshold_pace_s_per_km: Some(threshold_pace),
-                    lthr_bpm: lthr,
-                    hrmax_bpm: hrmax,
-                    hrrest_bpm: None,
-                },
-                &RunningMetricsOptions {
-                    session_distance_m: distance_m,
-                    session_duration_s: Some(duration_s),
-                    session_elapsed_s: Some(elapsed_s),
-                    session_ascent_m: elevation_gain_m,
-                    session_descent_m: elevation_loss_m,
-                    fit_laps: parsed.map(|p| p.laps.as_slice()),
-                },
-            ))
-        } else {
-            None
-        };
+        let rm = Some(compute_running_metrics(
+            telemetry,
+            &RunningThresholds {
+                threshold_pace_s_per_km: Some(threshold_pace),
+                lthr_bpm: lthr,
+                hrmax_bpm: hrmax,
+                hrrest_bpm: None,
+            },
+            &RunningMetricsOptions {
+                session_distance_m: distance_m,
+                session_duration_s: Some(duration_s),
+                session_elapsed_s: Some(elapsed_s),
+                session_ascent_m: elevation_gain_m,
+                session_descent_m: elevation_loss_m,
+                fit_laps: parsed.map(|p| p.laps.as_slice()),
+            },
+        ));
 
         if let Some(rm) = rm.as_ref() {
             for lap in &mut laps {
@@ -479,6 +601,25 @@ fn build_garmin_ingest_payload(
                     lap.gap_s_per_km = computed.gap_s_per_km;
                     lap.avg_cadence = computed.avg_cadence;
                 }
+            }
+            if laps.is_empty() {
+                laps = rm
+                    .laps
+                    .iter()
+                    .map(|lap| ActivityLapInput {
+                        lap_index: lap.lap_index,
+                        duration_s: lap.duration_s,
+                        distance_m: lap.distance_m,
+                        avg_pace_s_per_km: lap.avg_pace_s_per_km,
+                        gap_s_per_km: lap.gap_s_per_km,
+                        avg_power: lap.avg_power,
+                        avg_hr: lap.avg_hr,
+                        max_hr: lap.max_hr,
+                        avg_cadence: lap.avg_cadence,
+                        elevation_gain_m: lap.elevation_gain_m,
+                        elevation_loss_m: lap.elevation_loss_m,
+                    })
+                    .collect();
             }
         }
 
@@ -502,8 +643,23 @@ fn build_garmin_ingest_payload(
             let thresh = f64::from(hm) * 0.90;
             telemetry
                 .iter()
-                .filter(|s| s.hr_bpm.is_some_and(|hr| f64::from(hr) > thresh))
-                .count() as u32
+                .enumerate()
+                .filter_map(|(i, sample)| {
+                    let hr = sample.hr_bpm?;
+                    if f64::from(hr) <= thresh {
+                        return None;
+                    }
+                    let gap = match (
+                        telemetry.get(i + 1),
+                        i.checked_sub(1).map(|p| &telemetry[p]),
+                    ) {
+                        (Some(next), _) => next.t_s.saturating_sub(sample.t_s),
+                        (None, Some(prev)) => sample.t_s.saturating_sub(prev.t_s),
+                        (None, None) => 1,
+                    };
+                    Some(gap.clamp(1, 10))
+                })
+                .sum()
         });
 
         let summary = RideUploadSummary {
@@ -672,7 +828,7 @@ pub async fn sync_all_connected_garmin_users(rt: &dyn Runtime) -> Result<(), Str
         .await?;
     for r in &rows {
         let uid = row_str(r, "user_id");
-        let _ = sync_garmin_user(
+        match sync_garmin_user(
             rt,
             &uid,
             GarminSyncOptions {
@@ -680,7 +836,29 @@ pub async fn sync_all_connected_garmin_users(rt: &dyn Runtime) -> Result<(), Str
                 ..Default::default()
             },
         )
-        .await;
+        .await
+        {
+            Ok(result) if !result.ok => rt.log_json(
+                "warn",
+                "garmin cron user sync returned an error",
+                json!({
+                    "user_id": uid,
+                    "start_date": result.start_date,
+                    "end_date": result.end_date,
+                    "error": result.error,
+                    "rate_limited": result.rate_limited,
+                }),
+            ),
+            Ok(_) => {}
+            Err(err) => rt.log_json(
+                "warn",
+                "garmin cron user sync failed",
+                json!({
+                    "user_id": uid,
+                    "error": err,
+                }),
+            ),
+        }
     }
     Ok(())
 }

@@ -36,6 +36,17 @@ struct JsonUploadWrapper {
     fit_base64: Option<String>,
 }
 
+fn escape_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Dispatch all `/api/rides/*` routes (takes `Rc<dyn Runtime>` to queue background Strava uploads).
 pub async fn handle_ride_routes(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
     let path = req.path();
@@ -227,11 +238,13 @@ async fn list_rides(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         count_params.push(SqlVal::from(sp.as_str()));
     }
     if let Some(ref query) = q {
-        let pat = format!("%{}%", query.trim().to_ascii_lowercase());
-        sql.push_str(" AND (lower(name) LIKE ? OR lower(ride_day) LIKE ?)");
+        let pat = format!("%{}%", escape_like(&query.trim().to_ascii_lowercase()));
+        sql.push_str(" AND (lower(name) LIKE ? ESCAPE '\\' OR lower(ride_day) LIKE ? ESCAPE '\\')");
         params.push(SqlVal::from(pat.clone()));
         params.push(SqlVal::from(pat.clone()));
-        count_sql.push_str(" AND (lower(name) LIKE ? OR lower(ride_day) LIKE ?)");
+        count_sql.push_str(
+            " AND (lower(name) LIKE ? ESCAPE '\\' OR lower(ride_day) LIKE ? ESCAPE '\\')",
+        );
         count_params.push(SqlVal::from(pat.clone()));
         count_params.push(SqlVal::from(pat));
     }
@@ -268,47 +281,50 @@ async fn get_ride_detail(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let Some(ride) = rt
+    let ride = match rt
         .db_first(
             "SELECT * FROM rides WHERE ride_uuid = ? AND user_id = ?",
             &[SqlVal::from(ride_uuid), SqlVal::from(auth.user_id.as_str())],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Ride not found");
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return AppResponse::error(404, "Ride not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
 
-    let intervals = rt
+    let intervals = match rt
         .db_all(
             "SELECT * FROM ride_intervals WHERE ride_uuid = ? ORDER BY step_index ASC",
             &[SqlVal::from(ride_uuid)],
         )
         .await
-        .unwrap_or_default()
-        .iter()
-        .map(format_interval_row)
-        .collect::<Vec<Value>>();
+    {
+        Ok(rows) => rows.iter().map(format_interval_row).collect::<Vec<Value>>(),
+        Err(e) => return AppResponse::error(500, e),
+    };
 
-    let peaks = rt
+    let peaks = match rt
         .db_all(
             "SELECT duration_s, watts, w_per_kg FROM ride_peaks WHERE ride_uuid = ? ORDER BY duration_s ASC",
             &[SqlVal::from(ride_uuid)],
         )
         .await
-        .unwrap_or_default()
-        .iter()
-        .map(|r| {
-            json!({
-                "duration_s": row_i64(r, "duration_s"),
-                "watts": row_i64(r, "watts"),
-                "w_per_kg": row_opt_f64(r, "w_per_kg"),
+    {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "duration_s": row_i64(r, "duration_s"),
+                    "watts": row_i64(r, "watts"),
+                    "w_per_kg": row_opt_f64(r, "w_per_kg"),
+                })
             })
-        })
-        .collect::<Vec<Value>>();
+            .collect::<Vec<Value>>(),
+        Err(e) => return AppResponse::error(500, e),
+    };
 
-    let laps = rt
+    let laps = match rt
         .db_all(
             "SELECT lap_index, duration_s, distance_m, avg_pace_s_per_km, gap_s_per_km,
                     avg_power, avg_hr, max_hr, avg_cadence, elevation_gain_m, elevation_loss_m
@@ -316,24 +332,27 @@ async fn get_ride_detail(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
             &[SqlVal::from(ride_uuid), SqlVal::from(auth.user_id.as_str())],
         )
         .await
-        .unwrap_or_default()
-        .iter()
-        .map(|r| {
-            json!({
-                "lap_index": row_i64(r, "lap_index"),
-                "duration_s": row_i64(r, "duration_s"),
-                "distance_m": row_opt_f64(r, "distance_m"),
-                "avg_pace_s_per_km": row_opt_f64(r, "avg_pace_s_per_km"),
-                "gap_s_per_km": row_opt_f64(r, "gap_s_per_km"),
-                "avg_power": row_opt_i64(r, "avg_power"),
-                "avg_hr": row_opt_i64(r, "avg_hr"),
-                "max_hr": row_opt_i64(r, "max_hr"),
-                "avg_cadence": row_opt_i64(r, "avg_cadence"),
-                "elevation_gain_m": row_opt_f64(r, "elevation_gain_m"),
-                "elevation_loss_m": row_opt_f64(r, "elevation_loss_m"),
+    {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "lap_index": row_i64(r, "lap_index"),
+                    "duration_s": row_i64(r, "duration_s"),
+                    "distance_m": row_opt_f64(r, "distance_m"),
+                    "avg_pace_s_per_km": row_opt_f64(r, "avg_pace_s_per_km"),
+                    "gap_s_per_km": row_opt_f64(r, "gap_s_per_km"),
+                    "avg_power": row_opt_i64(r, "avg_power"),
+                    "avg_hr": row_opt_i64(r, "avg_hr"),
+                    "max_hr": row_opt_i64(r, "max_hr"),
+                    "avg_cadence": row_opt_i64(r, "avg_cadence"),
+                    "elevation_gain_m": row_opt_f64(r, "elevation_gain_m"),
+                    "elevation_loss_m": row_opt_f64(r, "elevation_loss_m"),
+                })
             })
-        })
-        .collect::<Vec<Value>>();
+            .collect::<Vec<Value>>(),
+        Err(e) => return AppResponse::error(500, e),
+    };
 
     AppResponse::json(
         200,
@@ -355,23 +374,28 @@ async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> A
         Ok(b) => b,
         Err(e) => return AppResponse::error(400, e),
     };
-    let Some(existing) = rt
+    let existing = match rt
         .db_first(
             "SELECT * FROM rides WHERE ride_uuid = ? AND user_id = ?",
             &[SqlVal::from(ride_uuid), SqlVal::from(auth.user_id.as_str())],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Ride not found");
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return AppResponse::error(404, "Ride not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
 
-    let name = body
-        .name
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| row_str(&existing, "name"));
+    let name = match body.name {
+        Some(ref s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 200 {
+                return AppResponse::error(400, "name must be 1..=200 characters");
+            }
+            trimmed.to_owned()
+        }
+        None => row_str(&existing, "name"),
+    };
     let rpe = match body.rpe {
         Some(Some(val)) => {
             if !(1..=10).contains(&val) {
@@ -392,7 +416,15 @@ async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> A
         Some(None) => None,
         None => row_opt_i64(&existing, "feel"),
     };
-    let notes = body.notes.unwrap_or_else(|| row_str(&existing, "notes"));
+    let notes = match body.notes {
+        Some(ref notes) => {
+            if notes.chars().count() > 2000 {
+                return AppResponse::error(400, "notes must be at most 2000 characters");
+            }
+            notes.clone()
+        }
+        None => row_str(&existing, "notes"),
+    };
     let now = now_iso_utc(rt.as_ref());
 
     if let Err(e) = rt
@@ -415,6 +447,7 @@ async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> A
     }
 
     if body.upload_strava
+        && row_str(&existing, "strava_upload_status") != "uploaded"
         && let Err(err) = upload_fit_to_strava(rt.as_ref(), &auth.user_id, ride_uuid).await
     {
         rt.log_json(
@@ -432,7 +465,8 @@ async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> A
         .await
     {
         Ok(Some(r)) => AppResponse::json(200, &json!({ "ride": format_ride_row(&r) })),
-        _ => AppResponse::error(404, "Ride not found"),
+        Ok(None) => AppResponse::error(404, "Ride not found"),
+        Err(e) => AppResponse::error(500, e),
     }
 }
 
@@ -459,18 +493,24 @@ async fn ride_timeseries(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
         .unwrap_or(15)
         .clamp(1, 300);
 
-    let Some(ride) = rt
+    let ride = match rt
         .db_first(
             "SELECT name, sport, r2_fit_key, fit_bytes FROM rides WHERE ride_uuid = ? AND user_id = ?",
             &[SqlVal::from(ride_uuid), SqlVal::from(auth.user_id.as_str())],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Ride not found");
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return AppResponse::error(404, "Ride not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
+    if row_i64(&ride, "fit_bytes") <= 0 {
+        return AppResponse::error(404, "FIT data not found for this activity");
+    }
     let r2_key = row_str(&ride, "r2_fit_key");
+    if r2_key.trim().is_empty() {
+        return AppResponse::error(404, "FIT data not found for this activity");
+    }
     let raw_opt = match rt.r2_get(&r2_key).await {
         Ok(b) => b,
         Err(e) => return AppResponse::error(500, e),
@@ -488,7 +528,7 @@ async fn ride_timeseries(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
     };
     let mut points = downsample_records(&parsed.samples, bucket_s);
     let sport = row_str(&ride, "sport");
-    if matches!(sport.as_str(), "running" | "strength") {
+    if sport == "running" {
         for point in &mut points {
             if let Some(cadence) = point.cadence_rpm.filter(|&c| c > 0 && c < 120) {
                 point.cadence_rpm = Some(cadence.saturating_mul(2));
@@ -513,20 +553,28 @@ async fn download_fit(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> Ap
         Ok(a) => a,
         Err(resp) => return resp,
     };
-    let Some(ride) = rt
+    let ride = match rt
         .db_first(
-            "SELECT r2_fit_key FROM rides WHERE ride_uuid = ? AND user_id = ?",
+            "SELECT r2_fit_key, fit_bytes FROM rides WHERE ride_uuid = ? AND user_id = ?",
             &[SqlVal::from(ride_uuid), SqlVal::from(auth.user_id.as_str())],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Ride not found");
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => return AppResponse::error(404, "Ride not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
-    let r2_key = row_str(&ride, "r2_fit_key");
-    let Some(raw) = rt.r2_get(&r2_key).await.ok().flatten() else {
+    if row_i64(&ride, "fit_bytes") <= 0 {
         return AppResponse::error(404, "FIT file not found in storage");
+    }
+    let r2_key = row_str(&ride, "r2_fit_key");
+    if r2_key.trim().is_empty() {
+        return AppResponse::error(404, "FIT file not found in storage");
+    }
+    let raw = match rt.r2_get(&r2_key).await {
+        Ok(Some(raw)) if !raw.is_empty() => raw,
+        Ok(_) => return AppResponse::error(404, "FIT file not found in storage"),
+        Err(e) => return AppResponse::error(500, e),
     };
     let bytes = match unwrap_fit_zip_bytes_checked(&raw) {
         Ok(b) => b,

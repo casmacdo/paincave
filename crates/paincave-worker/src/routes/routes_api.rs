@@ -9,6 +9,7 @@ use crate::runtime::{
     AppRequest, AppResponse, HttpMethod, R2PutMeta, Runtime, SqlRow, SqlVal, now_iso_utc,
     pct_decode, row_f64, row_i64, row_opt_str, row_str,
 };
+use crate::services::pmc_store::get_or_create_profile;
 use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::protocol::RoutePoint;
 use paincave_core::routes::{
@@ -120,23 +121,30 @@ fn format_user_route_summary(r: &SqlRow, default_route_id: &str) -> Value {
     })
 }
 
-async fn resolve_default_route_id(rt: &dyn Runtime, user_id: &str, user_rows: &[SqlRow]) -> String {
-    if let Ok(Some(prof)) = rt
+async fn resolve_default_route_id(
+    rt: &dyn Runtime,
+    user_id: &str,
+    user_rows: &[SqlRow],
+) -> Result<String, String> {
+    get_or_create_profile(rt, user_id).await?;
+    let prof = rt
         .db_first(
             "SELECT default_route_id FROM athlete_profile WHERE user_id = ?",
             &[SqlVal::from(user_id)],
         )
-        .await
-        && let Some(configured) = row_opt_str(&prof, "default_route_id")
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
+        .await?;
+    if let Some(configured) = prof
+        .as_ref()
+        .and_then(|row| row_opt_str(row, "default_route_id"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
     {
         let valid = get_built_in_route_preset(&configured).is_some()
             || user_rows
                 .iter()
                 .any(|r| row_str(r, "id") == configured.as_str());
         if valid {
-            return configured;
+            return Ok(configured);
         }
     }
 
@@ -144,10 +152,10 @@ async fn resolve_default_route_id(rt: &dyn Runtime, user_id: &str, user_rows: &[
         .iter()
         .find(|r| row_f64(r, "distance_m") >= 5000.0)
     {
-        return row_str(custom, "id");
+        return Ok(row_str(custom, "id"));
     }
 
-    DEFAULT_FALLBACK_PRESET_ID.to_owned()
+    Ok(DEFAULT_FALLBACK_PRESET_ID.to_owned())
 }
 
 async fn load_user_route_rows(rt: &dyn Runtime, user_id: &str) -> Result<Vec<SqlRow>, String> {
@@ -163,7 +171,10 @@ async fn list_routes(rt: &dyn Runtime, user_id: &str) -> AppResponse {
         Ok(r) => r,
         Err(e) => return AppResponse::error(500, e),
     };
-    let default_id = resolve_default_route_id(rt, user_id, &rows).await;
+    let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+        Ok(id) => id,
+        Err(e) => return AppResponse::error(500, e),
+    };
 
     let mut routes: Vec<Value> = rows
         .iter()
@@ -181,7 +192,10 @@ async fn get_default_route(rt: &dyn Runtime, user_id: &str) -> AppResponse {
         Ok(r) => r,
         Err(e) => return AppResponse::error(500, e),
     };
-    let default_id = resolve_default_route_id(rt, user_id, &rows).await;
+    let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+        Ok(id) => id,
+        Err(e) => return AppResponse::error(500, e),
+    };
     get_route_with_default(rt, user_id, &default_id, &default_id).await
 }
 
@@ -190,7 +204,10 @@ async fn get_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResponse {
         Ok(r) => r,
         Err(e) => return AppResponse::error(500, e),
     };
-    let default_id = resolve_default_route_id(rt, user_id, &rows).await;
+    let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+        Ok(id) => id,
+        Err(e) => return AppResponse::error(500, e),
+    };
     get_route_with_default(rt, user_id, id, &default_id).await
 }
 
@@ -210,21 +227,26 @@ async fn get_route_with_default(
         );
     }
 
-    let Some(row) = rt
+    let row = match rt
         .db_first(
             "SELECT * FROM routes WHERE id = ? AND user_id = ?",
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Route not found");
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return AppResponse::error(404, "Route not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
 
     let key = row_str(&row, "r2_route_key");
-    let Some(raw) = rt.r2_get(&key).await.ok().flatten() else {
+    if key.trim().is_empty() {
         return AppResponse::error(404, "Route geometry missing from storage");
+    }
+    let raw = match rt.r2_get(&key).await {
+        Ok(Some(raw)) if !raw.is_empty() => raw,
+        Ok(_) => return AppResponse::error(404, "Route geometry missing from storage"),
+        Err(e) => return AppResponse::error(500, e),
     };
     let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({ "points": [] }));
     let points = parsed.get("points").cloned().unwrap_or_else(|| json!([]));
@@ -247,24 +269,34 @@ async fn load_route_points_for_edit(
         return Ok((true, None, preset.points, preset.name, preset.loop_route));
     }
 
-    let Some(row) = rt
+    let row = match rt
         .db_first(
             "SELECT * FROM routes WHERE id = ? AND user_id = ?",
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return Err(AppResponse::error(404, "Route not found"));
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(AppResponse::error(404, "Route not found")),
+        Err(e) => return Err(AppResponse::error(500, e)),
     };
 
     let key = row_str(&row, "r2_route_key");
-    let Some(raw) = rt.r2_get(&key).await.ok().flatten() else {
+    if key.trim().is_empty() {
         return Err(AppResponse::error(
             404,
             "Route geometry missing from storage",
         ));
+    }
+    let raw = match rt.r2_get(&key).await {
+        Ok(Some(raw)) if !raw.is_empty() => raw,
+        Ok(_) => {
+            return Err(AppResponse::error(
+                404,
+                "Route geometry missing from storage",
+            ));
+        }
+        Err(e) => return Err(AppResponse::error(500, e)),
     };
     let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({ "points": [] }));
     let points: Vec<RoutePoint> = parsed
@@ -311,26 +343,31 @@ async fn persist_user_route(
     )
     .await?;
 
-    rt.db_run(
-        "INSERT INTO routes (
+    if let Err(e) = rt
+        .db_run(
+            "INSERT INTO routes (
            id, user_id, name, source, distance_m, total_ascent_m, max_grade_pct,
            point_count, loop_route, r2_route_key, created_at
          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        &[
-            SqlVal::from(id.as_str()),
-            SqlVal::from(user_id),
-            SqlVal::from(name),
-            SqlVal::from(source),
-            SqlVal::from(analyzed.distance_m),
-            SqlVal::from(analyzed.total_ascent_m),
-            SqlVal::from(analyzed.max_grade_pct),
-            SqlVal::from(analyzed.points.len()),
-            SqlVal::from(loop_route),
-            SqlVal::from(r2_key),
-            SqlVal::from(now),
-        ],
-    )
-    .await?;
+            &[
+                SqlVal::from(id.as_str()),
+                SqlVal::from(user_id),
+                SqlVal::from(name),
+                SqlVal::from(source),
+                SqlVal::from(analyzed.distance_m),
+                SqlVal::from(analyzed.total_ascent_m),
+                SqlVal::from(analyzed.max_grade_pct),
+                SqlVal::from(analyzed.points.len()),
+                SqlVal::from(loop_route),
+                SqlVal::from(r2_key.as_str()),
+                SqlVal::from(now),
+            ],
+        )
+        .await
+    {
+        let _ = rt.r2_delete(&r2_key).await;
+        return Err(e);
+    }
 
     let row = rt
         .db_first(
@@ -432,23 +469,37 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
             Err(e) => return AppResponse::error(500, e),
         };
         if set_default {
-            let _ = rt
+            if let Err(e) = get_or_create_profile(rt, user_id).await {
+                return AppResponse::error(500, e);
+            }
+            if let Err(e) = rt
                 .db_run(
                     "UPDATE athlete_profile SET default_route_id = ? WHERE user_id = ?",
                     &[SqlVal::from(new_id.as_str()), SqlVal::from(user_id)],
                 )
-                .await;
+                .await
+            {
+                return AppResponse::error(500, e);
+            }
         }
-        let rows = load_user_route_rows(rt, user_id).await.unwrap_or_default();
-        let default_id = resolve_default_route_id(rt, user_id, &rows).await;
-        let row = rt
+        let rows = match load_user_route_rows(rt, user_id).await {
+            Ok(rows) => rows,
+            Err(e) => return AppResponse::error(500, e),
+        };
+        let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+            Ok(id) => id,
+            Err(e) => return AppResponse::error(500, e),
+        };
+        let row = match rt
             .db_first(
                 "SELECT * FROM routes WHERE id = ? AND user_id = ?",
                 &[SqlVal::from(new_id.as_str()), SqlVal::from(user_id)],
             )
             .await
-            .ok()
-            .flatten();
+        {
+            Ok(row) => row,
+            Err(e) => return AppResponse::error(500, e),
+        };
         let route_val = row
             .as_ref()
             .map(|r| format_user_route_summary(r, &default_id))
@@ -518,29 +569,41 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
     }
 
     if body.set_default == Some(true) {
-        let _ = rt
+        if let Err(e) = get_or_create_profile(rt, user_id).await {
+            return AppResponse::error(500, e);
+        }
+        if let Err(e) = rt
             .db_run(
                 "UPDATE athlete_profile SET default_route_id = ? WHERE user_id = ?",
                 &[SqlVal::from(id), SqlVal::from(user_id)],
             )
-            .await;
+            .await
+        {
+            return AppResponse::error(500, e);
+        }
     }
 
     get_route(rt, user_id, id).await
 }
 
 async fn set_default_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResponse {
+    if let Err(e) = get_or_create_profile(rt, user_id).await {
+        return AppResponse::error(500, e);
+    }
     let valid = if get_built_in_route_preset(id).is_some() {
         true
     } else {
-        rt.db_first(
-            "SELECT id FROM routes WHERE id = ? AND user_id = ?",
-            &[SqlVal::from(id), SqlVal::from(user_id)],
-        )
-        .await
-        .ok()
-        .flatten()
-        .is_some()
+        match rt
+            .db_first(
+                "SELECT id FROM routes WHERE id = ? AND user_id = ?",
+                &[SqlVal::from(id), SqlVal::from(user_id)],
+            )
+            .await
+        {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => return AppResponse::error(500, e),
+        }
     };
     if !valid {
         return AppResponse::error(404, "Route not found");
@@ -617,20 +680,28 @@ async fn import_gpx_route(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
 }
 
 async fn extract_from_ride(rt: &dyn Runtime, user_id: &str, ride_uuid: &str) -> AppResponse {
-    let Some(ride) = rt
+    let ride = match rt
         .db_first(
-            "SELECT name, r2_fit_key FROM rides WHERE ride_uuid = ? AND user_id = ?",
+            "SELECT name, r2_fit_key, fit_bytes FROM rides WHERE ride_uuid = ? AND user_id = ?",
             &[SqlVal::from(ride_uuid), SqlVal::from(user_id)],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Ride not found");
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return AppResponse::error(404, "Ride not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
-    let r2_key = row_str(&ride, "r2_fit_key");
-    let Some(raw) = rt.r2_get(&r2_key).await.ok().flatten() else {
+    if row_i64(&ride, "fit_bytes") <= 0 {
         return AppResponse::error(404, "FIT file missing from storage");
+    }
+    let r2_key = row_str(&ride, "r2_fit_key");
+    if r2_key.trim().is_empty() {
+        return AppResponse::error(404, "FIT file missing from storage");
+    }
+    let raw = match rt.r2_get(&r2_key).await {
+        Ok(Some(raw)) if !raw.is_empty() => raw,
+        Ok(_) => return AppResponse::error(404, "FIT file missing from storage"),
+        Err(e) => return AppResponse::error(500, e),
     };
     let fit_bytes = match unwrap_fit_zip_bytes_checked(&raw) {
         Ok(b) => b,
@@ -659,26 +730,19 @@ async fn delete_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResponse 
     if get_built_in_route_preset(id).is_some() {
         return AppResponse::error(400, "Built-in route presets cannot be deleted");
     }
-    let Some(row) = rt
+    let row = match rt
         .db_first(
             "SELECT r2_route_key FROM routes WHERE id = ? AND user_id = ?",
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return AppResponse::error(404, "Route not found");
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return AppResponse::error(404, "Route not found"),
+        Err(e) => return AppResponse::error(500, e),
     };
 
     let r2_key = row_str(&row, "r2_route_key");
-    let _ = rt.r2_delete(&r2_key).await;
-    let _ = rt
-        .db_run(
-            "UPDATE athlete_profile SET default_route_id = NULL WHERE user_id = ? AND default_route_id = ?",
-            &[SqlVal::from(user_id), SqlVal::from(id)],
-        )
-        .await;
     match rt
         .db_run(
             "DELETE FROM routes WHERE id = ? AND user_id = ?",
@@ -686,7 +750,24 @@ async fn delete_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResponse 
         )
         .await
     {
-        Ok(_) => AppResponse::json(200, &json!({ "ok": true })),
-        Err(e) => AppResponse::error(500, e),
+        Ok(meta) if meta.changes > 0 => {}
+        Ok(_) => return AppResponse::error(404, "Route not found"),
+        Err(e) => return AppResponse::error(500, e),
     }
+
+    if let Err(e) = rt
+        .db_run(
+            "UPDATE athlete_profile SET default_route_id = NULL WHERE user_id = ? AND default_route_id = ?",
+            &[SqlVal::from(user_id), SqlVal::from(id)],
+        )
+        .await
+    {
+        return AppResponse::error(500, e);
+    }
+    if !r2_key.trim().is_empty()
+        && let Err(e) = rt.r2_delete(&r2_key).await
+    {
+        return AppResponse::error(500, e);
+    }
+    AppResponse::json(200, &json!({ "ok": true }))
 }

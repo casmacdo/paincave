@@ -1,8 +1,36 @@
-use paincave_worker::auth::{AuthCreateError, create_user_with_hooks, parse_allowed_user_emails};
+use paincave_worker::auth::{
+    AuthCreateError, create_user_with_hooks, decrypt_provider_secret, encrypt_provider_secret,
+    parse_allowed_user_emails,
+};
 use paincave_worker::runtime::{HttpMethod, Runtime, SqlVal, pct_decode};
 use serde_json::json;
 
 use crate::common::{create_test_session, resp_text, resp_val, run_local};
+
+#[test]
+fn provider_secrets_use_user_and_provider_bound_v2_aad() {
+    run_local(|rt| async move {
+        rt.set_env(
+            "BETTER_AUTH_SECRET",
+            Some("plan7-provider-secret-0123456789"),
+        );
+        let encrypted =
+            encrypt_provider_secret(rt.as_ref(), "user-a", "garmin_personal", "personal-api-key")
+                .unwrap_or_else(|e| panic!("encrypt: {e}"));
+        assert!(encrypted.starts_with("enc:v2:"));
+        assert_eq!(
+            decrypt_provider_secret(rt.as_ref(), "user-a", "garmin_personal", &encrypted,)
+                .ok()
+                .as_deref(),
+            Some("personal-api-key")
+        );
+        assert!(
+            decrypt_provider_secret(rt.as_ref(), "user-b", "garmin_personal", &encrypted,).is_err()
+        );
+        assert!(decrypt_provider_secret(rt.as_ref(), "user-a", "strava", &encrypted,).is_err());
+        assert!(decrypt_provider_secret(rt.as_ref(), "user-a", "strava", "enc:v9:bad").is_err());
+    });
+}
 
 #[test]
 fn starts_google_oauth_and_removes_legacy_endpoints() {
@@ -133,6 +161,17 @@ fn provides_development_only_local_preview_sign_in() {
         assert_eq!(me_authed_val["authenticated"], json!(true));
         assert_eq!(me_authed_val["user"]["name"], json!("Local Preview"));
 
+        rt.set_env("APP_ENV", None);
+        let unset_local = rt
+            .req(
+                HttpMethod::Post,
+                "http://127.0.0.1:18787/api/auth/local-preview",
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(unset_local.status, 403);
+
         rt.set_env("APP_ENV", Some("production"));
         let production_local = rt
             .req(
@@ -199,7 +238,7 @@ fn accepts_google_session_and_approves_mcp_oauth() {
             .req(
                 HttpMethod::Get,
                 &format!(
-                    "https://paincave.test/oauth/authorize?client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&response_type=code&code_challenge=0123456789abcdefghijklmnopqrstuvwxyz&code_challenge_method=S256&state=xyz"
+                    "https://paincave.test/oauth/authorize?client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&response_type=code&code_challenge=0123456789abcdefghijklmnopqrstuvwxyzABCDEFG&code_challenge_method=S256&state=xyz"
                 ),
                 vec![("Cookie", &cookie)],
                 vec![],
@@ -217,7 +256,7 @@ fn accepts_google_session_and_approves_mcp_oauth() {
         assert!(!csrf_token.is_empty());
 
         let form_body = format!(
-            "client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=xyz&code_challenge=0123456789abcdefghijklmnopqrstuvwxyz&code_challenge_method=S256&scope=mcp%3Atools&csrf_token={}",
+            "client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=xyz&code_challenge=0123456789abcdefghijklmnopqrstuvwxyzABCDEFG&code_challenge_method=S256&scope=mcp%3Atools&csrf_token={}",
             paincave_worker::runtime::pct_encode(&csrf_token),
         );
         let unauth_post = rt
@@ -289,7 +328,7 @@ fn accepts_google_session_and_approves_mcp_oauth() {
                     ("Content-Type", "application/x-www-form-urlencoded"),
                 ],
                 format!(
-                    "client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=xyz&code_challenge=0123456789abcdefghijklmnopqrstuvwxyz&code_challenge_method=S256&scope=mcp%3Atools"
+                    "client_id={client_id}&redirect_uri=https%3A%2F%2Fclient.example%2Fcb&state=xyz&code_challenge=0123456789abcdefghijklmnopqrstuvwxyzABCDEFG&code_challenge_method=S256&scope=mcp%3Atools"
                 )
                 .into_bytes(),
             )

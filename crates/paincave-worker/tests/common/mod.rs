@@ -71,6 +71,10 @@ impl TestRuntime {
                 "0008",
                 include_str!("../../migrations/0008_audit_hardening.sql"),
             ),
+            (
+                "0009",
+                include_str!("../../migrations/0009_drop_redundant_indexes.sql"),
+            ),
         ] {
             conn.execute_batch(sql)
                 .map_err(|e| format!("migration {idx} failed: {e}"))?;

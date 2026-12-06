@@ -25,6 +25,7 @@ pub async fn handle_strava_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResp
         (HttpMethod::Get, "/api/strava/status") => strava_status(rt, req).await,
         (HttpMethod::Get, "/api/strava/connect") => strava_connect(rt, req).await,
         (HttpMethod::Get, "/api/strava/callback") => strava_callback(rt, req).await,
+        (HttpMethod::Delete, "/api/strava/disconnect") => strava_disconnect(rt, req).await,
         (HttpMethod::Post, p) if p.starts_with("/api/strava/retry/") => {
             let uuid = p.strip_prefix("/api/strava/retry/").unwrap_or("");
             strava_retry(rt, req, &pct_decode(uuid)).await
@@ -74,7 +75,7 @@ async fn strava_status(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
 }
 
 async fn strava_connect(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
-    let auth = match require_bridge_or_ui_auth(rt, req).await {
+    let auth = match require_ui_auth(rt, req).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -136,12 +137,29 @@ fn with_cleared_strava_state_cookie(
     let is_https = is_https_request(rt, req);
     resp.append_header(
         "Set-Cookie",
-        clear_cookie_header(STRAVA_STATE_COOKIE_HTTPS, true),
+        clear_cookie_header(STRAVA_STATE_COOKIE_HTTPS, "/api/strava/callback", true),
     )
     .append_header(
         "Set-Cookie",
-        clear_cookie_header(STRAVA_STATE_COOKIE_HTTP, is_https),
+        clear_cookie_header(STRAVA_STATE_COOKIE_HTTP, "/api/strava/callback", is_https),
     )
+}
+
+async fn strava_disconnect(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
+    let auth = match require_ui_auth(rt, req).await {
+        Ok(a) => a,
+        Err(resp) => return resp,
+    };
+    match rt
+        .db_run(
+            "DELETE FROM provider_connections WHERE user_id = ? AND provider = 'strava'",
+            &[SqlVal::from(auth.user_id)],
+        )
+        .await
+    {
+        Ok(_) => AppResponse::json(200, &json!({ "ok": true, "connected": false })),
+        Err(e) => AppResponse::error(500, e),
+    }
 }
 
 async fn strava_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {

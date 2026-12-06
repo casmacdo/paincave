@@ -1,12 +1,15 @@
 //! Athlete profile, dated thresholds, coaching notes, training blocks, and PMC persistence.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::auth::ensure_athlete_profile;
 use crate::runtime::{
-    Runtime, SqlRow, SqlVal, iso_week_bounds, local_day, now_iso_utc, parse_json_or, row_bool,
-    row_f64, row_i64, row_opt_f64, row_opt_i64, row_opt_str, row_str, shift_day, today_utc_day,
+    Runtime, SqlRow, SqlVal, is_valid_day, iso_week_bounds, local_day, now_iso_utc, parse_json_or,
+    row_bool, row_f64, row_i64, row_opt_f64, row_opt_i64, row_opt_str, row_str, shift_day,
+    today_utc_day,
 };
 use paincave_core::physiology::{DailyPmcOptions, DailyPmcPoint, DailyTssInput, compute_daily_pmc};
 
@@ -314,37 +317,40 @@ pub async fn recompute_pmc_from_day(
         }),
     )?;
 
-    // Upsert points in batches of 200 (safe on D1 parameter limit) and prune days beyond end_day.
+    // Upsert 10 PMC rows per statement, with batches capped at 50 statements.
     let now = now_iso_utc(rt);
-    for chunk in points.chunks(200) {
-        let stmts: Vec<(String, Vec<SqlVal>)> = chunk
-            .iter()
-            .map(|p| {
-                (
-                    "INSERT INTO daily_pmc (user_id, day, total_tss, ctl, atl, tsb, ramp_rate_7d, updated_at)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                     ON CONFLICT(user_id, day) DO UPDATE SET
-                       total_tss = excluded.total_tss,
-                       ctl = excluded.ctl,
-                       atl = excluded.atl,
-                       tsb = excluded.tsb,
-                       ramp_rate_7d = excluded.ramp_rate_7d,
-                       updated_at = excluded.updated_at"
-                        .to_owned(),
-                    vec![
-                        SqlVal::from(user_id),
-                        SqlVal::from(p.day.as_str()),
-                        SqlVal::from(p.total_tss),
-                        SqlVal::from(p.ctl),
-                        SqlVal::from(p.atl),
-                        SqlVal::from(p.tsb),
-                        SqlVal::from(p.ramp_rate_7d),
-                        SqlVal::from(now.as_str()),
-                    ],
-                )
-            })
-            .collect();
-        rt.db_batch(stmts).await?;
+    let mut stmts: Vec<(String, Vec<SqlVal>)> = Vec::new();
+    for chunk in points.chunks(10) {
+        let value_groups = (0..chunk.len())
+            .map(|_| "(?, ?, ?, ?, ?, ?, ?, ?)")
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "INSERT INTO daily_pmc (user_id, day, total_tss, ctl, atl, tsb, ramp_rate_7d, updated_at)
+             VALUES {value_groups}
+             ON CONFLICT(user_id, day) DO UPDATE SET
+               total_tss = excluded.total_tss,
+               ctl = excluded.ctl,
+               atl = excluded.atl,
+               tsb = excluded.tsb,
+               ramp_rate_7d = excluded.ramp_rate_7d,
+               updated_at = excluded.updated_at"
+        );
+        let mut params = Vec::with_capacity(chunk.len() * 8);
+        for p in chunk {
+            params.push(SqlVal::from(user_id));
+            params.push(SqlVal::from(p.day.as_str()));
+            params.push(SqlVal::from(p.total_tss));
+            params.push(SqlVal::from(p.ctl));
+            params.push(SqlVal::from(p.atl));
+            params.push(SqlVal::from(p.tsb));
+            params.push(SqlVal::from(p.ramp_rate_7d));
+            params.push(SqlVal::from(now.as_str()));
+        }
+        stmts.push((sql, params));
+    }
+    for chunk in stmts.chunks(50) {
+        rt.db_batch(chunk.to_vec()).await?;
     }
 
     rt.db_run(
@@ -364,43 +370,119 @@ pub async fn project_pmc_with_planned_sessions(
 ) -> Result<Vec<DailyPmcPoint>, String> {
     let today = athlete_local_today(rt, user_id).await;
     let max_end_day = shift_day(&today, 365).unwrap_or_else(|| today.clone());
-    let end_day = if target_end_day < today.as_str() {
-        today.as_str()
+    let end_day = if !is_valid_day(target_end_day) {
+        today.clone()
     } else if target_end_day > max_end_day.as_str() {
-        max_end_day.as_str()
+        max_end_day
     } else {
-        target_end_day
+        target_end_day.to_owned()
     };
 
-    let baseline = rt
-        .db_first(
-            "SELECT day, ctl, atl FROM daily_pmc WHERE user_id = ? AND day <= ? ORDER BY day DESC LIMIT 1",
-            &[SqlVal::from(user_id), SqlVal::from(today.as_str())],
-        )
-        .await?;
-
-    let (init_ctl, init_atl, start_day) = match baseline {
-        Some(ref r) => {
-            let bday = row_str(r, "day");
-            let next_d = shift_day(&bday, 1).unwrap_or_else(|| today.clone());
-            (row_f64(r, "ctl"), row_f64(r, "atl"), next_d)
-        }
-        None => (0.0, 0.0, today.clone()),
-    };
-
-    if start_day.as_str() > end_day {
-        // Already computed through end_day; return matching slice from daily_pmc
+    if end_day.as_str() < today.as_str() {
         let rows = rt
             .db_all(
                 "SELECT day, total_tss, ctl, atl, tsb, ramp_rate_7d
                  FROM daily_pmc
-                 WHERE user_id = ? AND day >= ? AND day <= ?
+                 WHERE user_id = ? AND day <= ?
                  ORDER BY day ASC",
-                &[
-                    SqlVal::from(user_id),
-                    SqlVal::from(end_day),
-                    SqlVal::from(end_day),
-                ],
+                &[SqlVal::from(user_id), SqlVal::from(end_day.as_str())],
+            )
+            .await?;
+        return Ok(rows
+            .iter()
+            .map(|r| DailyPmcPoint {
+                day: row_str(r, "day"),
+                total_tss: row_f64(r, "total_tss"),
+                ctl: row_f64(r, "ctl"),
+                atl: row_f64(r, "atl"),
+                tsb: row_f64(r, "tsb"),
+                ramp_rate_7d: row_f64(r, "ramp_rate_7d"),
+            })
+            .collect());
+    }
+
+    let today_actual = rt
+        .db_first(
+            "SELECT day, total_tss, ctl, atl FROM daily_pmc
+             WHERE user_id = ? AND day = ?",
+            &[SqlVal::from(user_id), SqlVal::from(today.as_str())],
+        )
+        .await?;
+    let today_actual_tss = today_actual
+        .as_ref()
+        .map(|r| row_f64(r, "total_tss"))
+        .unwrap_or(0.0);
+
+    let yesterday = shift_day(&today, -1).unwrap_or_else(|| today.clone());
+    let planned_today_row = rt
+        .db_first(
+            "SELECT COUNT(*) AS planned_count,
+                    COALESCE(SUM(w.predicted_tss), 0) AS planned_tss
+             FROM planned_sessions ps
+             INNER JOIN workouts w ON w.id = ps.workout_id
+             WHERE ps.user_id = ?
+               AND ps.status = 'planned'
+               AND ps.scheduled_date = ?",
+            &[SqlVal::from(user_id), SqlVal::from(today.as_str())],
+        )
+        .await?;
+    let planned_today_count = planned_today_row
+        .as_ref()
+        .map(|r| row_i64(r, "planned_count"))
+        .unwrap_or(0);
+    let remaining_work_today = planned_today_count > 0;
+
+    let (init_ctl, init_atl, start_day) = if remaining_work_today {
+        let yesterday_baseline = rt
+            .db_first(
+                "SELECT day, ctl, atl FROM daily_pmc
+                 WHERE user_id = ? AND day = ?",
+                &[SqlVal::from(user_id), SqlVal::from(yesterday.as_str())],
+            )
+            .await?;
+        let yesterday_or_prior = match yesterday_baseline {
+            Some(r) => Some(r),
+            None => {
+                rt.db_first(
+                    "SELECT day, ctl, atl FROM daily_pmc
+                     WHERE user_id = ? AND day <= ?
+                     ORDER BY day DESC LIMIT 1",
+                    &[SqlVal::from(user_id), SqlVal::from(yesterday.as_str())],
+                )
+                .await?
+            }
+        };
+        match yesterday_or_prior {
+            Some(r) => (row_f64(&r, "ctl"), row_f64(&r, "atl"), today.clone()),
+            None => (0.0, 0.0, today.clone()),
+        }
+    } else {
+        let baseline = rt
+            .db_first(
+                "SELECT day, ctl, atl FROM daily_pmc
+                 WHERE user_id = ? AND day <= ?
+                 ORDER BY day DESC LIMIT 1",
+                &[SqlVal::from(user_id), SqlVal::from(today.as_str())],
+            )
+            .await?;
+        match baseline {
+            Some(r) => {
+                let bday = row_str(&r, "day");
+                let next_day = shift_day(&bday, 1).unwrap_or_else(|| today.clone());
+                (row_f64(&r, "ctl"), row_f64(&r, "atl"), next_day)
+            }
+            None => (0.0, 0.0, today.clone()),
+        }
+    };
+
+    if start_day.as_str() > end_day.as_str() {
+        let rows = rt
+            .db_all(
+                "SELECT day, total_tss, ctl, atl, tsb, ramp_rate_7d
+                 FROM daily_pmc
+                 WHERE user_id = ? AND day = ?
+                 ORDER BY day ASC",
+                &[SqlVal::from(user_id), SqlVal::from(end_day.as_str())],
             )
             .await?;
         return Ok(rows
@@ -443,17 +525,23 @@ pub async fn project_pmc_with_planned_sessions(
             &[
                 SqlVal::from(user_id),
                 SqlVal::from(start_day.as_str()),
-                SqlVal::from(end_day),
+                SqlVal::from(end_day.as_str()),
             ],
         )
         .await?;
 
-    let inputs: Vec<DailyTssInput> = planned_rows
-        .iter()
-        .map(|r| DailyTssInput {
-            day: row_str(r, "day"),
-            total_tss: row_f64(r, "planned_tss"),
-        })
+    let mut tss_by_day: BTreeMap<String, f64> = BTreeMap::new();
+    for r in &planned_rows {
+        let day = row_str(r, "day");
+        let planned_tss = row_f64(r, "planned_tss");
+        *tss_by_day.entry(day).or_insert(0.0) += planned_tss.max(0.0);
+    }
+    if start_day.as_str() <= today.as_str() && end_day.as_str() >= today.as_str() {
+        *tss_by_day.entry(today.clone()).or_insert(0.0) += today_actual_tss.max(0.0);
+    }
+    let inputs: Vec<DailyTssInput> = tss_by_day
+        .into_iter()
+        .map(|(day, total_tss)| DailyTssInput { day, total_tss })
         .collect();
 
     compute_daily_pmc(

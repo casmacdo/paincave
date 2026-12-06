@@ -5,14 +5,17 @@ use serde_json::{Map, Value, json};
 use crate::mcp::error::ToolError;
 use crate::mcp::read_tools::{McpToolSpec, arg_opt_bool, arg_opt_f64, arg_opt_i64, arg_opt_str};
 use crate::runtime::{
-    Runtime, SqlVal, is_valid_day, now_iso_utc, row_bool, row_f64, row_opt_i64, row_opt_str,
-    row_str,
+    Runtime, SqlVal, is_valid_day, now_iso_utc, row_bool, row_f64, row_opt_f64, row_opt_i64,
+    row_opt_str, row_str, shift_day,
 };
-use crate::services::pmc_store::{format_block_row, project_pmc_with_planned_sessions};
+use crate::services::pmc_store::{
+    format_block_row, project_pmc_with_planned_sessions, recompute_pmc_from_day,
+};
 use crate::services::workouts_service::{
     ScheduleExclusion, check_schedule_warnings_excluding, create_workout_record,
     prepare_and_validate_workout, update_workout_record,
 };
+use paincave_core::physiology::{DailyPmcOptions, DailyPmcPoint, DailyTssInput, compute_daily_pmc};
 
 /// Per-type variants mirror the `#[serde(deny_unknown_fields)]` cycling step structs.
 fn cycling_atomic_step_schemas() -> Vec<Value> {
@@ -407,9 +410,9 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                     "type": "object",
                     "required": ["category", "content"],
                     "properties": {
-                        "category": { "type": "string" },
-                        "sport": { "type": "string" },
-                        "content": { "type": "string" }
+                        "category": { "type": "string", "enum": ["injury","preference","response","equipment","schedule","health","general"] },
+                        "sport": { "type": "string", "enum": ["cycling","running","strength","mobility","other"] },
+                        "content": { "type": "string", "maxLength": 1000 }
                     }
                 })
             },
@@ -423,9 +426,9 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                     "required": ["note_id"],
                     "properties": {
                         "note_id": { "type": "string" },
-                        "category": { "type": "string" },
-                        "sport": { "type": "string" },
-                        "content": { "type": "string" }
+                        "category": { "type": "string", "enum": ["injury","preference","response","equipment","schedule","health","general"] },
+                        "sport": { "type": ["string","null"] },
+                        "content": { "type": "string", "maxLength": 1000 }
                     }
                 })
             },
@@ -483,9 +486,9 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                     "type": "object",
                     "required": ["category", "content"],
                     "properties": {
-                        "category": { "type": "string" },
-                        "sport": { "type": "string" },
-                        "content": { "type": "string" }
+                        "category": { "type": "string", "enum": ["injury","preference","response","equipment","schedule","health","general"] },
+                        "sport": { "type": "string", "enum": ["cycling","running","strength","mobility","other"] },
+                        "content": { "type": "string", "maxLength": 1000 }
                     }
                 })
             },
@@ -512,15 +515,15 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                     "required": ["effective_from"],
                     "properties": {
                         "effective_from": { "type": "string" },
-                        "ftp_watts": { "type": "integer" },
-                        "threshold_pace_s_per_km": { "type": "number" },
-                        "lthr_bpm": { "type": "integer" },
-                        "hrmax_bpm": { "type": "integer" },
-                        "hrrest_bpm": { "type": "integer" },
-                        "cp_watts": { "type": "integer" },
-                        "w_prime_j": { "type": "integer" },
-                        "weight_kg": { "type": "number" },
-                        "notes": { "type": "string" }
+                        "ftp_watts": { "type": "integer", "minimum": 50, "maximum": 600 },
+                        "threshold_pace_s_per_km": { "type": "number", "minimum": 120, "maximum": 900 },
+                        "lthr_bpm": { "type": "integer", "minimum": 100, "maximum": 230 },
+                        "hrmax_bpm": { "type": "integer", "minimum": 120, "maximum": 240 },
+                        "hrrest_bpm": { "type": "integer", "minimum": 30, "maximum": 120 },
+                        "cp_watts": { "type": "integer", "minimum": 50, "maximum": 600 },
+                        "w_prime_j": { "type": "integer", "minimum": 1000, "maximum": 100000 },
+                        "weight_kg": { "type": "number", "minimum": 35, "maximum": 200 },
+                        "notes": { "type": "string", "maxLength": 500 }
                     }
                 })
             },
@@ -642,6 +645,115 @@ async fn tool_update_workout(
     }))
 }
 
+async fn project_pmc_virtual_schedule(
+    rt: &dyn Runtime,
+    user_id: &str,
+    target_end_day: &str,
+    scheduled_date: &str,
+    predicted_tss: f64,
+    replace_existing: bool,
+) -> Result<Option<DailyPmcPoint>, String> {
+    let projected = project_pmc_with_planned_sessions(rt, user_id, target_end_day).await?;
+    if projected.is_empty() {
+        return Ok(None);
+    }
+
+    let existing_tss = if replace_existing {
+        let row = rt
+            .db_first(
+                "SELECT COALESCE(SUM(w.predicted_tss), 0) AS existing_tss
+                 FROM planned_sessions ps
+                 INNER JOIN workouts w ON w.id = ps.workout_id
+                 WHERE ps.user_id = ?
+                   AND ps.scheduled_date = ?
+                   AND ps.status = 'planned'",
+                &[SqlVal::from(user_id), SqlVal::from(scheduled_date)],
+            )
+            .await?;
+        row.as_ref()
+            .map(|r| row_f64(r, "existing_tss"))
+            .unwrap_or(0.0)
+            .max(0.0)
+    } else {
+        0.0
+    };
+    let delta = if replace_existing {
+        predicted_tss.max(0.0) - existing_tss
+    } else {
+        predicted_tss.max(0.0)
+    };
+
+    let start_day = projected
+        .first()
+        .map(|p| p.day.as_str())
+        .unwrap_or(scheduled_date);
+    let end_day = projected
+        .last()
+        .map(|p| p.day.clone())
+        .unwrap_or_else(|| target_end_day.to_owned());
+
+    let prior = rt
+        .db_first(
+            "SELECT day, ctl, atl FROM daily_pmc
+             WHERE user_id = ? AND day < ?
+             ORDER BY day DESC LIMIT 1",
+            &[SqlVal::from(user_id), SqlVal::from(start_day)],
+        )
+        .await?;
+    let initial_ctl = prior.as_ref().map(|r| row_f64(r, "ctl")).unwrap_or(0.0);
+    let initial_atl = prior.as_ref().map(|r| row_f64(r, "atl")).unwrap_or(0.0);
+
+    let prior_window = if let Some(win_start) = shift_day(start_day, -7)
+        && let Some(win_end) = shift_day(start_day, -1)
+    {
+        rt.db_all(
+            "SELECT ctl FROM daily_pmc
+             WHERE user_id = ? AND day >= ? AND day <= ?
+             ORDER BY day ASC",
+            &[
+                SqlVal::from(user_id),
+                SqlVal::from(win_start),
+                SqlVal::from(win_end),
+            ],
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let inputs = projected
+        .iter()
+        .map(|point| DailyTssInput {
+            day: point.day.clone(),
+            total_tss: point.total_tss
+                + if point.day == scheduled_date {
+                    delta
+                } else {
+                    0.0
+                },
+        })
+        .collect::<Vec<_>>();
+
+    let recomputed = compute_daily_pmc(
+        &inputs,
+        Some(DailyPmcOptions {
+            start_day: Some(start_day.to_owned()),
+            end_day: Some(end_day),
+            initial_ctl: Some(initial_ctl),
+            initial_atl: Some(initial_atl),
+            prior_ctl_window: Some(
+                prior_window
+                    .iter()
+                    .map(|r| row_f64(r, "ctl"))
+                    .collect::<Vec<_>>(),
+            ),
+        }),
+    )?;
+    Ok(recomputed
+        .into_iter()
+        .find(|point| point.day == scheduled_date))
+}
+
 async fn tool_schedule_workout(
     rt: &dyn Runtime,
     user_id: &str,
@@ -687,8 +799,18 @@ async fn tool_schedule_workout(
         check_schedule_warnings_excluding(rt, user_id, &scheduled_date, &workout, exclusion)
             .await?;
     if dry_run {
-        let projected = project_pmc_with_planned_sessions(rt, user_id, &scheduled_date).await?;
-        let projected_on_date = projected.into_iter().find(|p| p.day == scheduled_date);
+        let predicted_tss = row_opt_f64(&workout, "predicted_tss")
+            .unwrap_or(0.0)
+            .max(0.0);
+        let projected_on_date = project_pmc_virtual_schedule(
+            rt,
+            user_id,
+            &scheduled_date,
+            &scheduled_date,
+            predicted_tss,
+            replace,
+        )
+        .await?;
         return Ok(json!({
             "dry_run": true,
             "scheduled": false,
@@ -932,6 +1054,9 @@ async fn tool_update_activity_metadata(
         ],
     )
     .await?;
+    if args.contains_key("tss_override") {
+        recompute_pmc_from_day(rt, user_id, &row_str(&existing, "ride_day")).await?;
+    }
 
     Ok(json!({
         "updated": true,
@@ -1295,9 +1420,56 @@ async fn tool_update_note(
         .await?
         .ok_or_else(|| ToolError::not_found(format!("Note not found: {note_id}")))?;
 
-    let category = arg_opt_str(args, "category").unwrap_or_else(|| row_str(&existing, "category"));
-    let sport = arg_opt_str(args, "sport").or_else(|| row_opt_str(&existing, "sport"));
-    let content = arg_opt_str(args, "content").unwrap_or_else(|| row_str(&existing, "content"));
+    let category = match args.get("category") {
+        Some(Value::String(category)) => {
+            let category = category.trim();
+            if !matches!(
+                category,
+                "injury"
+                    | "preference"
+                    | "response"
+                    | "equipment"
+                    | "schedule"
+                    | "health"
+                    | "general"
+            ) {
+                return Err(ToolError::invalid("Invalid category"));
+            }
+            category.to_owned()
+        }
+        Some(Value::Null) | None => row_str(&existing, "category"),
+        Some(_) => return Err(ToolError::invalid("category must be a string")),
+    };
+    let sport = match args.get("sport") {
+        Some(Value::String(sport)) => {
+            let sport = sport.trim();
+            if sport.is_empty() {
+                None
+            } else if matches!(
+                sport,
+                "cycling" | "running" | "strength" | "mobility" | "other"
+            ) {
+                Some(sport.to_owned())
+            } else {
+                return Err(ToolError::invalid("Invalid sport tag"));
+            }
+        }
+        Some(Value::Null) => None,
+        Some(_) => return Err(ToolError::invalid("sport must be a string or null")),
+        None => row_opt_str(&existing, "sport"),
+    };
+    let content = match args.get("content") {
+        Some(Value::String(content)) => {
+            if content.chars().count() > 1000 {
+                return Err(ToolError::invalid(
+                    "Note content max length is 1000 characters",
+                ));
+            }
+            content.to_owned()
+        }
+        Some(Value::Null) | None => row_str(&existing, "content"),
+        Some(_) => return Err(ToolError::invalid("content must be a string")),
+    };
     let now = now_iso_utc(rt);
 
     rt.db_run(
@@ -1377,6 +1549,69 @@ async fn tool_log_threshold_update(
     let w_prime_j = arg_opt_i64(args, "w_prime_j")?;
     let weight_kg = arg_opt_f64(args, "weight_kg")?;
     let notes = arg_opt_str(args, "notes");
+
+    if ftp_watts.is_none()
+        && threshold_pace.is_none()
+        && lthr_bpm.is_none()
+        && hrmax_bpm.is_none()
+        && hrrest_bpm.is_none()
+        && cp_watts.is_none()
+        && w_prime_j.is_none()
+        && weight_kg.is_none()
+    {
+        return Err(ToolError::invalid(
+            "At least one threshold metric is required",
+        ));
+    }
+    if let Some(v) = ftp_watts
+        && !(50..=600).contains(&v)
+    {
+        return Err(ToolError::invalid("ftp_watts must be between 50 and 600"));
+    }
+    if let Some(v) = threshold_pace
+        && (!v.is_finite() || !(120.0..=900.0).contains(&v))
+    {
+        return Err(ToolError::invalid(
+            "threshold_pace_s_per_km must be between 120 and 900",
+        ));
+    }
+    if let Some(v) = lthr_bpm
+        && !(100..=230).contains(&v)
+    {
+        return Err(ToolError::invalid("lthr_bpm must be between 100 and 230"));
+    }
+    if let Some(v) = hrmax_bpm
+        && !(120..=240).contains(&v)
+    {
+        return Err(ToolError::invalid("hrmax_bpm must be between 120 and 240"));
+    }
+    if let Some(v) = hrrest_bpm
+        && !(30..=120).contains(&v)
+    {
+        return Err(ToolError::invalid("hrrest_bpm must be between 30 and 120"));
+    }
+    if let Some(v) = cp_watts
+        && !(50..=600).contains(&v)
+    {
+        return Err(ToolError::invalid("cp_watts must be between 50 and 600"));
+    }
+    if let Some(v) = w_prime_j
+        && !(1000..=100000).contains(&v)
+    {
+        return Err(ToolError::invalid(
+            "w_prime_j must be between 1000 and 100000",
+        ));
+    }
+    if let Some(v) = weight_kg
+        && (!v.is_finite() || !(35.0..=200.0).contains(&v))
+    {
+        return Err(ToolError::invalid("weight_kg must be between 35 and 200"));
+    }
+    if let Some(ref notes) = notes
+        && notes.chars().count() > 500
+    {
+        return Err(ToolError::invalid("notes must be at most 500 characters"));
+    }
 
     let id = paincave_core::crypto::generate_uuid_v4();
     let now = now_iso_utc(rt);

@@ -405,12 +405,7 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                         legacy_elevation_m = Some(to_fixed_dp(f64::from(val) / 5.0 - 500.0, 1));
                     }
                     (78, 4) if val != u32::MAX => {
-                        if let Some(raw) = read_sint32(fit_bytes, field_offset, def.little_endian)
-                            && raw != i32::MAX
-                        {
-                            enhanced_elevation_m =
-                                Some(to_fixed_dp(f64::from(raw) / 5.0 - 500.0, 1));
-                        }
+                        enhanced_elevation_m = Some(to_fixed_dp(f64::from(val) / 5.0 - 500.0, 1));
                     }
                     (3, 1) if val != 0xff => hr = Some(val as u8),
                     (4, 1) if val != 0xff => cadence = Some(val as u8),
@@ -543,7 +538,7 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         .enumerate()
         .map(|(idx, r)| TelemetrySample {
             t_s: match (r.ts, first_ts) {
-                (Some(t), Some(ft)) => t.saturating_sub(ft),
+                (Some(t), Some(ft)) => t.checked_sub(ft).unwrap_or(idx as u32),
                 _ => idx as u32,
             },
             watts: r.watts,
@@ -761,5 +756,47 @@ mod tests {
             Err(e) => panic!("null island record should parse: {e}"),
         };
         assert!(!parsed.has_gps);
+    }
+
+    #[test]
+    fn enhanced_altitude_field_78_round_trips_unsigned_scale() {
+        let mut fit = vec![14, 0x10, 0, 0, 0, 0, 0, 0, b'.', b'F', b'I', b'T', 0, 0];
+        fit.extend_from_slice(&[0x40, 0, 0, 20, 0, 2, 78, 4, 0x86, 2, 2, 0x84, 0x00]);
+        fit.extend_from_slice(&3000u32.to_le_bytes());
+        fit.extend_from_slice(&2000u16.to_le_bytes());
+        let data_len = (fit.len() - 14) as u32;
+        fit[4..8].copy_from_slice(&data_len.to_le_bytes());
+
+        let parsed = match parse_fit_records(&fit) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("field 78 FIT record should parse: {error}"),
+        };
+        assert_eq!(parsed.samples.len(), 1);
+        assert_eq!(parsed.samples[0].elevation_m, Some(100.0));
+    }
+
+    #[test]
+    fn record_timestamp_before_first_ts_does_not_clamp_to_zero() {
+        let mut fit = vec![14, 0x10, 0, 0, 0, 0, 0, 0, b'.', b'F', b'I', b'T', 0, 0];
+        fit.extend_from_slice(&[0x40, 0, 0, 20, 0, 1, 253, 4, 0x86]);
+        for ts in [100u32, 90, 110] {
+            fit.push(0x00);
+            fit.extend_from_slice(&ts.to_le_bytes());
+        }
+        let data_len = (fit.len() - 14) as u32;
+        fit[4..8].copy_from_slice(&data_len.to_le_bytes());
+
+        let parsed = match parse_fit_records(&fit) {
+            Ok(parsed) => parsed,
+            Err(error) => panic!("timestamp FIT record should parse: {error}"),
+        };
+        assert_eq!(
+            parsed
+                .samples
+                .iter()
+                .map(|sample| sample.t_s)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 10]
+        );
     }
 }

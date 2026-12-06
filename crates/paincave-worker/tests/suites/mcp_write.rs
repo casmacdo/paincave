@@ -281,6 +281,32 @@ fn oauth21_pkce_dcr_consent_and_refresh_token_rotation() {
             .await;
         assert_eq!(bad_redir.status, 400);
 
+        let bad_challenge = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&code_challenge=short&code_challenge_method=S256",
+                    pct_encode(redirect_uri)
+                ),
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(bad_challenge.status, 400);
+
+        let bad_scope = rt
+            .req(
+                HttpMethod::Get,
+                &format!(
+                    "https://paincave.test/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri={}&code_challenge={challenge}&code_challenge_method=S256&scope=admin",
+                    pct_encode(redirect_uri)
+                ),
+                vec![],
+                vec![],
+            )
+            .await;
+        assert_eq!(bad_scope.status, 400);
+
         let cookie =
             create_test_session(&rt, "MCP Owner", "mcp-owner@example.com", true, true).await;
         let authz_get = rt
@@ -363,6 +389,21 @@ fn oauth21_pkce_dcr_consent_and_refresh_token_rotation() {
             )
             .await;
         assert_eq!(bad_token.status, 400);
+        assert_eq!(resp_val(&bad_token)["error"], json!("invalid_request"));
+
+        let unsupported = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/oauth/token",
+                vec![("Content-Type", "application/x-www-form-urlencoded")],
+                b"grant_type=client_credentials".to_vec(),
+            )
+            .await;
+        assert_eq!(unsupported.status, 400);
+        assert_eq!(
+            resp_val(&unsupported)["error"],
+            json!("unsupported_grant_type")
+        );
 
         let tok_body = format!(
             "grant_type=authorization_code&code={auth_code}&redirect_uri={}&client_id={client_id}&code_verifier={verifier}",
@@ -392,6 +433,7 @@ fn oauth21_pkce_dcr_consent_and_refresh_token_rotation() {
             )
             .await;
         assert_eq!(replay.status, 400);
+        assert_eq!(resp_val(&replay)["error"], json!("invalid_grant"));
 
         let mcp1 = mcp_call(&rt, &access_1, "get_athlete_context", json!({})).await;
         assert_eq!(mcp1["isError"], json!(false));
@@ -423,6 +465,28 @@ fn oauth21_pkce_dcr_consent_and_refresh_token_rotation() {
 
         let mcp2 = mcp_call(&rt, &access_2, "get_athlete_context", json!({})).await;
         assert_eq!(mcp2["isError"], json!(false));
+
+        let refresh_replay = rt
+            .req(
+                HttpMethod::Post,
+                "https://paincave.test/oauth/token",
+                vec![("Content-Type", "application/x-www-form-urlencoded")],
+                format!("grant_type=refresh_token&refresh_token={refresh_1}&client_id={client_id}")
+                    .into_bytes(),
+            )
+            .await;
+        assert_eq!(refresh_replay.status, 400);
+        assert_eq!(resp_val(&refresh_replay)["error"], json!("invalid_grant"));
+
+        let rotated_after_replay = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/mcp",
+                vec![("Authorization", &format!("Bearer {access_2}"))],
+                &json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }),
+            )
+            .await;
+        assert_eq!(rotated_after_replay.status, 401);
     });
 }
 

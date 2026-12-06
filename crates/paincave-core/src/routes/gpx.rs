@@ -128,6 +128,7 @@ pub fn analyze_route_points(
             || !pt.elevation_m.is_finite()
             || !(-90.0..=90.0).contains(&pt.lat_deg)
             || !(-180.0..=180.0).contains(&pt.lon_deg)
+            || (pt.lat_deg == 0.0 && pt.lon_deg == 0.0)
             || !(-500.0..=9000.0).contains(&pt.elevation_m)
         {
             continue;
@@ -230,13 +231,32 @@ fn strip_gpx_fallback_name(fallback: &str) -> String {
     out.trim().to_string()
 }
 
+fn tag_start_at_ci(bytes: &[u8], i: usize, tag: &[u8]) -> bool {
+    let start = i.saturating_add(1);
+    let end = start.saturating_add(tag.len());
+    if i >= bytes.len() || bytes[i] != b'<' || end > bytes.len() {
+        return false;
+    }
+    if bytes[start..end].eq_ignore_ascii_case(tag) {
+        end < bytes.len() && matches!(bytes[end], b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')
+    } else {
+        false
+    }
+}
+
+fn is_gpx_point_open_at_ci(bytes: &[u8], i: usize) -> bool {
+    tag_start_at_ci(bytes, i, b"trkpt") || tag_start_at_ci(bytes, i, b"rtept")
+}
+
 fn find_closing_tag_ci(haystack: &str, from: usize, tag_lower: &str) -> Option<(usize, usize)> {
     let bytes = haystack.as_bytes();
     let tag_bytes = tag_lower.as_bytes();
     let mut i = from;
-    while i + 2 + tag_bytes.len() < bytes.len() {
+    while i < bytes.len() {
         if bytes[i] == b'<'
+            && i + 1 < bytes.len()
             && bytes[i + 1] == b'/'
+            && i + 2 + tag_bytes.len() <= bytes.len()
             && bytes[i + 2..i + 2 + tag_bytes.len()].eq_ignore_ascii_case(tag_bytes)
         {
             let mut j = i + 2 + tag_bytes.len();
@@ -246,6 +266,9 @@ fn find_closing_tag_ci(haystack: &str, from: usize, tag_lower: &str) -> Option<(
             if j < bytes.len() && bytes[j] == b'>' {
                 return Some((i, j + 1));
             }
+        }
+        if is_gpx_point_open_at_ci(bytes, i) {
+            return None;
         }
         i += 1;
     }
@@ -278,8 +301,6 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
 
     let mut raw_points: Vec<RoutePoint> = Vec::new();
     let mut search_from = 0usize;
-    let mut missing_trkpt_close = false;
-    let mut missing_rtept_close = false;
 
     while let Some(caps) = RE_GPX_OPEN_PT.captures_at(gpx_xml, search_from) {
         let Some(full_match) = caps.get(0) else {
@@ -292,22 +313,16 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
         let is_trkpt = raw_tag.eq_ignore_ascii_case("trkpt");
         let raw_attrs = caps.get(2).map_or("", |m| m.as_str());
 
-        let (attr_str, inner, next_pos) = if let Some(stripped) = raw_attrs.strip_suffix('/') {
+        let trimmed_attrs = raw_attrs.trim_end();
+        let (attr_str, inner, next_pos) = if let Some(stripped) = trimmed_attrs.strip_suffix('/') {
             (stripped, "", full_match.end())
         } else {
-            let missing_flag = if is_trkpt {
-                &mut missing_trkpt_close
-            } else {
-                &mut missing_rtept_close
-            };
             let tag_lower = if is_trkpt { "trkpt" } else { "rtept" };
-            if !*missing_flag
-                && let Some((c_start, c_end)) =
-                    find_closing_tag_ci(gpx_xml, full_match.end(), tag_lower)
+            if let Some((c_start, c_end)) =
+                find_closing_tag_ci(gpx_xml, full_match.end(), tag_lower)
             {
                 (raw_attrs, &gpx_xml[full_match.end()..c_start], c_end)
             } else {
-                *missing_flag = true;
                 search_from = full_match.end();
                 continue;
             }
@@ -386,6 +401,9 @@ pub fn extract_route_from_samples(
         if let (Some(lat), Some(lon)) = (s.lat_deg, s.lon_deg)
             && lat.is_finite()
             && lon.is_finite()
+            && (-90.0..=90.0).contains(&lat)
+            && (-180.0..=180.0).contains(&lon)
+            && !(lat == 0.0 && lon == 0.0)
         {
             raw_points.push(RoutePoint {
                 lat_deg: lat,
@@ -695,5 +713,68 @@ mod tests {
         malformed.push_str("</trkseg></trk></gpx>");
         assert!(parse_gpx_route(&malformed, "unclosed.gpx").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn unclosed_track_or_route_point_does_not_poison_later_points() {
+        let track_gpx = r#"<gpx><trk><trkseg>
+            <trkpt lat="45.00" lon="-73.00"><ele>100</ele>
+            <trkpt lat="45.01" lon="-73.01"><ele>110</ele></trkpt>
+            <trkpt lat="45.02" lon="-73.02"><ele>120</ele></trkpt>
+        </trkseg></trk></gpx>"#;
+        let track = match parse_gpx_route(track_gpx, "track.gpx") {
+            Ok(route) => route,
+            Err(error) => panic!("later track points should parse: {error}"),
+        };
+        assert_eq!(track.points.len(), 2);
+
+        let route_gpx = r#"<gpx><rte>
+            <rtept lat="45.10" lon="-73.10"><ele>200</ele>
+            <rtept lat="45.11" lon="-73.11"><ele>210</ele></rtept>
+            <rtept lat="45.12" lon="-73.12"><ele>220</ele></rtept>
+        </rte></gpx>"#;
+        let route = match parse_gpx_route(route_gpx, "route.gpx") {
+            Ok(route) => route,
+            Err(error) => panic!("later route points should parse: {error}"),
+        };
+        assert_eq!(route.points.len(), 2);
+    }
+
+    #[test]
+    fn extract_route_filters_null_island_and_partial_gps_samples() {
+        let mk = |lat_deg: Option<f64>, lon_deg: Option<f64>| TelemetrySample {
+            t_s: 0,
+            watts: None,
+            hr_bpm: None,
+            cadence_rpm: None,
+            speed_kph: None,
+            target_watts: None,
+            step_index: None,
+            erg_bias_pct: None,
+            synthetic_route: false,
+            lat_deg,
+            lon_deg,
+            elevation_m: Some(100.0),
+            distance_m: None,
+            grade_pct: None,
+        };
+        let samples = vec![
+            mk(Some(0.0), Some(0.0)),
+            mk(Some(45.5), None),
+            mk(Some(45.5), Some(-73.5)),
+            mk(Some(45.51), Some(-73.51)),
+        ];
+
+        let route = match extract_route_from_samples(&samples, "Filtered Route") {
+            Ok(route) => route,
+            Err(error) => panic!("valid GPS should remain: {error}"),
+        };
+        assert_eq!(route.points.len(), 2);
+        assert!(
+            route
+                .points
+                .iter()
+                .all(|point| !(point.lat_deg == 0.0 && point.lon_deg == 0.0))
+        );
     }
 }

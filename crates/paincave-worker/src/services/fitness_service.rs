@@ -104,9 +104,15 @@ pub async fn get_fitness_overview(
     // Weekly rollups grouped by ISO Monday start date (newest week first)
     let ride_rows = rt
         .db_all(
-            "SELECT ride_day, duration_s, tss, work_kj, distance_m
+            "SELECT ride_day,
+                    COUNT(*) AS rides,
+                    COALESCE(SUM(duration_s), 0) AS duration_s,
+                    COALESCE(SUM(tss), 0) AS tss,
+                    COALESCE(SUM(work_kj), 0) AS work_kj,
+                    COALESCE(SUM(COALESCE(distance_m, 0)), 0) AS distance_m
              FROM rides
              WHERE user_id = ? AND ride_day >= ? AND ride_day <= ?
+             GROUP BY ride_day
              ORDER BY ride_day DESC",
             &[
                 SqlVal::from(user_id),
@@ -131,11 +137,11 @@ pub async fn get_fitness_overview(
             .map(|(m, _)| m)
             .unwrap_or_else(|| day.clone());
         let entry = by_week.entry(week_start).or_default();
-        entry.rides += 1;
+        entry.rides += row_i64(r, "rides");
         entry.duration_s += row_i64(r, "duration_s");
         entry.tss += row_f64(r, "tss");
         entry.work_kj += row_f64(r, "work_kj");
-        entry.distance_m += row_opt_f64(r, "distance_m").unwrap_or(0.0);
+        entry.distance_m += row_f64(r, "distance_m");
     }
     let weekly_rollups: Vec<Value> = by_week
         .into_iter()
@@ -156,7 +162,8 @@ pub async fn get_fitness_overview(
     let day_42 = shift_day(&today, -41).unwrap_or_else(|| today.clone());
     let day_90 = shift_day(&today, -89).unwrap_or_else(|| today.clone());
 
-    let (mmp_42_points, mmp_90_points) = fetch_mmp_curves(rt, user_id, &day_42, &day_90).await?;
+    let (mmp_42_points, mmp_90_points) =
+        fetch_mmp_curves(rt, user_id, &day_42, &day_90, &today).await?;
     let cp_estimate = estimate_critical_power(&mmp_42_points);
 
     Ok(json!({
@@ -174,46 +181,62 @@ async fn fetch_mmp_curves(
     user_id: &str,
     day_42: &str,
     day_90: &str,
+    today: &str,
 ) -> Result<(Vec<MmpPoint>, Vec<MmpPoint>), String> {
-    let rows = rt
-        .db_all(
-            "SELECT rp.duration_s,
-                    MAX(CASE WHEN r.ride_day >= ? THEN rp.watts END) AS watts_42,
-                    MAX(rp.watts) AS watts_90,
-                    MAX(CASE WHEN r.ride_day >= ? THEN rp.w_per_kg END) AS w_per_kg_42,
-                    MAX(rp.w_per_kg) AS w_per_kg_90
-             FROM ride_peaks rp
-             INNER JOIN rides r ON r.ride_uuid = rp.ride_uuid
-             WHERE r.user_id = ? AND r.ride_day >= ?
-             GROUP BY rp.duration_s
-             ORDER BY rp.duration_s ASC",
-            &[
-                SqlVal::from(day_42),
-                SqlVal::from(day_42),
-                SqlVal::from(user_id),
-                SqlVal::from(day_90),
-            ],
-        )
-        .await?;
+    async fn fetch_window(
+        rt: &dyn Runtime,
+        user_id: &str,
+        start_day: &str,
+        end_day: &str,
+    ) -> Result<Vec<MmpPoint>, String> {
+        let rows = rt
+            .db_all(
+                "WITH ranked AS (
+                   SELECT rp.duration_s,
+                          rp.watts,
+                          COALESCE(
+                            rp.w_per_kg,
+                            CASE
+                              WHEN r.weight_kg_snapshot IS NOT NULL
+                                   AND r.weight_kg_snapshot > 0
+                              THEN rp.watts / r.weight_kg_snapshot
+                              ELSE NULL
+                            END
+                          ) AS w_per_kg,
+                          ROW_NUMBER() OVER (
+                            PARTITION BY rp.duration_s
+                            ORDER BY rp.watts DESC, r.ride_day DESC, rp.ride_uuid DESC
+                          ) AS peak_rank
+                   FROM ride_peaks rp
+                   INNER JOIN rides r ON r.ride_uuid = rp.ride_uuid
+                   WHERE r.user_id = ?
+                     AND r.ride_day >= ?
+                     AND r.ride_day <= ?
+                 )
+                 SELECT duration_s, watts, w_per_kg
+                 FROM ranked
+                 WHERE peak_rank = 1 AND watts > 0
+                 ORDER BY duration_s ASC",
+                &[
+                    SqlVal::from(user_id),
+                    SqlVal::from(start_day),
+                    SqlVal::from(end_day),
+                ],
+            )
+            .await?;
 
-    let mut mmp_42 = Vec::new();
-    let mut mmp_90 = Vec::new();
-    for r in &rows {
-        if let Some(watts) = row_opt_i64(r, "watts_42").filter(|&w| w > 0) {
-            mmp_42.push(MmpPoint {
+        Ok(rows
+            .iter()
+            .map(|r| MmpPoint {
                 duration_s: row_i64(r, "duration_s").max(0) as u32,
-                watts: watts as u16,
-                w_per_kg: row_opt_f64(r, "w_per_kg_42"),
-            });
-        }
-        if let Some(watts) = row_opt_i64(r, "watts_90").filter(|&w| w > 0) {
-            mmp_90.push(MmpPoint {
-                duration_s: row_i64(r, "duration_s").max(0) as u32,
-                watts: watts as u16,
-                w_per_kg: row_opt_f64(r, "w_per_kg_90"),
-            });
-        }
+                watts: row_i64(r, "watts").clamp(0, u16::MAX as i64) as u16,
+                w_per_kg: row_opt_f64(r, "w_per_kg").map(|v| to_fixed_dp(v, 2)),
+            })
+            .collect())
     }
+
+    let mmp_42 = fetch_window(rt, user_id, day_42, today).await?;
+    let mmp_90 = fetch_window(rt, user_id, day_90, today).await?;
     Ok((mmp_42, mmp_90))
 }
 
@@ -285,7 +308,6 @@ fn mean_opt(vals: impl Iterator<Item = f64>, decimals: i32) -> Option<f64> {
 pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Result<Value, String> {
     let today = athlete_local_today(rt, user_id).await;
     let since_60d = shift_day(&today, -59).unwrap_or_else(|| today.clone());
-    let since_7d = shift_day(&today, -6).unwrap_or_else(|| today.clone());
 
     let raw_rows = rt
         .db_all(
@@ -295,10 +317,16 @@ pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Res
             &[
                 SqlVal::from(user_id),
                 SqlVal::from(since_60d),
-                SqlVal::from(today),
+                SqlVal::from(today.as_str()),
             ],
         )
         .await?;
+
+    Ok(compute_biometrics_baseline_from_slice(&raw_rows, &today))
+}
+
+fn compute_biometrics_baseline_from_slice(raw_rows: &[SqlRow], today: &str) -> Value {
+    let since_7d = shift_day(today, -6).unwrap_or_else(|| today.to_owned());
 
     let valid_rows: Vec<&SqlRow> = raw_rows
         .iter()
@@ -399,7 +427,7 @@ pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Res
         1,
     );
 
-    Ok(json!({
+    json!({
         "latest": latest,
         "biometrics_days_available": valid_rows.len(),
         "baseline_window_days": 60,
@@ -416,7 +444,7 @@ pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Res
         "sleep_hours_7d_avg": sleep_hours_7d_avg,
         "sleep_score_7d_avg": sleep_score_7d_avg,
         "body_battery_7d_avg": body_battery_7d_avg,
-    }))
+    })
 }
 
 /// Return daily biometrics rows over the last `days` alongside readiness summary.
@@ -437,7 +465,7 @@ pub async fn get_biometrics_history(
             &[
                 SqlVal::from(user_id),
                 SqlVal::from(since),
-                SqlVal::from(today),
+                SqlVal::from(today.as_str()),
             ],
         )
         .await?;
@@ -447,7 +475,11 @@ pub async fn get_biometrics_history(
         .filter(|r| has_any_biometric_value(r))
         .map(format_biometrics_row)
         .collect();
-    let mut summary = compute_biometrics_baseline(rt, user_id).await?;
+    let mut summary = if clamped_days >= 60 {
+        compute_biometrics_baseline_from_slice(&raw_rows, &today)
+    } else {
+        compute_biometrics_baseline(rt, user_id).await?
+    };
     if let Some(obj) = summary.as_object_mut() {
         obj.insert(
             "rows_returned".to_owned(),

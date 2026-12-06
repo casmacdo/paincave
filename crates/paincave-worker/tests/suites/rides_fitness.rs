@@ -1,5 +1,6 @@
 use paincave_worker::multipart::MultipartBuilder;
 use paincave_worker::runtime::{HttpMethod, Runtime, SqlVal, today_utc_day};
+use paincave_worker::services::fitness_service::get_fitness_overview;
 use serde_json::{Value, json};
 
 use crate::common::{TEST_BRIDGE_TOKEN, create_test_session, resp_val, run_local};
@@ -390,5 +391,83 @@ fn stores_polar_resting_hrv_as_daily_biometrics() {
                 && r["resting_hr_bpm"] == json!(58)
                 && r["source"] == json!("polar_h10")
         }));
+    });
+}
+
+#[test]
+fn mmp_peak_pairs_watts_with_w_per_kg_across_weight_changes() {
+    run_local(|rt| async move {
+        let today = today_utc_day(rt.as_ref());
+        let day_a =
+            paincave_worker::runtime::shift_day(&today, -10).unwrap_or_else(|| today.clone());
+        let day_b =
+            paincave_worker::runtime::shift_day(&today, -20).unwrap_or_else(|| today.clone());
+        let user = "mmp-weight-user";
+
+        let insert_a = rt
+            .db_run(
+                "INSERT INTO rides
+                   (ride_uuid, user_id, sport, name, source, started_at, ride_day,
+                    r2_fit_key, fit_bytes, duration_s, elapsed_s, tss, ftp_snapshot,
+                    weight_kg_snapshot)
+                 VALUES (?, ?, 'cycling', 'Heavy 300W', 'external_sync', ?, ?, 'r2://a', 0,
+                         3600, 3600, 80, 250, 80)",
+                &[
+                    SqlVal::from("mmp-heavy"),
+                    SqlVal::from(user),
+                    SqlVal::from(format!("{day_a}T12:00:00Z").as_str()),
+                    SqlVal::from(day_a.as_str()),
+                ],
+            )
+            .await;
+        assert!(insert_a.is_ok());
+        let insert_b = rt
+            .db_run(
+                "INSERT INTO rides
+                   (ride_uuid, user_id, sport, name, source, started_at, ride_day,
+                    r2_fit_key, fit_bytes, duration_s, elapsed_s, tss, ftp_snapshot,
+                    weight_kg_snapshot)
+                 VALUES (?, ?, 'cycling', 'Light 280W', 'external_sync', ?, ?, 'r2://b', 0,
+                         3600, 3600, 70, 250, 70)",
+                &[
+                    SqlVal::from("mmp-light"),
+                    SqlVal::from(user),
+                    SqlVal::from(format!("{day_b}T12:00:00Z").as_str()),
+                    SqlVal::from(day_b.as_str()),
+                ],
+            )
+            .await;
+        assert!(insert_b.is_ok());
+
+        let peak_a = rt
+            .db_run(
+                "INSERT INTO ride_peaks (ride_uuid, duration_s, watts, w_per_kg)
+                 VALUES ('mmp-heavy', 300, 300, 3.75)",
+                &[],
+            )
+            .await;
+        assert!(peak_a.is_ok());
+        let peak_b = rt
+            .db_run(
+                "INSERT INTO ride_peaks (ride_uuid, duration_s, watts, w_per_kg)
+                 VALUES ('mmp-light', 300, 280, 4.0)",
+                &[],
+            )
+            .await;
+        assert!(peak_b.is_ok());
+
+        let overview = get_fitness_overview(rt.as_ref(), user, 42)
+            .await
+            .unwrap_or_else(|e| panic!("fitness overview failed: {e}"));
+        let peak = overview["mmp_42d"]
+            .as_array()
+            .and_then(|points| {
+                points
+                    .iter()
+                    .find(|point| point["duration_s"].as_u64() == Some(300))
+            })
+            .unwrap_or_else(|| panic!("missing 300s MMP: {overview:?}"));
+        assert_eq!(peak["watts"], json!(300));
+        assert!((peak["w_per_kg"].as_f64().unwrap_or(0.0) - 3.75).abs() < 0.01);
     });
 }

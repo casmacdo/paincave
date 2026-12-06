@@ -18,6 +18,46 @@ const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 const OAUTH_CONSENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
+fn oauth_error(status: u16, error: &str, description: &str) -> AppResponse {
+    AppResponse::json(
+        status,
+        &json!({
+            "error": error,
+            "error_description": description,
+        }),
+    )
+    .set_header("Cache-Control", "no-store")
+    .set_header("Pragma", "no-cache")
+}
+
+fn is_valid_code_challenge(value: &str) -> bool {
+    value.len() == 43
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_valid_code_verifier(value: &str) -> bool {
+    (43..=128).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
+}
+
+async fn revoke_oauth_family(
+    rt: &dyn Runtime,
+    user_id: &str,
+    client_id: &str,
+) -> Result<(), String> {
+    rt.db_run(
+        "UPDATE mcp_oauth_tokens SET revoked = 1
+         WHERE user_id = ? AND client_id = ? AND revoked = 0",
+        &[SqlVal::from(user_id), SqlVal::from(client_id)],
+    )
+    .await
+    .map(|_| ())
+}
+
 #[derive(Debug, Deserialize)]
 struct DcrRequest {
     client_name: Option<String>,
@@ -147,6 +187,7 @@ async fn dynamic_client_register(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
     }
 
     // Cap table at MAX_REGISTERED_CLIENTS; prune only unused clients first.
+    let now_s = now_unix_s(rt);
     let mut cnt = rt
         .db_first("SELECT COUNT(*) AS cnt FROM mcp_oauth_clients", &[])
         .await
@@ -163,12 +204,14 @@ async fn dynamic_client_register(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
                    FROM mcp_oauth_clients c
                    WHERE NOT EXISTS (
                      SELECT 1 FROM mcp_oauth_tokens t
-                     WHERE t.client_id = c.client_id AND t.revoked = 0
+                     WHERE t.client_id = c.client_id
+                       AND t.revoked = 0
+                       AND t.refresh_expires_at >= ?
                    )
                    ORDER BY c.created_at ASC
                    LIMIT 10
                  )",
-                &[],
+                &[SqlVal::from(now_s)],
             )
             .await;
         cnt = rt
@@ -232,6 +275,7 @@ async fn validate_authorize_params(
     code_challenge: &str,
     code_challenge_method: &str,
     response_type: Option<&str>,
+    scope: &str,
 ) -> Result<String, AppResponse> {
     if resolve_auth_secret(rt).is_none() {
         return Err(AppResponse::error(
@@ -244,11 +288,14 @@ async fn validate_authorize_params(
     {
         return Err(AppResponse::error(400, "Unsupported response_type"));
     }
-    if code_challenge_method != "S256" || code_challenge.trim().len() < 20 {
+    if code_challenge_method != "S256" || !is_valid_code_challenge(code_challenge) {
         return Err(AppResponse::error(
             400,
-            "PKCE S256 code_challenge is required",
+            "PKCE S256 code_challenge must be 43 base64url characters",
         ));
+    }
+    if scope != "mcp:tools" {
+        return Err(AppResponse::error(400, "Unsupported OAuth scope"));
     }
     let Some(client_row) = rt
         .db_first(
@@ -362,6 +409,7 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         &code_challenge,
         &code_challenge_method,
         Some(response_type.as_str()),
+        &scope,
     )
     .await
     {
@@ -481,6 +529,7 @@ async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         &code_challenge,
         &code_challenge_method,
         None,
+        &scope,
     )
     .await
     {
@@ -580,7 +629,18 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 || client_id.is_empty()
                 || code_verifier.is_empty()
             {
-                return AppResponse::error(400, "Missing required authorization_code parameters");
+                return oauth_error(
+                    400,
+                    "invalid_request",
+                    "Missing required authorization_code parameters",
+                );
+            }
+            if !is_valid_code_verifier(code_verifier) {
+                return oauth_error(
+                    400,
+                    "invalid_request",
+                    "code_verifier must be 43..128 unreserved characters",
+                );
             }
 
             let code_hash = paincave_core::crypto::sha256_hex(code.as_bytes());
@@ -594,23 +654,34 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 .ok()
                 .flatten()
             else {
-                return AppResponse::error(400, "Invalid authorization code");
+                return oauth_error(
+                    400,
+                    "invalid_grant",
+                    "Invalid authorization code",
+                );
             };
 
             if row_i64(&row, "used") != 0 || row_i64(&row, "expires_at") < now_s {
-                return AppResponse::error(400, "Authorization code expired or already used");
+                return oauth_error(
+                    400,
+                    "invalid_grant",
+                    "Authorization code expired or already used",
+                );
             }
             if row_str(&row, "client_id") != client_id
                 || row_str(&row, "redirect_uri") != redirect_uri
             {
-                return AppResponse::error(400, "Mismatched client_id or redirect_uri");
+                return oauth_error(400, "invalid_grant", "Mismatched client_id or redirect_uri");
+            }
+            if row_str(&row, "scope") != "mcp:tools" {
+                return oauth_error(400, "invalid_grant", "Unsupported authorization scope");
             }
 
             let challenge = row_str(&row, "code_challenge");
             let computed_challenge =
                 paincave_core::crypto::sha256_base64url(code_verifier.as_bytes());
             if !paincave_core::crypto::timing_safe_compare(&computed_challenge, &challenge) {
-                return AppResponse::error(400, "PKCE code_verifier mismatch");
+                return oauth_error(400, "invalid_grant", "PKCE code_verifier mismatch");
             }
 
             let consumed = rt
@@ -620,7 +691,7 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 )
                 .await;
             if !matches!(consumed, Ok(meta) if meta.changes == 1) {
-                return AppResponse::error(400, "Authorization code already used");
+                return oauth_error(400, "invalid_grant", "Authorization code already used");
             }
 
             issue_token_pair(
@@ -640,7 +711,7 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 .unwrap_or("");
             let client_id = params.get("client_id").map(String::as_str).unwrap_or("");
             if raw_refresh.is_empty() || client_id.is_empty() {
-                return AppResponse::error(400, "Missing refresh_token or client_id");
+                return oauth_error(400, "invalid_request", "Missing refresh_token or client_id");
             }
             let refresh_hash = paincave_core::crypto::sha256_hex(raw_refresh.as_bytes());
             let Some(row) = rt
@@ -653,14 +724,24 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 .ok()
                 .flatten()
             else {
-                return AppResponse::error(400, "Invalid refresh_token");
+                return oauth_error(400, "invalid_grant", "Invalid refresh token");
             };
 
-            if row_i64(&row, "revoked") != 0
-                || row_opt_i64(&row, "refresh_expires_at").unwrap_or(0) < now_s
-                || row_str(&row, "client_id") != client_id
+            let family_user_id = row_str(&row, "user_id");
+            let family_client_id = row_str(&row, "client_id");
+            if row_i64(&row, "revoked") != 0 {
+                let _ = revoke_oauth_family(rt, &family_user_id, &family_client_id).await;
+                return oauth_error(400, "invalid_grant", "Refresh token replay detected");
+            }
+            if row_opt_i64(&row, "refresh_expires_at").unwrap_or(0) < now_s
+                || family_client_id != client_id
+                || row_str(&row, "scope") != "mcp:tools"
             {
-                return AppResponse::error(400, "Refresh token expired or revoked");
+                return oauth_error(
+                    400,
+                    "invalid_grant",
+                    "Refresh token expired, revoked, or mismatched",
+                );
             }
 
             let old_hash = row_str(&row, "token_hash");
@@ -671,7 +752,8 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 )
                 .await;
             if !matches!(revoked, Ok(meta) if meta.changes == 1) {
-                return AppResponse::error(400, "Refresh token already revoked");
+                let _ = revoke_oauth_family(rt, &family_user_id, &family_client_id).await;
+                return oauth_error(400, "invalid_grant", "Refresh token replay detected");
             }
 
             issue_token_pair(
@@ -684,7 +766,11 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             )
             .await
         }
-        _ => AppResponse::error(400, "Unsupported grant_type"),
+        _ => oauth_error(
+            400,
+            "unsupported_grant_type",
+            "The requested grant_type is not supported",
+        ),
     }
 }
 

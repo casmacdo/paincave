@@ -45,6 +45,11 @@ impl GarminClientError {
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, Self::RateLimited { .. })
     }
+
+    /// True if Garmin rejected the cached JWT with HTTP 401 or 403.
+    pub fn is_auth_failed(&self) -> bool {
+        matches!(self, Self::AuthFailed(_))
+    }
 }
 
 /// Garmin activity summary entry returned by activitylist search.
@@ -74,10 +79,12 @@ pub async fn connect_garmin_personal_key(
             "Garmin Personal API key length must be between 12 and 512 characters".to_owned(),
         ));
     }
-    let encrypted = encrypt_provider_secret(rt, trimmed).map_err(GarminClientError::Other)?;
+    let encrypted = encrypt_provider_secret(rt, user_id, "garmin_personal", trimmed)
+        .map_err(GarminClientError::Other)?;
 
     let (jwt, exp) = exchange_garmin_personal_token(rt, trimmed).await?;
-    let encrypted_jwt = encrypt_provider_secret(rt, &jwt).map_err(GarminClientError::Other)?;
+    let encrypted_jwt = encrypt_provider_secret(rt, user_id, "garmin_personal", &jwt)
+        .map_err(GarminClientError::Other)?;
     let now = now_iso_utc(rt);
     rt.db_run(
         "INSERT INTO provider_connections (
@@ -217,7 +224,7 @@ pub async fn get_valid_garmin_access_token(
     let now_s = now_unix_s(rt);
     if !cached_raw.is_empty()
         && cached_exp > now_s + 120
-        && let Ok(cached_tok) = decrypt_provider_secret(rt, &cached_raw)
+        && let Ok(cached_tok) = decrypt_provider_secret(rt, user_id, "garmin_personal", &cached_raw)
         && !cached_tok.is_empty()
     {
         return Ok(cached_tok);
@@ -226,11 +233,12 @@ pub async fn get_valid_garmin_access_token(
     let encrypted = row_opt_str(&row, "credentials_encrypted").ok_or_else(|| {
         GarminClientError::AuthFailed("Garmin Personal API credentials missing".to_owned())
     })?;
-    let raw_key = decrypt_provider_secret(rt, &encrypted).map_err(GarminClientError::Other)?;
+    let raw_key = decrypt_provider_secret(rt, user_id, "garmin_personal", &encrypted)
+        .map_err(GarminClientError::Other)?;
 
     let (fresh_tok, fresh_exp) = exchange_garmin_personal_token(rt, &raw_key).await?;
-    let encrypted_jwt =
-        encrypt_provider_secret(rt, &fresh_tok).map_err(GarminClientError::Other)?;
+    let encrypted_jwt = encrypt_provider_secret(rt, user_id, "garmin_personal", &fresh_tok)
+        .map_err(GarminClientError::Other)?;
     let now_iso = now_iso_utc(rt);
     rt.db_run(
         "UPDATE provider_connections
@@ -247,6 +255,24 @@ pub async fn get_valid_garmin_access_token(
     .map_err(GarminClientError::Other)?;
 
     Ok(fresh_tok)
+}
+
+/// Clear a rejected cached JWT and exchange the Personal API key once for a fresh JWT.
+pub async fn invalidate_and_refresh_garmin_access_token(
+    rt: &dyn Runtime,
+    user_id: &str,
+) -> Result<String, GarminClientError> {
+    let now_iso = now_iso_utc(rt);
+    rt.db_run(
+        "UPDATE provider_connections
+         SET access_token = '', expires_at = 0, updated_at = ?
+         WHERE user_id = ? AND provider = 'garmin_personal'",
+        &[SqlVal::from(now_iso.as_str()), SqlVal::from(user_id)],
+    )
+    .await
+    .map_err(GarminClientError::Other)?;
+
+    get_valid_garmin_access_token(rt, user_id).await
 }
 
 async fn garmin_get_json(
@@ -403,6 +429,12 @@ pub async fn download_garmin_activity_fit(
             retry_after_s,
         });
     }
+    if resp.status == 401 || resp.status == 403 {
+        return Err(GarminClientError::AuthFailed(format!(
+            "Garmin authentication error ({})",
+            resp.status
+        )));
+    }
     if !resp.is_ok() {
         return Err(GarminClientError::Other(format!(
             "Garmin FIT download failed ({}): {}",
@@ -453,7 +485,6 @@ pub async fn fetch_garmin_daily_biometrics(
     } else {
         &[]
     };
-    let mut got_v2_body_battery = false;
     for row in summary_items {
         let Some(day) = extract_day(row.get("calendarDate")) else {
             continue;
@@ -487,14 +518,6 @@ pub async fn fetch_garmin_daily_biometrics(
             .or_else(|| row.get("spo2").and_then(|s| s.get("avgValue")))
             .and_then(val_as_f64);
 
-        if row
-            .get("bodyBattery")
-            .and_then(|b| b.get("maxValue"))
-            .and_then(val_as_i64)
-            .is_some()
-        {
-            got_v2_body_battery = true;
-        }
         let entry = get_day(&mut by_day, &day);
         if rhr.is_some() {
             entry.resting_hr_bpm = rhr;
@@ -611,8 +634,14 @@ pub async fn fetch_garmin_daily_biometrics(
         }
     }
 
-    // 4. Body Battery fallback (skipped when v2 dailysummaries already supplied bodyBattery)
-    if !got_v2_body_battery {
+    // 4. Body Battery fallback (only for days missing one or more fields)
+    let needs_body_battery_fallback = by_day.is_empty()
+        || by_day.values().any(|row| {
+            row.body_battery_high.is_none()
+                || row.body_battery_low.is_none()
+                || row.body_battery_charged.is_none()
+        });
+    if needs_body_battery_fallback {
         let bb_url = format!(
             "{GARMIN_PERSONAL_API_BASE}/wellness-service/wellness/bodyBattery/reports/daily?startDate={}&endDate={}",
             pct_encode(start_day),

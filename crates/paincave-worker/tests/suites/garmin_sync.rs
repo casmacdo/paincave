@@ -47,6 +47,62 @@ fn build_run_fit_bytes() -> Vec<u8> {
     out
 }
 
+fn build_auto_lap_run_fit_bytes() -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&[
+        0x40, 0, 0, 18, 0, 4, 2, 4, 0x86, 5, 1, 0x00, 8, 4, 0x86, 9, 4, 0x86,
+    ]);
+    data.push(0x00);
+    data.extend_from_slice(&1_150_000_000u32.to_le_bytes());
+    data.push(1);
+    data.extend_from_slice(&1_800_000u32.to_le_bytes());
+    data.extend_from_slice(&300_000u32.to_le_bytes());
+
+    data.extend_from_slice(&[
+        0x41, 0, 0, 20, 0, 4, 253, 4, 0x86, 3, 1, 0x02, 4, 1, 0x02, 5, 4, 0x86,
+    ]);
+    for i in 0..=30u32 {
+        data.push(0x01);
+        data.extend_from_slice(&(1_150_000_000u32 + i * 60).to_le_bytes());
+        data.push(172);
+        data.push(180);
+        data.extend_from_slice(&(i * 100 * 100).to_le_bytes());
+    }
+
+    let mut out = vec![0u8; 14];
+    out[0] = 14;
+    out[1] = 0x20;
+    out[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    out[8..12].copy_from_slice(b".FIT");
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&[0u8, 0u8]);
+    out
+}
+
+fn build_mobility_fit_bytes() -> Vec<u8> {
+    let mut data = Vec::new();
+    data.extend_from_slice(&[
+        0x40, 0, 0, 18, 0, 6, 2, 4, 0x86, 5, 1, 0x00, 6, 1, 0x00, 8, 4, 0x86, 9, 4, 0x86, 22, 2,
+        0x84,
+    ]);
+    data.push(0x00);
+    data.extend_from_slice(&1_150_000_000u32.to_le_bytes());
+    data.push(10);
+    data.push(43);
+    data.extend_from_slice(&1_800_000u32.to_le_bytes());
+    data.extend_from_slice(&0u32.to_le_bytes());
+    data.extend_from_slice(&0u16.to_le_bytes());
+
+    let mut out = vec![0u8; 14];
+    out[0] = 14;
+    out[1] = 0x20;
+    out[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    out[8..12].copy_from_slice(b".FIT");
+    out.extend_from_slice(&data);
+    out.extend_from_slice(&[0u8, 0u8]);
+    out
+}
+
 #[test]
 fn unwraps_streaming_bit3_data_descriptor_zip_and_aes_gcm_roundtrip() {
     let fit_bytes = build_run_fit_bytes();
@@ -552,7 +608,7 @@ fn parses_garmin_v2_nested_dailysummaries_filters_empty_rows_and_paginates() {
         assert!(p1.has_more);
         assert_eq!(p1.remaining_activities, 1);
         assert_eq!(p1.biometrics_upserted, 1);
-        assert_eq!(bb_calls.get(), 0);
+        assert_eq!(bb_calls.get(), 1);
 
         let p2 = sync_garmin_user(
             rt.as_ref(),
@@ -590,5 +646,287 @@ fn parses_garmin_v2_nested_dailysummaries_filters_empty_rows_and_paginates() {
         assert_eq!(bio["summary"]["latest"]["sleep_score"], json!(83));
         assert_eq!(bio["summary"]["resting_hr_7d_avg"], json!(49.0));
         assert_eq!(bio["summary"]["sleep_score_7d_avg"], json!(83.0));
+    });
+}
+
+#[test]
+fn garmin_evening_utc_maps_to_toronto_ride_day_and_caps_explicit_range() {
+    run_local(|rt| async move {
+        rt.set_env("ALLOWED_USER_EMAILS", Some("garmin-tz@example.com"));
+        let cookie =
+            create_test_session(&rt, "Garmin TZ", "garmin-tz@example.com", true, true).await;
+        let now_s = now_unix_s(rt.as_ref());
+
+        let uid = rt
+            .db_first("SELECT id FROM user ORDER BY createdAt DESC LIMIT 1", &[])
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r["id"].as_str().map(ToOwned::to_owned))
+            .unwrap_or_default();
+        let _ = rt
+            .db_run(
+                "UPDATE athlete_profile SET timezone = 'America/Toronto' WHERE user_id = ?",
+                &[SqlVal::from(uid.as_str())],
+            )
+            .await;
+
+        rt.set_http_mock(move |req| {
+            if req.url == format!(
+                "{GARMIN_PERSONAL_API_BASE}/personalapitoken-service/personal-api/personal-api-key/token"
+            ) {
+                let payload = URL_SAFE_NO_PAD
+                    .encode(json!({ "sub": "garmin-tz", "exp": now_s + 86400 }).to_string());
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![],
+                    body: format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig").into_bytes(),
+                };
+            }
+            if req.url.starts_with(&format!(
+                "{GARMIN_PERSONAL_API_BASE}/activitylist-service/activities/search/activities"
+            )) {
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![],
+                    body: json!([{
+                        "activityId": 9200001,
+                        "activityName": "Evening Toronto Run",
+                        "activityType": { "typeKey": "running" },
+                        "startTimeGMT": "2026-07-15 02:30:00",
+                        "duration": 1800,
+                        "distance": 3000,
+                    }])
+                    .to_string()
+                    .into_bytes(),
+                };
+            }
+            if req.url == format!(
+                "{GARMIN_PERSONAL_API_BASE}/download-service/files/activity/9200001"
+            ) {
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![],
+                    body: build_auto_lap_run_fit_bytes(),
+                };
+            }
+            HttpResponseOut {
+                status: 200,
+                headers: vec![],
+                body: b"[]".to_vec(),
+            }
+        });
+
+        let conn = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/api/garmin/connect",
+                vec![("Cookie", &cookie)],
+                &json!({ "api_key": "garmin-tz-test-key-123456" }),
+            )
+            .await;
+        assert_eq!(conn.status, 200);
+
+        let sync = sync_garmin_user(
+            rt.as_ref(),
+            &uid,
+            GarminSyncOptions {
+                start_date: Some("2026-07-14".to_owned()),
+                end_date: Some("2026-07-15".to_owned()),
+                include_biometrics: Some(false),
+                skip_pmc_recompute: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("sync failed: {e}"));
+        assert!(sync.ok);
+        assert_eq!(sync.activities_imported, 1);
+
+        let rides = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/rides?sport=running",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(rides["rides"][0]["ride_day"], json!("2026-07-14"));
+        let ride_uuid = rides["rides"][0]["ride_uuid"].as_str().unwrap_or("");
+        let detail = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                &format!("https://paincave.test/api/rides/{ride_uuid}"),
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert!(detail["laps"].as_array().map(Vec::len).unwrap_or(0) >= 3);
+
+        let too_long = sync_garmin_user(
+            rt.as_ref(),
+            &uid,
+            GarminSyncOptions {
+                start_date: Some("2026-07-01".to_owned()),
+                end_date: Some("2026-10-15".to_owned()),
+                include_biometrics: Some(false),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            too_long.err().unwrap_or_default().contains("90 days"),
+            "explicit range must be capped at 90 days"
+        );
+    });
+}
+
+#[test]
+fn garmin_maps_mobility_and_populates_running_auto_laps() {
+    run_local(|rt| async move {
+        rt.set_env("ALLOWED_USER_EMAILS", Some("garmin-sports@example.com"));
+        let cookie = create_test_session(
+            &rt,
+            "Garmin Sports",
+            "garmin-sports@example.com",
+            true,
+            true,
+        )
+        .await;
+        let now_s = now_unix_s(rt.as_ref());
+
+        let uid = rt
+            .db_first("SELECT id FROM user ORDER BY createdAt DESC LIMIT 1", &[])
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r["id"].as_str().map(ToOwned::to_owned))
+            .unwrap_or_default();
+
+        rt.set_http_mock(move |req| {
+            if req.url == format!(
+                "{GARMIN_PERSONAL_API_BASE}/personalapitoken-service/personal-api/personal-api-key/token"
+            ) {
+                let payload = URL_SAFE_NO_PAD
+                    .encode(json!({ "sub": "garmin-sports", "exp": now_s + 86400 }).to_string());
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![],
+                    body: format!("eyJhbGciOiJSUzI1NiJ9.{payload}.sig").into_bytes(),
+                };
+            }
+            if req.url.starts_with(&format!(
+                "{GARMIN_PERSONAL_API_BASE}/activitylist-service/activities/search/activities"
+            )) {
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![],
+                    body: json!([
+                        {
+                            "activityId": 9300001,
+                            "activityName": "No-Lap Run",
+                            "activityType": { "typeKey": "running" },
+                            "startTimeGMT": "2026-08-01 12:00:00",
+                            "duration": 1800,
+                            "distance": 3000,
+                        },
+                        {
+                            "activityId": 9300002,
+                            "activityName": "Yoga Mobility",
+                            "activityType": { "typeKey": "mobility" },
+                            "startTimeGMT": "2026-08-01 13:00:00",
+                            "duration": 1800,
+                            "distance": 0,
+                        }
+                    ])
+                    .to_string()
+                    .into_bytes(),
+                };
+            }
+            if req.url == format!(
+                "{GARMIN_PERSONAL_API_BASE}/download-service/files/activity/9300001"
+            ) {
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![],
+                    body: build_auto_lap_run_fit_bytes(),
+                };
+            }
+            if req.url == format!(
+                "{GARMIN_PERSONAL_API_BASE}/download-service/files/activity/9300002"
+            ) {
+                return HttpResponseOut {
+                    status: 200,
+                    headers: vec![],
+                    body: build_mobility_fit_bytes(),
+                };
+            }
+            HttpResponseOut {
+                status: 200,
+                headers: vec![],
+                body: b"[]".to_vec(),
+            }
+        });
+
+        let conn = rt
+            .json_req(
+                HttpMethod::Post,
+                "https://paincave.test/api/garmin/connect",
+                vec![("Cookie", &cookie)],
+                &json!({ "api_key": "garmin-sports-test-key-123456" }),
+            )
+            .await;
+        assert_eq!(conn.status, 200);
+
+        let sync = sync_garmin_user(
+            rt.as_ref(),
+            &uid,
+            GarminSyncOptions {
+                start_date: Some("2026-08-01".to_owned()),
+                end_date: Some("2026-08-01".to_owned()),
+                include_biometrics: Some(false),
+                skip_pmc_recompute: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("sync failed: {e}"));
+        assert!(sync.ok);
+        assert_eq!(sync.activities_imported, 2);
+
+        let running = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/rides?sport=running",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(running["rides"].as_array().map(Vec::len), Some(1));
+        let run_uuid = running["rides"][0]["ride_uuid"].as_str().unwrap_or("");
+        let run_detail = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                &format!("https://paincave.test/api/rides/{run_uuid}"),
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert!(run_detail["laps"].as_array().map(Vec::len).unwrap_or(0) >= 3);
+
+        let mobility = resp_val(
+            &rt.req(
+                HttpMethod::Get,
+                "https://paincave.test/api/rides?sport=mobility",
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await,
+        );
+        assert_eq!(mobility["rides"].as_array().map(Vec::len), Some(1));
     });
 }

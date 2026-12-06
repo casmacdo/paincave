@@ -45,7 +45,8 @@ pub fn is_dynamic_worker_path(path: &str) -> bool {
 /// Route-scoped maximum request payload sizes enforced before parsing JSON or multipart bodies.
 pub fn max_body_bytes_for_path(path: &str) -> usize {
     match path {
-        "/api/rides" | "/api/import/batch" => 16 * 1024 * 1024,
+        "/api/rides" => 16 * 1024 * 1024,
+        "/api/import/batch" => 32 * 1024 * 1024,
         "/api/routes/gpx" => 6 * 1024 * 1024,
         _ => 512 * 1024,
     }

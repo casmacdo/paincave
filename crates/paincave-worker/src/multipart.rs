@@ -229,9 +229,10 @@ impl MultipartBuilder {
     pub fn file(mut self, name: &str, filename: &str, content_type: &str, bytes: &[u8]) -> Self {
         let safe_name = name.replace(['"', '\r', '\n'], "");
         let safe_file = filename.replace(['"', '\r', '\n'], "");
+        let safe_content_type = content_type.replace(['\r', '\n'], "");
         self.body.extend_from_slice(
             format!(
-                "--{}\r\nContent-Disposition: form-data; name=\"{safe_name}\"; filename=\"{safe_file}\"\r\nContent-Type: {content_type}\r\n\r\n",
+                "--{}\r\nContent-Disposition: form-data; name=\"{safe_name}\"; filename=\"{safe_file}\"\r\nContent-Type: {safe_content_type}\r\n\r\n",
                 self.boundary
             )
             .as_bytes(),
@@ -281,5 +282,23 @@ mod tests {
         assert_eq!(parts[2].name, "file");
         assert_eq!(parts[2].filename.as_deref(), Some("ride.fit"));
         assert_eq!(parts[2].data, fit_bytes);
+    }
+
+    #[test]
+    fn multipart_file_strips_crlf_from_content_type() {
+        let (_ct, body) = MultipartBuilder::new()
+            .file(
+                "file",
+                "ride.fit",
+                "application/vnd.ant.fit\r\nX-Injected: yes",
+                &[1, 2, 3],
+            )
+            .finish();
+        let body_text = String::from_utf8_lossy(&body);
+        assert!(
+            body_text.contains("Content-Type: application/vnd.ant.fitX-Injected: yes"),
+            "{body_text}"
+        );
+        assert!(!body_text.contains("application/vnd.ant.fit\r\nX-Injected"));
     }
 }

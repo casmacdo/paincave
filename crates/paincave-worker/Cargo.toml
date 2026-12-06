@@ -27,6 +27,7 @@ uuid = { version = "1.11", features = ["v4", "serde", "js"] }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["serde", "std", "clock", "wasmbind"] }
 getrandom = { version = "0.2", features = ["js"] }
+futures-util = "0.3"
 worker = { version = "0.9.0", features = ["d1"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

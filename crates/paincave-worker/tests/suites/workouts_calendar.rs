@@ -1,5 +1,8 @@
 use paincave_core::fit::decode_fit_workout;
-use paincave_worker::runtime::{HttpMethod, Runtime, SqlRow, SqlVal};
+use paincave_worker::runtime::{
+    HttpMethod, Runtime, SqlRow, SqlVal, row_f64, shift_day, today_utc_day,
+};
+use paincave_worker::services::pmc_store::project_pmc_with_planned_sessions;
 use paincave_worker::services::workouts_service::{
     ScheduleExclusion, check_schedule_warnings_excluding, create_workout_record,
 };
@@ -451,5 +454,84 @@ fn schedule_warnings_count_completed_rides_and_honor_exclusions() {
         assert!(has(&ws, "Back-to-back quality"), "{ws:?}");
         let ws = warn(&quality_row, ScheduleExclusion::Session("ps-quality")).await;
         assert!(!has(&ws, "Back-to-back quality"), "{ws:?}");
+    });
+}
+
+#[test]
+fn same_day_planned_pmc_adds_actual_and_starts_at_yesterday() {
+    run_local(|rt| async move {
+        let rt = rt.as_ref();
+        let today = today_utc_day(rt);
+        let yesterday = shift_day(&today, -1).unwrap_or_else(|| today.clone());
+        let user = "same-day-pmc-user";
+
+        must(
+            rt.db_run(
+                "INSERT INTO daily_pmc
+                   (user_id, day, total_tss, ctl, atl, tsb, ramp_rate_7d)
+                 VALUES (?, ?, 0, 30, 10, 20, 0)",
+                &[SqlVal::from(user), SqlVal::from(yesterday.as_str())],
+            )
+            .await,
+        );
+        must(
+            rt.db_run(
+                "INSERT INTO daily_pmc
+                   (user_id, day, total_tss, ctl, atl, tsb, ramp_rate_7d)
+                 VALUES (?, ?, 100, 35, 12, 23, 0)",
+                &[SqlVal::from(user), SqlVal::from(today.as_str())],
+            )
+            .await,
+        );
+
+        let (workout_id, _) = create_run(
+            rt,
+            user,
+            json!({
+                "schema_version": 1,
+                "sport": "running",
+                "name": "Same Day Easy 5k",
+                "category": "easy",
+                "steps": [{ "type": "steady", "distance_m": 5000, "pace_zone": "easy" }]
+            }),
+        )
+        .await;
+        insert_planned(
+            rt,
+            user,
+            "ps-same-day-pmc",
+            &today,
+            &workout_id,
+            "planned",
+            None,
+        )
+        .await;
+
+        let planned_row = must(
+            rt.db_first(
+                "SELECT COALESCE(SUM(w.predicted_tss), 0) AS planned_tss
+                 FROM planned_sessions ps
+                 INNER JOIN workouts w ON w.id = ps.workout_id
+                 WHERE ps.user_id = ? AND ps.status = 'planned' AND ps.scheduled_date = ?",
+                &[SqlVal::from(user), SqlVal::from(today.as_str())],
+            )
+            .await,
+        )
+        .unwrap_or_default();
+        let planned_tss = row_f64(&planned_row, "planned_tss");
+        assert!(planned_tss > 0.0);
+
+        let points = must(project_pmc_with_planned_sessions(rt, user, &today).await);
+        let today_point = points
+            .iter()
+            .find(|point| point.day == today)
+            .unwrap_or_else(|| panic!("missing projected today point: {points:?}"));
+
+        assert!((today_point.total_tss - (100.0 + planned_tss)).abs() < 0.1);
+        let expected_ctl = 30.0 + ((100.0 + planned_tss) - 30.0) / 42.0;
+        let expected_atl = 10.0 + ((100.0 + planned_tss) - 10.0) / 7.0;
+        assert!((today_point.ctl - expected_ctl).abs() < 0.1);
+        assert!((today_point.atl - expected_atl).abs() < 0.1);
+        assert!((today_point.tsb - (30.0 - 10.0)).abs() < 0.1);
     });
 }
