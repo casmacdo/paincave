@@ -11,16 +11,16 @@ use crate::api::client::{
     archive_note, browser_origin, connect_garmin, copy_to_clipboard, create_block,
     create_device_token, create_threshold, delete_device_token, delete_threshold,
     disconnect_garmin, get_blocks, get_garmin_status, get_notes, get_strava_status, get_thresholds,
-    logout, rebuild_pmc, sync_garmin_now, sync_garmin_range, update_profile,
+    rebuild_pmc, sync_garmin_now, sync_garmin_range, update_profile,
 };
 use crate::api::{
     AthleteNoteRecord, AthleteThreshold, CreateThresholdPayload, DeviceTokenRecord,
     GarminStatusResponse, StravaStatusResponse, TrainingBlockRecord, UpdateProfilePayload,
     UpsertBlockPayload,
 };
-use crate::i18n::{Locale, tr, tr_phase};
+use crate::i18n::{Locale, persist_locale, tr, tr_phase};
 use crate::state_helpers::{
-    build_date_chunks, display_weight_to_kg, format_pace_for_units, kg_to_display_weight,
+    AppRoute, build_date_chunks, display_weight_to_kg, format_pace_for_units, kg_to_display_weight,
     pace_s_per_display_to_km, pace_s_per_km_to_display,
 };
 
@@ -46,7 +46,7 @@ async fn sleep_ms(ms: i32) {
 pub fn SettingsPage(
     locale: RwSignal<Locale>,
     on_profile_refresh: Callback<()>,
-    on_signed_out: Callback<()>,
+    on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
     let today = Utc::now().date_naive();
     let default_from = (today - chrono::Duration::days(60))
@@ -463,15 +463,11 @@ pub fn SettingsPage(
         <div class="pc-page-header">
             <h1 class="pc-h1">{move || tr(locale.get(), "settings.title")}</h1>
             <button
-                class="pc-btn pc-btn-danger"
-                on:click=move |_| {
-                    spawn_local(async move {
-                        let _ = logout().await;
-                        on_signed_out.run(());
-                    });
-                }
+                type="button"
+                class="pc-btn pc-btn-sm pc-btn-secondary"
+                on:click=move |_| on_navigate.run(AppRoute::Overview)
             >
-                {move || tr(locale.get(), "settings.sign_out")}
+                {move || tr(locale.get(), "nav.back_to_overview")}
             </button>
         </div>
 
@@ -561,6 +557,27 @@ pub fn SettingsPage(
                             <option value="metric">{move || tr(locale.get(), "settings.units_metric")}</option>
                             <option value="imperial">{move || tr(locale.get(), "settings.units_imperial")}</option>
                         </select>
+                    </div>
+                </div>
+                <div>
+                    <label class="pc-label">{move || tr(locale.get(), "settings.language")}</label>
+                    <div class="pc-row">
+                        <button
+                            type="button"
+                            class=move || if locale.get() == Locale::FrCa { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                            on:click=move |_| {
+                                locale.set(Locale::FrCa);
+                                persist_locale(Locale::FrCa);
+                            }
+                        >"FR"</button>
+                        <button
+                            type="button"
+                            class=move || if locale.get() == Locale::En { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                            on:click=move |_| {
+                                locale.set(Locale::En);
+                                persist_locale(Locale::En);
+                            }
+                        >"EN"</button>
                     </div>
                 </div>
                 <button
