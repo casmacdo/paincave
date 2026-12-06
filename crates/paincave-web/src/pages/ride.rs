@@ -6,6 +6,7 @@ use paincave_core::protocol::{
     BridgeCommand, SensorConnectionState, WorkoutExecutionState, WorkoutStepMode,
 };
 use paincave_core::routes::haversine_meters;
+use paincave_core::workout::{AnyWorkoutSpec, flatten_workout};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
@@ -21,12 +22,16 @@ use crate::components::finish_ride_modal::FinishRideModal;
 use crate::components::live_workout_chart::LiveWorkoutChart;
 use crate::components::maplibre_map::MapLibreMap;
 use crate::components::route_elevation_map::RouteElevationMap;
-use crate::i18n::{Locale, tr};
+use crate::i18n::{Locale, tr, tr_category, tr_sport};
 use crate::pages::routes::RoutesPage;
 use crate::pages::shared::launch_workout_on_trainer;
 use crate::state_helpers::{
     AppRoute, CadenceFeedback, evaluate_cadence_feedback, format_duration_clock,
     is_synthetic_sim_cue,
+};
+use crate::workout_filters::{
+    CATEGORY_FILTER_OPTIONS, DURATION_FILTER_OPTIONS, DurationFilter, INTENSITY_FILTER_OPTIONS,
+    IntensityFilter, SORT_FILTER_OPTIONS, WorkoutFilterCriteria, WorkoutSort,
 };
 
 fn toggle_fullscreen_and_wakelock(want_fs: bool) {
@@ -71,6 +76,14 @@ pub fn RidePage(
     let sim_difficulty = RwSignal::new(100_u8);
     let ws_input = RwSignal::new(bridge.url());
     let mode_override = RwSignal::new(Option::<WorkoutStepMode>::None);
+    let manual_mode_active = RwSignal::new(false);
+    let show_workout_picker = RwSignal::new(false);
+    let selected_workout_id = RwSignal::new(Option::<String>::None);
+    let workout_search = RwSignal::new(String::new());
+    let workout_category = RwSignal::new("all".to_owned());
+    let workout_duration = RwSignal::new(DurationFilter::All);
+    let workout_intensity = RwSignal::new(IntensityFilter::All);
+    let workout_sort = RwSignal::new(WorkoutSort::Recent);
 
     let show_finish_modal = RwSignal::new(false);
     let auto_prompted_uuid = RwSignal::new(Option::<String>::None);
@@ -276,6 +289,13 @@ pub fn RidePage(
             .and_then(|t| t.ftp_watts)
             .unwrap_or(250)
     });
+    let weight_kg_sig = Signal::derive(move || latest_thresholds.get().and_then(|t| t.weight_kg));
+    let active_mode_sig = Memo::new(move |_| {
+        mode_override
+            .get()
+            .or_else(|| bridge.snapshot.get().telemetry.map(|t| t.mode))
+    });
+    let stage_is_sim = Memo::new(move |_| active_mode_sig.get() == Some(WorkoutStepMode::Slope));
     let steps_sig = Memo::new(move |_| bridge.snapshot.get().loaded_steps);
     let elapsed_sig =
         Signal::derive(move || bridge.snapshot.get().telemetry.map_or(0, |t| t.elapsed_s));
@@ -429,6 +449,13 @@ pub fn RidePage(
             // Header + Sensor Status Strip
             <div class="pc-card pc-between pc-trainer-status" style="gap: 0.6rem;">
                 <div>
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-secondary pc-page-back"
+                        on:click=move |_| on_navigate.run(AppRoute::Overview)
+                    >
+                        {move || tr(locale.get(), "nav.back_to_overview")}
+                    </button>
                     <div class="pc-row" style="flex-wrap: wrap;">
                         <strong style="font-size: 1.15rem;">
                             {move || {
@@ -486,13 +513,6 @@ pub fn RidePage(
                     })}
                 </div>
                 <div class="pc-row pc-trainer-header-actions">
-                    <button
-                        type="button"
-                        class="pc-btn pc-btn-sm pc-btn-secondary"
-                        on:click=move |_| on_navigate.run(AppRoute::Overview)
-                    >
-                        {move || tr(locale.get(), "nav.back_to_overview")}
-                    </button>
                     {move || {
                         let loc = locale.get();
                         let state = bridge.snapshot.get().telemetry.as_ref().map(|t| t.state);
@@ -803,108 +823,34 @@ pub fn RidePage(
                 })
             }}
 
-            // Quick-Load Strip when Idle or Armed
+            // Compact workout & route selection strip
             <Show when=move || {
                 let snap = bridge.snapshot.get();
                 !fullscreen_hud.get() && !snap.has_active_ride()
             }>
-                <div class="pc-card pc-row pc-trainer-quick-start" style="justify-content: space-between; gap: 0.65rem; flex-wrap: wrap;">
-                    <div class="pc-row" style="flex-wrap: wrap;">
-                        <strong style="font-size: 0.86rem;">{move || tr(locale.get(), "ride.quick_load_title")}</strong>
-                        {move || today_session.get().map(|sess| {
-                            let loc = locale.get();
-                            let wid = sess.workout_id.clone();
-                            let sid = sess.id.clone();
-                            let label = format!("{} {}", tr(loc, "ride.load_today"), sess.workout_name);
-                            view! {
-                                <button
-                                    type="button"
-                                    class="pc-btn pc-btn-sm pc-btn-primary"
-                                    on:click=move |_| {
-                                        let w = wid.clone();
-                                        let s = sid.clone();
-                                        let loc_now = locale.get_untracked();
-                                        quick_error.set(None);
-                                        spawn_local(async move {
-                                            if let Err(e) = launch_workout_on_trainer(w, Some(s), loc_now, bridge, on_navigate).await {
-                                                let _ = quick_error.try_set(Some(e));
-                                            }
-                                        });
-                                    }
-                                >{label}</button>
-                            }
-                        })}
+                <div class="pc-card pc-trainer-selector">
+                    <div class="pc-trainer-selector-bar">
                         <button
                             type="button"
-                            class="pc-btn pc-btn-sm"
-                            on:click=move |_| load_default_loop_on_bridge()
-                        >{move || tr(locale.get(), "ride.load_default_route")}</button>
-                        <Show when=move || {
-                            bridge.snapshot.get().telemetry.as_ref().is_some_and(|t| t.state == WorkoutExecutionState::Armed)
-                        }>
-                            <button
-                                type="button"
-                                class="pc-btn pc-btn-sm"
-                                on:click=move |_| { bridge.send(BridgeCommand::Discard); }
-                            >{move || tr(locale.get(), "common.clear")}</button>
-                        </Show>
-                    </div>
-
-                    <div class="pc-row" style="flex-wrap: wrap;">
-                        <Show when=move || !cycling_workouts.get().is_empty()>
-                            <select
-                                class="pc-select"
-                                style="width: auto; max-width: 220px;"
-                                aria-label="Quick workout select"
-                                prop:value=move || quick_workout_id.get()
-                                on:change=move |ev| quick_workout_id.set(event_target_value(&ev))
-                            >
-                                {move || cycling_workouts.get().into_iter().map(|w| view! {
-                                    <option value=w.id.clone()>{w.name}</option>
-                                }).collect_view()}
-                            </select>
-                            <button
-                                type="button"
-                                class="pc-btn pc-btn-sm"
-                                on:click=move |_| {
-                                    let wid = quick_workout_id.get_untracked();
-                                    let loc_now = locale.get_untracked();
-                                    if wid.is_empty() {
-                                        return;
-                                    }
-                                    quick_error.set(None);
-                                    spawn_local(async move {
-                                        if let Err(e) = launch_workout_on_trainer(wid, None, loc_now, bridge, on_navigate).await {
-                                            let _ = quick_error.try_set(Some(e));
-                                        }
-                                    });
-                                }
-                            >{move || tr(locale.get(), "common.load")}</button>
-                        </Show>
+                            class=move || if show_workout_picker.get() { "pc-btn pc-btn-primary" } else { "pc-btn" }
+                            on:click=move |_| show_workout_picker.update(|open| *open = !*open)
+                        >
+                            {move || tr(locale.get(), "ride.select_workout")}
+                        </button>
 
                         <Show when=move || !avail_routes.get().is_empty()>
                             <select
                                 class="pc-select"
-                                style="width: auto; max-width: 220px;"
-                                aria-label="Quick route select"
+                                aria-label=move || tr(locale.get(), "ride.select_route")
                                 prop:value=move || quick_route_id.get()
-                                on:change=move |ev| quick_route_id.set(event_target_value(&ev))
-                            >
-                                {move || avail_routes.get().into_iter().map(|r| view! {
-                                    <option value=r.id.clone()>{r.name}</option>
-                                }).collect_view()}
-                            </select>
-                            <button
-                                type="button"
-                                class="pc-btn pc-btn-sm"
-                                on:click=move |_| {
-                                    let rid = quick_route_id.get_untracked();
-                                    let loc_now = locale.get_untracked();
+                                on:change=move |ev| {
+                                    let rid = event_target_value(&ev);
+                                    quick_route_id.set(rid.clone());
                                     if rid.is_empty() {
                                         return;
                                     }
                                     if bridge.snapshot.get_untracked().has_active_ride() {
-                                        quick_error.set(Some(tr(loc_now, "ride.active_ride_guard").to_owned()));
+                                        quick_error.set(Some(tr(locale.get_untracked(), "ride.active_ride_guard").to_owned()));
                                         return;
                                     }
                                     let th = latest_thresholds.get_untracked();
@@ -917,9 +863,6 @@ pub fn RidePage(
                                     spawn_local(async move {
                                         match get_route(&rid).await {
                                             Ok(det) => {
-                                                if quick_error.try_get_untracked().is_none() {
-                                                    return;
-                                                }
                                                 let mut payload = det.route.to_route_payload(det.points, true, diff);
                                                 payload.loop_route = true;
                                                 bridge.send(BridgeCommand::LoadRoute {
@@ -930,6 +873,7 @@ pub fn RidePage(
                                                     weight_kg: weight,
                                                     route: payload,
                                                 });
+                                                mode_override.set(Some(WorkoutStepMode::Slope));
                                             }
                                             Err(e) => {
                                                 let _ = quick_error.try_set(Some(e));
@@ -937,18 +881,215 @@ pub fn RidePage(
                                         }
                                     });
                                 }
-                            >{move || tr(locale.get(), "common.load")}</button>
+                            >
+                                {move || avail_routes.get().into_iter().map(|r| view! {
+                                    <option value=r.id.clone()>{r.name}</option>
+                                }).collect_view()}
+                            </select>
                         </Show>
 
-                        <button
-                            type="button"
-                            class="pc-btn pc-btn-sm"
-                            on:click=move |_| {
-                                show_bridge_drawer.set(false);
-                                show_routes_drawer.update(|v| *v = !*v);
-                            }
-                        >{move || tr(locale.get(), "trainer.routes_editor")}</button>
+                        <Show when=move || {
+                            bridge.snapshot.get().telemetry.as_ref().is_some_and(|t| t.state == WorkoutExecutionState::Armed)
+                        }>
+                            <button
+                                type="button"
+                                class="pc-btn pc-btn-sm"
+                                on:click=move |_| {
+                                    bridge.send(BridgeCommand::Discard);
+                                }
+                            >
+                                {move || tr(locale.get(), "common.clear")}
+                            </button>
+                        </Show>
                     </div>
+
+                    <Show when=move || show_workout_picker.get()>
+                        <div class="pc-trainer-workout-picker">
+                            <div class="pc-between">
+                                <div>
+                                    <strong>{move || tr(locale.get(), "ride.select_workout")}</strong>
+                                    <div class="pc-muted" style="font-size: 0.78rem;">
+                                        {move || tr(locale.get(), "workouts.subtitle")}
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    class="pc-btn pc-btn-sm"
+                                    on:click=move |_| show_workout_picker.set(false)
+                                >
+                                    {move || tr(locale.get(), "common.close")}
+                                </button>
+                            </div>
+
+                            <div class="pc-trainer-workout-filters">
+                                <input
+                                    type="search"
+                                    class="pc-input"
+                                    placeholder=move || tr(locale.get(), "workouts.search_placeholder")
+                                    prop:value=move || workout_search.get()
+                                    on:input=move |ev| workout_search.set(event_target_value(&ev))
+                                />
+                                <select
+                                    class="pc-select"
+                                    prop:value=move || workout_category.get()
+                                    on:change=move |ev| workout_category.set(event_target_value(&ev))
+                                >
+                                    {CATEGORY_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                                        <option value=val>{move || tr(locale.get(), key)}</option>
+                                    }).collect_view()}
+                                </select>
+                                <select
+                                    class="pc-select"
+                                    prop:value=move || workout_duration.get().as_str()
+                                    on:change=move |ev| workout_duration.set(DurationFilter::from_code(&event_target_value(&ev)))
+                                >
+                                    {DURATION_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                                        <option value=val>{move || tr(locale.get(), key)}</option>
+                                    }).collect_view()}
+                                </select>
+                                <select
+                                    class="pc-select"
+                                    prop:value=move || workout_intensity.get().as_str()
+                                    on:change=move |ev| workout_intensity.set(IntensityFilter::from_code(&event_target_value(&ev)))
+                                >
+                                    {INTENSITY_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                                        <option value=val>{move || tr(locale.get(), key)}</option>
+                                    }).collect_view()}
+                                </select>
+                                <select
+                                    class="pc-select"
+                                    prop:value=move || workout_sort.get().as_str()
+                                    on:change=move |ev| workout_sort.set(WorkoutSort::from_code(&event_target_value(&ev)))
+                                >
+                                    {SORT_FILTER_OPTIONS.into_iter().map(|(val, key)| view! {
+                                        <option value=val>{move || tr(locale.get(), key)}</option>
+                                    }).collect_view()}
+                                </select>
+                            </div>
+
+                            {move || {
+                                let criteria = WorkoutFilterCriteria {
+                                    query: workout_search.get(),
+                                    sport: "cycling".to_owned(),
+                                    category: workout_category.get(),
+                                    duration: workout_duration.get(),
+                                    intensity: workout_intensity.get(),
+                                    sort: workout_sort.get(),
+                                };
+                                let filtered = criteria.filter_and_sort_workouts(&cycling_workouts.get());
+                                let loc = locale.get();
+                                if filtered.is_empty() {
+                                    return view! {
+                                        <div class="pc-card">
+                                            <p class="pc-muted">{tr(loc, "workouts.empty")}</p>
+                                            <button
+                                                type="button"
+                                                class="pc-btn pc-btn-sm"
+                                                on:click=move |_| {
+                                                    workout_search.set(String::new());
+                                                    workout_category.set("all".to_owned());
+                                                    workout_duration.set(DurationFilter::All);
+                                                    workout_intensity.set(IntensityFilter::All);
+                                                    workout_sort.set(WorkoutSort::Recent);
+                                                }
+                                            >
+                                                {tr(loc, "workouts.reset_filters")}
+                                            </button>
+                                        </div>
+                                    }.into_any();
+                                }
+
+                                view! {
+                                    <div class="pc-trainer-workout-grid">
+                                        {filtered.into_iter().map(|w| {
+                                            let wid = w.id.clone();
+                                            let wid_launch = w.id.clone();
+                                            let wid_class = w.id.clone();
+                                            let cycling_steps = match w.parsed_spec() {
+                                                Some(AnyWorkoutSpec::Cycling(ref spec)) => flatten_workout(spec, ftp_sig.get_untracked()).ok(),
+                                                _ => None,
+                                            };
+                                            view! {
+                                                <button
+                                                    type="button"
+                                                    class=move || if selected_workout_id.get().as_deref() == Some(wid_class.as_str()) {
+                                                        "pc-trainer-workout-card pc-trainer-workout-card-selected"
+                                                    } else {
+                                                        "pc-trainer-workout-card"
+                                                    }
+                                                    on:click=move |_| {
+                                                        selected_workout_id.set(Some(wid.clone()));
+                                                        quick_workout_id.set(wid_launch.clone());
+                                                        quick_error.set(None);
+                                                        manual_mode_active.set(false);
+                                                        mode_override.set(Some(WorkoutStepMode::Erg));
+                                                        let wid = wid_launch.clone();
+                                                        let loc_now = locale.get_untracked();
+                                                        spawn_local(async move {
+                                                            if let Err(e) = launch_workout_on_trainer(wid, None, loc_now, bridge, on_navigate).await {
+                                                                let _ = quick_error.try_set(Some(e));
+                                                            }
+                                                        });
+                                                    }
+                                                >
+                                                    <div class="pc-trainer-workout-card-head">
+                                                        <div class="pc-row">
+                                                            <span class="pc-pill">{tr_sport(loc, w.effective_sport())}</span>
+                                                            <span class="pc-pill">{tr_category(loc, &w.category)}</span>
+                                                        </div>
+                                                        <span class="pc-muted" style="font-size: 0.78rem;">
+                                                            {format_duration_clock(w.duration_s)}
+                                                            {w.predicted_tss.map(|t| format!(" · {:.0} TSS", t)).unwrap_or_default()}
+                                                        </span>
+                                                    </div>
+                                                    <strong class="pc-trainer-workout-card-title">{w.name.clone()}</strong>
+                                                    {(!w.description.is_empty()).then(|| view! {
+                                                        <span class="pc-muted pc-trainer-workout-card-description">{w.description.clone()}</span>
+                                                    })}
+                                                    {cycling_steps.map(|steps| {
+                                                        let selected_steps = steps.clone();
+                                                        let compact_steps = steps.clone();
+                                                        let wid_selected = wid.clone();
+                                                        let wid_compact = wid.clone();
+                                                        let selected_step_sig = RwSignal::new(selected_steps);
+                                                        let compact_step_sig = RwSignal::new(compact_steps);
+                                                        let selected_step_signal =
+                                                            Signal::derive(move || selected_step_sig.get());
+                                                        let compact_step_signal =
+                                                            Signal::derive(move || compact_step_sig.get());
+                                                        view! {
+                                                            <>
+                                                                <Show when=move || selected_workout_id.get().as_deref() == Some(wid_selected.as_str())>
+                                                                    <LiveWorkoutChart
+                                                                        steps=selected_step_signal
+                                                                        ftp_watts=ftp_sig
+                                                                        height=220.0
+                                                                        interactive=true
+                                                                        compact=false
+                                                                        locale=locale
+                                                                    />
+                                                                </Show>
+                                                                <Show when=move || selected_workout_id.get().as_deref() != Some(wid_compact.as_str())>
+                                                                    <LiveWorkoutChart
+                                                                        steps=compact_step_signal
+                                                                        ftp_watts=ftp_sig
+                                                                        height=105.0
+                                                                        interactive=true
+                                                                        compact=true
+                                                                        locale=locale
+                                                                    />
+                                                                </Show>
+                                                            </>
+                                                        }
+                                                    })}
+                                                </button>
+                                            }
+                                        }).collect_view()}
+                                    </div>
+                                }.into_any()
+                            }}
+                        </div>
+                    </Show>
                 </div>
             </Show>
 
@@ -992,6 +1133,16 @@ pub fn RidePage(
                     t.as_ref().is_some_and(|v| v.synthetic_route && v.total_steps <= 1);
                 let rem = t.as_ref().map_or(0, |v| v.step_remaining_s);
                 let bias = t.as_ref().map_or(100, |v| v.erg_bias_pct);
+                let weight_kg = weight_kg_sig.get();
+                let watts_per_kg = watts
+                    .zip(weight_kg)
+                    .and_then(|(w, kg)| {
+                        if kg > 0.0 {
+                            Some(f64::from(w) / kg)
+                        } else {
+                            None
+                        }
+                    });
                 let step_lbl = t
                     .as_ref()
                     .and_then(|v| v.step_label.clone())
@@ -1011,7 +1162,7 @@ pub fn RidePage(
                 };
 
                 view! {
-                    <div class="pc-grid pc-grid-5">
+                    <div class="pc-grid pc-grid-6">
                         <div class="pc-card pc-hud-kpi" style=format!("border-top: 3px solid {zone_border};")>
                             <div class="pc-between">
                                 <span class="pc-kpi-label">{tr(loc, "ride.power_3s")}</span>
@@ -1027,6 +1178,13 @@ pub fn RidePage(
                                     .or_else(|| grade.map(|g| format!("{} {g:+.1}%", tr(loc, "ride.grade_label"))))
                                     .unwrap_or_default()}
                             </div>
+                        </div>
+                        <div class="pc-card pc-hud-kpi">
+                            <div class="pc-kpi-label">{tr(loc, "ride.watts_per_kg")}</div>
+                            <div class="pc-hud-value">
+                                {watts_per_kg.map_or_else(|| "--".to_owned(), |value| format!("{value:.2}"))}
+                            </div>
+                            <div class="pc-muted" style="font-size: 0.8rem;">"W/kg"</div>
                         </div>
                         <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{tr(loc, "common.heart_rate")}</div>
@@ -1065,7 +1223,8 @@ pub fn RidePage(
             }}
 
             // 2-Column Interactive Workout + Route Stage (expands full width when no GPS route)
-            <div class=move || if has_map_points.get() { "pc-ride-stage" } else { "pc-ride-stage pc-ride-stage-solo" }>
+            <div class=move || if stage_is_sim.get() && has_map_points.get() { "pc-ride-stage pc-ride-stage-sim" } else { "pc-ride-stage pc-ride-stage-solo" }>
+                <Show when=move || !stage_is_sim.get() || !has_map_points.get()>
                 <div class="pc-ride-stage-main pc-stack">
                     <LiveWorkoutChart
                         steps=steps_sig
@@ -1156,8 +1315,9 @@ pub fn RidePage(
                         />
                     </Show>
                 </div>
+                </Show>
 
-                <Show when=move || has_map_points.get()>
+                <Show when=move || stage_is_sim.get() && has_map_points.get()>
                     <div class="pc-ride-stage-map pc-stack">
                         {move || {
                             let loc = locale.get();
@@ -1190,7 +1350,7 @@ pub fn RidePage(
                             rider_pos=rider_pos_sig
                             hover_pos=hover_map_pos
                             locale=loc_sig
-                            height=340.0
+                            height=440.0
                         />
                     </div>
                 </Show>
@@ -1244,6 +1404,7 @@ pub fn RidePage(
                                         type="button"
                                         class=if active_mode == Some(WorkoutStepMode::Erg) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
                                         on:click=move |_| {
+                                            manual_mode_active.set(false);
                                             mode_override.set(Some(WorkoutStepMode::Erg));
                                             bridge.send(BridgeCommand::SetRouteMode {
                                                 sim_mode: false,
@@ -1278,6 +1439,7 @@ pub fn RidePage(
                                         class=if active_mode == Some(WorkoutStepMode::Slope) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
                                         disabled=!route_loaded
                                         on:click=move |_| {
+                                            manual_mode_active.set(false);
                                             mode_override.set(Some(WorkoutStepMode::Slope));
                                             bridge.send(BridgeCommand::SetRouteMode {
                                                 sim_mode: true,
@@ -1289,6 +1451,7 @@ pub fn RidePage(
                                         type="button"
                                         class=if active_mode == Some(WorkoutStepMode::Resistance) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
                                         on:click=move |_| {
+                                            manual_mode_active.set(false);
                                             mode_override.set(Some(WorkoutStepMode::Resistance));
                                             bridge.send(BridgeCommand::SetManualTarget {
                                                 mode: WorkoutStepMode::Resistance,
@@ -1298,6 +1461,13 @@ pub fn RidePage(
                                             });
                                         }
                                     >{tr(loc, "ride.mode_res")}</button>
+                                    <button
+                                        type="button"
+                                        class=move || if manual_mode_active.get() { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
+                                        on:click=move |_| {
+                                            manual_mode_active.set(true);
+                                        }
+                                    >{tr(loc, "activity.source_manual")}</button>
                                 </div>
 
                                 {(active_mode == Some(WorkoutStepMode::Slope) && route_loaded).then(|| view! {
@@ -1364,64 +1534,67 @@ pub fn RidePage(
                     }
                 }}
 
-                <hr class="pc-divider" />
-                <div class="pc-grid pc-grid-4">
-                    <div class="pc-row">
-                        <input type="number" class="pc-input" style="max-width: 95px;" prop:value=move || manual_watts.get().to_string() on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse::<u16>() { manual_watts.set(v); }
-                        } />
-                        <button class="pc-btn pc-btn-sm" on:click=move |_| {
-                            mode_override.set(Some(WorkoutStepMode::Erg));
-                            bridge.send(BridgeCommand::SetManualTarget {
-                                mode: WorkoutStepMode::Erg,
-                                watts: Some(manual_watts.get_untracked()),
-                                grade_pct: None,
-                                resistance_pct: None,
-                            });
-                        }>{move || tr(locale.get(), "ride.set_erg")}</button>
+                <Show when=move || manual_mode_active.get()>
+                    <hr class="pc-divider" />
+                    <div class="pc-grid pc-grid-4">
+                        <div class="pc-row">
+                            <input type="number" class="pc-input" style="max-width: 95px;" prop:value=move || manual_watts.get().to_string() on:input=move |ev| {
+                                if let Ok(v) = event_target_value(&ev).parse::<u16>() { manual_watts.set(v); }
+                            } />
+                            <button class="pc-btn pc-btn-sm" on:click=move |_| {
+                                mode_override.set(Some(WorkoutStepMode::Erg));
+                                bridge.send(BridgeCommand::SetManualTarget {
+                                    mode: WorkoutStepMode::Erg,
+                                    watts: Some(manual_watts.get_untracked()),
+                                    grade_pct: None,
+                                    resistance_pct: None,
+                                });
+                            }>{move || tr(locale.get(), "ride.set_erg")}</button>
+                        </div>
+                        <div class="pc-row">
+                            <input type="number" step="0.5" class="pc-input" style="max-width: 95px;" prop:value=move || format!("{:.1}", manual_grade.get()) on:input=move |ev| {
+                                if let Ok(v) = event_target_value(&ev).parse::<f64>() { manual_grade.set(v); }
+                            } />
+                            <button class="pc-btn pc-btn-sm" on:click=move |_| {
+                                mode_override.set(Some(WorkoutStepMode::Slope));
+                                bridge.send(BridgeCommand::SetManualTarget {
+                                    mode: WorkoutStepMode::Slope,
+                                    watts: None,
+                                    grade_pct: Some(manual_grade.get_untracked()),
+                                    resistance_pct: None,
+                                });
+                            }>{move || tr(locale.get(), "ride.set_slope")}</button>
+                        </div>
+                        <div class="pc-row">
+                            <input type="number" step="5" class="pc-input" style="max-width: 95px;" prop:value=move || format!("{:.0}", manual_res.get()) on:input=move |ev| {
+                                if let Ok(v) = event_target_value(&ev).parse::<f64>() { manual_res.set(v); }
+                            } />
+                            <button class="pc-btn pc-btn-sm" on:click=move |_| {
+                                mode_override.set(Some(WorkoutStepMode::Resistance));
+                                bridge.send(BridgeCommand::SetManualTarget {
+                                    mode: WorkoutStepMode::Resistance,
+                                    watts: None,
+                                    grade_pct: None,
+                                    resistance_pct: Some(manual_res.get_untracked()),
+                                });
+                            }>{move || tr(locale.get(), "ride.set_resistance")}</button>
+                        </div>
+                        <div class="pc-row" style="justify-content: flex-end;">
+                            <button
+                                type="button"
+                                class="pc-btn pc-btn-sm"
+                                on:click=move |_| {
+                                    manual_mode_active.set(false);
+                                    mode_override.set(None);
+                                    bridge.send(BridgeCommand::ClearManualTarget);
+                                }
+                            >{move || tr(locale.get(), "ride.return_auto")}</button>
+                        </div>
                     </div>
-                    <div class="pc-row">
-                        <input type="number" step="0.5" class="pc-input" style="max-width: 95px;" prop:value=move || format!("{:.1}", manual_grade.get()) on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse::<f64>() { manual_grade.set(v); }
-                        } />
-                        <button class="pc-btn pc-btn-sm" on:click=move |_| {
-                            mode_override.set(Some(WorkoutStepMode::Slope));
-                            bridge.send(BridgeCommand::SetManualTarget {
-                                mode: WorkoutStepMode::Slope,
-                                watts: None,
-                                grade_pct: Some(manual_grade.get_untracked()),
-                                resistance_pct: None,
-                            });
-                        }>{move || tr(locale.get(), "ride.set_slope")}</button>
+                    <div class="pc-muted" style="font-size: 0.78rem;">
+                        {move || tr(locale.get(), "ride.shortcuts_hint")}
                     </div>
-                    <div class="pc-row">
-                        <input type="number" step="5" class="pc-input" style="max-width: 95px;" prop:value=move || format!("{:.0}", manual_res.get()) on:input=move |ev| {
-                            if let Ok(v) = event_target_value(&ev).parse::<f64>() { manual_res.set(v); }
-                        } />
-                        <button class="pc-btn pc-btn-sm" on:click=move |_| {
-                            mode_override.set(Some(WorkoutStepMode::Resistance));
-                            bridge.send(BridgeCommand::SetManualTarget {
-                                mode: WorkoutStepMode::Resistance,
-                                watts: None,
-                                grade_pct: None,
-                                resistance_pct: Some(manual_res.get_untracked()),
-                            });
-                        }>{move || tr(locale.get(), "ride.set_resistance")}</button>
-                    </div>
-                    <div class="pc-row" style="justify-content: flex-end;">
-                        <button
-                            type="button"
-                            class="pc-btn pc-btn-sm"
-                            on:click=move |_| {
-                                mode_override.set(None);
-                                bridge.send(BridgeCommand::ClearManualTarget);
-                            }
-                        >{move || tr(locale.get(), "ride.return_auto")}</button>
-                    </div>
-                </div>
-                <div class="pc-muted" style="font-size: 0.78rem;">
-                    {move || tr(locale.get(), "ride.shortcuts_hint")}
-                </div>
+                </Show>
             </div>
 
             <Show when=move || show_finish_modal.get()>

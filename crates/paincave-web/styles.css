@@ -65,91 +65,11 @@ button {
   flex-direction: column;
 }
 
-.pc-utilities {
-  position: absolute;
-  top: 0.75rem;
-  right: 1.25rem;
-  z-index: 40;
-}
-
-.pc-profile-menu {
-  position: relative;
-}
-
-.pc-profile-button {
-  min-height: 2rem;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
-  padding: 0.36rem 0.58rem;
-  border: 1px solid transparent;
-  border-radius: 0.65rem;
-  background: transparent;
-  color: var(--pc-text-secondary);
-  font-size: 0.82rem;
-  font-weight: 600;
-}
-
-.pc-profile-button:hover,
-.pc-profile-button[aria-expanded="true"] {
-  border-color: var(--pc-border);
-  background: var(--pc-inset);
-  color: var(--pc-text);
-}
-
-.pc-profile-name {
-  max-width: 180px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.pc-profile-chevron {
-  width: 0.65rem;
-  color: var(--pc-text-muted);
-  font-size: 0.78rem;
-  line-height: 1;
-  transform: translateY(-0.05rem);
-}
-
-.pc-profile-dropdown {
-  position: absolute;
-  top: calc(100% + 0.42rem);
-  right: 0;
-  z-index: 40;
-  min-width: 190px;
-  display: flex;
-  flex-direction: column;
-  gap: 0.12rem;
-  padding: 0.35rem;
-  border: 1px solid var(--pc-border);
-  border-radius: 0.75rem;
-  background: var(--pc-card);
-  box-shadow: 0 12px 28px rgba(29, 29, 31, 0.12);
-}
-
-.pc-profile-dropdown button {
-  width: 100%;
-  min-height: 2.35rem;
-  border: 0;
-  border-radius: 0.55rem;
-  background: transparent;
-  color: var(--pc-text);
-  text-align: left;
-  padding: 0.48rem 0.65rem;
-  font-size: 0.84rem;
-  font-weight: 600;
-}
-
-.pc-profile-dropdown button:hover {
-  background: var(--pc-inset);
-}
-
 .pc-main {
   max-width: 1380px;
   width: 100%;
   margin: 0 auto;
-  padding: 3.25rem 1.25rem 1.25rem;
+  padding: 1.25rem;
   flex: 1;
 }
 
@@ -175,6 +95,11 @@ button {
   gap: 1rem;
   flex-wrap: wrap;
   margin-bottom: 1.2rem;
+}
+
+.pc-page-back {
+  display: inline-flex;
+  margin-bottom: 0.55rem;
 }
 
 .pc-h1 {
@@ -1097,6 +1022,14 @@ button {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.pc-ride-stage.pc-ride-stage-sim {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.pc-ride-stage.pc-ride-stage-sim .pc-ride-stage-map {
+  width: 100%;
+}
+
 @media (max-width: 1024px) {
   .pc-ride-stage {
     grid-template-columns: minmax(0, 1fr);
@@ -1468,6 +1401,113 @@ button {
   background: var(--pc-card);
 }
 
+.pc-trainer-selector {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 0.75rem;
+  overflow: hidden;
+}
+
+.pc-trainer-selector-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.pc-trainer-selector-bar .pc-select {
+  max-width: 260px;
+}
+
+.pc-trainer-workout-picker {
+  max-height: min(72vh, 760px);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--pc-border);
+  animation: pc-picker-reveal 180ms ease-out;
+}
+
+@keyframes pc-picker-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.pc-trainer-workout-filters {
+  display: grid;
+  grid-template-columns: minmax(180px, 1.4fr) repeat(4, minmax(130px, 0.7fr));
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.pc-trainer-workout-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(250px, 1fr));
+  gap: 0.75rem;
+  align-items: start;
+}
+
+.pc-trainer-workout-card {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.8rem;
+  border: 1px solid var(--pc-border);
+  border-radius: 0.85rem;
+  background: var(--pc-card);
+  color: var(--pc-text);
+  text-align: left;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    transform 140ms ease;
+}
+
+.pc-trainer-workout-card:hover {
+  border-color: var(--pc-border-strong);
+  background: var(--pc-inset);
+  transform: translateY(-1px);
+}
+
+.pc-trainer-workout-card-selected {
+  grid-column: 1 / -1;
+  border-color: var(--pc-accent);
+  background: linear-gradient(135deg, rgba(47, 118, 87, 0.07), var(--pc-card) 45%);
+  box-shadow: 0 8px 24px rgba(47, 118, 87, 0.08);
+}
+
+.pc-trainer-workout-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  width: 100%;
+}
+
+.pc-trainer-workout-card-title {
+  font-size: 1rem;
+  line-height: 1.25;
+}
+
+.pc-trainer-workout-card-selected .pc-trainer-workout-card-title {
+  font-size: 1.25rem;
+}
+
+.pc-trainer-workout-card-description {
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
 .pc-trainer-quick-start > .pc-row {
   min-width: 0;
   padding: 0.2rem 0;
@@ -1498,7 +1538,7 @@ button {
 
 @media (max-width: 980px) {
   .pc-main {
-    padding: 3rem 1rem 1rem;
+    padding: 1rem;
   }
 
   .pc-trainer-quick-start {
@@ -1512,16 +1552,41 @@ button {
     padding-top: 0.7rem;
     justify-content: flex-start;
   }
+
+  .pc-trainer-workout-filters {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 @media (max-width: 640px) {
-  .pc-utilities {
-    top: 0.55rem;
-    right: 0.75rem;
+  .pc-overview-header {
+    align-items: flex-start;
+  }
+
+  .pc-overview-header > .pc-row {
+    flex-wrap: nowrap;
+  }
+
+  .pc-trainer-selector-bar {
+    align-items: stretch;
+  }
+
+  .pc-trainer-selector-bar > .pc-btn,
+  .pc-trainer-selector-bar > .pc-select {
+    width: 100%;
+    max-width: none;
+  }
+
+  .pc-trainer-workout-filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pc-trainer-workout-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .pc-main {
-    padding: 2.75rem 0.75rem 0.75rem;
+    padding: 0.75rem;
   }
 
   .pc-workouts-controls > .pc-between {
@@ -1590,6 +1655,33 @@ button {
 .pc-dashboard-header {
   align-items: center;
   margin-bottom: 0.1rem;
+}
+
+.pc-overview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.15rem;
+}
+
+.pc-overview-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+  min-height: 2.35rem;
+  border: 1px solid transparent;
+  border-radius: 0.65rem;
+  background: transparent;
+  color: var(--pc-text);
+  padding: 0.38rem 0.48rem;
+  font-weight: 700;
+  font-size: 0.92rem;
+}
+
+.pc-overview-button:hover {
+  border-color: var(--pc-border);
+  background: var(--pc-inset);
 }
 
 .pc-dashboard-hero {
@@ -1662,7 +1754,7 @@ button {
 
 .pc-dashboard-actions {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.65rem;
 }
 
@@ -2048,10 +2140,6 @@ button {
 }
 
 @media (max-width: 640px) {
-  .pc-profile-name {
-    display: none;
-  }
-
   .pc-dashboard-header {
     align-items: stretch;
   }

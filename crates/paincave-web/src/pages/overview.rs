@@ -5,7 +5,7 @@ use leptos::prelude::*;
 use paincave_core::physiology::js_round;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::client::{get_biometrics, get_calendar, get_fitness_overview, get_rides};
+use crate::api::client::{get_biometrics, get_calendar, get_fitness_overview, get_rides, logout};
 use crate::api::{
     AthleteThreshold, BiometricsDayRow, BiometricsResponse, FitnessOverviewResponse,
     PlannedSessionRecord, RideRecord,
@@ -23,6 +23,7 @@ pub fn OverviewPage(
     latest_thresholds: Signal<Option<AthleteThreshold>>,
     bridge: BridgeHandle,
     on_navigate: Callback<AppRoute>,
+    on_signed_out: Callback<()>,
 ) -> impl IntoView {
     let fitness = RwSignal::new(Option::<FitnessOverviewResponse>::None);
     let biometrics = RwSignal::new(Option::<BiometricsResponse>::None);
@@ -39,6 +40,13 @@ pub fn OverviewPage(
     let today_s_train = today_s.clone();
     let today_s_hero = today_s.clone();
     let today_s_week = today_s.clone();
+
+    let sign_out = move |_| {
+        spawn_local(async move {
+            let _ = logout().await;
+            on_signed_out.run(());
+        });
+    };
 
     Effect::new(move |_| {
         let _tick = refresh_tick.get();
@@ -110,6 +118,32 @@ pub fn OverviewPage(
 
     view! {
         <div class="pc-dashboard">
+            <div class="pc-overview-header">
+                <button
+                    type="button"
+                    class="pc-overview-button"
+                    on:click=move |_| on_navigate.run(AppRoute::Overview)
+                >
+                    <span class="pc-logo-dot"></span>
+                    <span>{move || tr(locale.get(), "nav.overview")}</span>
+                </button>
+                <div class="pc-row">
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-secondary"
+                        on:click=move |_| on_navigate.run(AppRoute::Settings)
+                    >
+                        {move || tr(locale.get(), "nav.settings")}
+                    </button>
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-secondary"
+                        on:click=sign_out
+                    >
+                        {move || tr(locale.get(), "settings.sign_out")}
+                    </button>
+                </div>
+            </div>
             {move || error_msg.get().map(|e| view! { <div class="pc-alert pc-alert-error">{e}</div> })}
 
             <div class="pc-dashboard-hero pc-card">
@@ -173,13 +207,6 @@ pub fn OverviewPage(
                     >
                         <span class="pc-action-title">{move || tr(locale.get(), "overview.open_calendar")}</span>
                         <span class="pc-action-hint">{move || tr(locale.get(), "overview.open_calendar_hint")}</span>
-                    </button>
-                    <button
-                        class="pc-action-card"
-                        on:click=move |_| on_navigate.run(AppRoute::Workouts)
-                    >
-                        <span class="pc-action-title">{move || tr(locale.get(), "nav.workouts")}</span>
-                        <span class="pc-action-hint">{move || tr(locale.get(), "overview.open_workouts_hint")}</span>
                     </button>
                 </div>
             </div>
