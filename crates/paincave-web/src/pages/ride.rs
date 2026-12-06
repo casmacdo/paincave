@@ -136,6 +136,7 @@ pub fn RidePage(
                         weight_kg: weight,
                         route: payload,
                     });
+                    mode_override.set(Some(WorkoutStepMode::Slope));
                 }
                 Err(e) => {
                     let _ = quick_error.try_set(Some(e));
@@ -849,6 +850,7 @@ pub fn RidePage(
                                     if rid.is_empty() {
                                         return;
                                     }
+                                    manual_mode_active.set(false);
                                     if bridge.snapshot.get_untracked().has_active_ride() {
                                         quick_error.set(Some(tr(locale.get_untracked(), "ride.active_ride_guard").to_owned()));
                                         return;
@@ -1128,7 +1130,6 @@ pub fn RidePage(
                 let cad = t.as_ref().and_then(|v| v.cadence_rpm);
                 let target_cad = t.as_ref().and_then(|v| v.target_cadence_rpm);
                 let speed = t.as_ref().and_then(|v| v.speed_kph);
-                let elapsed = t.as_ref().map_or(0, |v| v.elapsed_s);
                 let open_ended_route =
                     t.as_ref().is_some_and(|v| v.synthetic_route && v.total_steps <= 1);
                 let rem = t.as_ref().map_or(0, |v| v.step_remaining_s);
@@ -1162,7 +1163,7 @@ pub fn RidePage(
                 };
 
                 view! {
-                    <div class="pc-grid pc-grid-6">
+                    <div class=move || if open_ended_route { "pc-grid pc-grid-5" } else { "pc-grid pc-grid-6" }>
                         <div class="pc-card pc-hud-kpi" style=format!("border-top: 3px solid {zone_border};")>
                             <div class="pc-between">
                                 <span class="pc-kpi-label">{tr(loc, "ride.power_3s")}</span>
@@ -1201,13 +1202,12 @@ pub fn RidePage(
                                 )}
                             </div>
                         </div>
-                        <div class="pc-card pc-hud-kpi">
-                            <div class="pc-kpi-label">{step_lbl}</div>
-                            <div class="pc-hud-value">
-                                {format_duration_clock(if open_ended_route { elapsed } else { rem })}
+                        <Show when=move || !open_ended_route>
+                            <div class="pc-card pc-hud-kpi">
+                                <div class="pc-kpi-label">{step_lbl.clone()}</div>
+                                <div class="pc-hud-value">{format_duration_clock(rem)}</div>
                             </div>
-                            <div class="pc-muted" style="font-size: 0.8rem;">{format!("{} {}", tr(loc, "ride.elapsed"), format_duration_clock(elapsed))}</div>
-                        </div>
+                        </Show>
                         <div class="pc-card pc-hud-kpi">
                             <div class="pc-kpi-label">{tr(loc, "common.speed")}</div>
                             <div class="pc-hud-value">{speed.map_or_else(|| "--".to_owned(), |s| format!("{s:.1}"))}</div>
@@ -1447,20 +1447,6 @@ pub fn RidePage(
                                             });
                                         }
                                     >{tr(loc, "ride.mode_sim")}</button>
-                                    <button
-                                        type="button"
-                                        class=if active_mode == Some(WorkoutStepMode::Resistance) { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
-                                        on:click=move |_| {
-                                            manual_mode_active.set(false);
-                                            mode_override.set(Some(WorkoutStepMode::Resistance));
-                                            bridge.send(BridgeCommand::SetManualTarget {
-                                                mode: WorkoutStepMode::Resistance,
-                                                watts: None,
-                                                grade_pct: None,
-                                                resistance_pct: Some(manual_res.get_untracked()),
-                                            });
-                                        }
-                                    >{tr(loc, "ride.mode_res")}</button>
                                     <button
                                         type="button"
                                         class=move || if manual_mode_active.get() { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
