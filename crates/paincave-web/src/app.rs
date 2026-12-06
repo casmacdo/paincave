@@ -147,6 +147,12 @@ pub fn App() -> impl IntoView {
                                 </button>
                                 <nav class="pc-nav">
                                     <button
+                                        class=move || if route.get() == AppRoute::Overview { "pc-nav-btn active" } else { "pc-nav-btn" }
+                                        on:click=move |_| navigate.run(AppRoute::Overview)
+                                    >
+                                        {move || tr(locale.get(), "nav.overview")}
+                                    </button>
+                                    <button
                                         class=move || if route.get() == AppRoute::Workouts { "pc-nav-btn active" } else { "pc-nav-btn" }
                                         on:click=move |_| navigate.run(AppRoute::Workouts)
                                     >
