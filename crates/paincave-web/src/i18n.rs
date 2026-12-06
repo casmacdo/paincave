@@ -275,6 +275,9 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "overview.open_calendar_hint" => {
             ("Planifier ou revoir une séance", "Plan or review a session")
         }
+        "overview.open_workouts_hint" => {
+            ("Choisir ou lancer une séance", "Choose or start a workout")
+        }
         "overview.import_fit_hint" => ("Importer une activité", "Import an activity"),
         "overview.what_done" => ("Ce que vous avez fait", "What you've done"),
         "overview.view_all" => ("Tout voir", "View all"),
@@ -1018,6 +1021,13 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Connecteur IA distant (Remote MCP)",
             "Remote MCP — Planning & Analysis",
         ),
+        "settings.memory_title" => ("Mémoire IA", "AI Memory"),
+        "settings.memory_hint" => (
+            "Repères durables que votre assistant utilise pour personnaliser les conseils.",
+            "Durable context your assistant uses to personalize guidance.",
+        ),
+        "settings.memory_empty" => ("Aucun repère actif.", "No active memory items."),
+        "settings.memory_archive" => ("Archiver", "Archive"),
         "auth.sign_in" => ("Se connecter", "Sign In"),
         "auth.create_owner" => ("Créer le compte principal", "Create Owner Account"),
         "auth.owner_setup" => ("Configuration initiale", "Owner Setup"),

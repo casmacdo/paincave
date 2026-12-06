@@ -5,12 +5,11 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::client::{clear_api_get_cache, get_me, get_profile};
+use crate::api::client::{clear_api_get_cache, get_me, get_profile, logout};
 use crate::api::{AthleteThreshold, AuthState, ProfileResponse};
 use crate::auto_update::start_version_auto_reloader;
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::auth_screen::AuthScreen;
-use crate::components::trainer_menu::TrainerMenu;
 use crate::i18n::{Locale, load_initial_locale, persist_locale, tr};
 use crate::pages::analytics::AnalyticsPage;
 use crate::pages::calendar::CalendarPage;
@@ -44,6 +43,7 @@ pub fn App() -> impl IntoView {
     let auth_loaded = RwSignal::new(false);
     let profile_data = RwSignal::new(Option::<ProfileResponse>::None);
     let audio_enabled = RwSignal::new(true);
+    let profile_menu_open = RwSignal::new(false);
 
     // Persistent bridge WebSocket & safe auto-update checker live at app root
     let bridge = BridgeHandle::connect_persistent();
@@ -53,6 +53,7 @@ pub fn App() -> impl IntoView {
     if let Some(win) = web_sys::window() {
         let on_hash = Closure::<dyn FnMut()>::new(move || {
             route.set(AppRoute::from_hash(&read_current_hash()));
+            profile_menu_open.set(false);
         });
         let _ =
             win.add_event_listener_with_callback("hashchange", on_hash.as_ref().unchecked_ref());
@@ -85,6 +86,7 @@ pub fn App() -> impl IntoView {
 
     let navigate = Callback::new(move |next: AppRoute| {
         route.set(next);
+        profile_menu_open.set(false);
         write_current_hash(next);
     });
 
@@ -141,47 +143,13 @@ pub fn App() -> impl IntoView {
                     <header class="pc-topbar">
                         <div class="pc-topbar-inner">
                             <div class="pc-row">
-                                <button class="pc-logo-btn" on:click=move |_| navigate.run(AppRoute::Overview)>
+                                <button
+                                    class=move || if route.get() == AppRoute::Overview { "pc-logo-btn active" } else { "pc-logo-btn" }
+                                    on:click=move |_| navigate.run(AppRoute::Overview)
+                                >
                                     <span class="pc-logo-dot"></span>
                                     <span>"PainCave"</span>
                                 </button>
-                                <nav class="pc-nav">
-                                    <button
-                                        class=move || if route.get() == AppRoute::Overview { "pc-nav-btn active" } else { "pc-nav-btn" }
-                                        on:click=move |_| navigate.run(AppRoute::Overview)
-                                    >
-                                        {move || tr(locale.get(), "nav.overview")}
-                                    </button>
-                                    <button
-                                        class=move || if route.get() == AppRoute::Workouts { "pc-nav-btn active" } else { "pc-nav-btn" }
-                                        on:click=move |_| navigate.run(AppRoute::Workouts)
-                                    >
-                                        {move || tr(locale.get(), "nav.workouts")}
-                                    </button>
-                                    <Show when=move || indoor_trainer_enabled.get()>
-                                        <TrainerMenu
-                                            locale=locale
-                                            route=route
-                                            bridge=bridge.snapshot
-                                            on_navigate=navigate
-                                        />
-                                    </Show>
-                                    {[
-                                        (AppRoute::Calendar, "nav.calendar"),
-                                        (AppRoute::Trends, "nav.trends"),
-                                        (AppRoute::Measurements, "nav.measurements"),
-                                        (AppRoute::Settings, "nav.settings"),
-                                    ].into_iter().map(|(tab, key)| {
-                                        view! {
-                                            <button
-                                                class=move || if route.get() == tab { "pc-nav-btn active" } else { "pc-nav-btn" }
-                                                on:click=move |_| navigate.run(tab)
-                                            >
-                                                {move || tr(locale.get(), key)}
-                                            </button>
-                                        }
-                                    }).collect_view()}
-                                </nav>
                             </div>
 
                             <div class="pc-row">
@@ -199,17 +167,50 @@ pub fn App() -> impl IntoView {
                                         persist_locale(Locale::En);
                                     }
                                 >"EN"</button>
-                                <span class="pc-pill">
-                                    {move || {
-                                        let loc = locale.get();
-                                        profile_data
-                                            .get()
-                                            .map(|p| p.profile.display_name)
-                                            .filter(|s| !s.is_empty())
-                                            .or_else(|| auth_state.get().and_then(|s| s.user).map(|u| u.name))
-                                            .unwrap_or_else(|| tr(loc, "common.athlete").to_owned())
-                                    }}
-                                </span>
+                                <div class="pc-profile-menu">
+                                    <button
+                                        class="pc-profile-button"
+                                        aria-expanded=move || profile_menu_open.get()
+                                        on:click=move |_| profile_menu_open.update(|open| *open = !*open)
+                                    >
+                                        <span class="pc-profile-name">
+                                            {move || {
+                                                let loc = locale.get();
+                                                profile_data
+                                                    .get()
+                                                    .map(|p| p.profile.display_name)
+                                                    .filter(|s| !s.is_empty())
+                                                    .or_else(|| auth_state.get().and_then(|s| s.user).map(|u| u.name))
+                                                    .unwrap_or_else(|| tr(loc, "common.athlete").to_owned())
+                                            }}
+                                        </span>
+                                        <span class="pc-profile-chevron">"⌄"</span>
+                                    </button>
+                                    <Show when=move || profile_menu_open.get()>
+                                        <div class="pc-profile-dropdown" role="menu">
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                on:click=move |_| navigate.run(AppRoute::Settings)
+                                            >
+                                                {move || tr(locale.get(), "nav.settings")}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                on:click=move |_| {
+                                                    profile_menu_open.set(false);
+                                                    spawn_local(async move {
+                                                        let _ = logout().await;
+                                                        handle_signed_out.run(());
+                                                    });
+                                                }
+                                            >
+                                                {move || tr(locale.get(), "settings.sign_out")}
+                                            </button>
+                                        </div>
+                                    </Show>
+                                </div>
                             </div>
                         </div>
                     </header>

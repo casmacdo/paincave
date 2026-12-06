@@ -98,6 +98,15 @@ button {
   color: var(--pc-text);
 }
 
+.pc-logo-btn.active {
+  background: var(--pc-inset);
+  color: var(--pc-accent);
+}
+
+.pc-logo-btn.active .pc-logo-dot {
+  box-shadow: 0 0 0 3px rgba(47, 118, 87, 0.12);
+}
+
 .pc-logo-dot {
   width: 0.7rem;
   height: 0.7rem;
@@ -131,6 +140,79 @@ button {
 .pc-nav-btn.active {
   background: var(--pc-accent);
   color: #ffffff;
+}
+
+.pc-profile-menu {
+  position: relative;
+}
+
+.pc-profile-button {
+  min-height: 2rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.36rem 0.58rem;
+  border: 1px solid transparent;
+  border-radius: 0.65rem;
+  background: transparent;
+  color: var(--pc-text-secondary);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.pc-profile-button:hover,
+.pc-profile-button[aria-expanded="true"] {
+  border-color: var(--pc-border);
+  background: var(--pc-inset);
+  color: var(--pc-text);
+}
+
+.pc-profile-name {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pc-profile-chevron {
+  width: 0.65rem;
+  color: var(--pc-text-muted);
+  font-size: 0.78rem;
+  line-height: 1;
+  transform: translateY(-0.05rem);
+}
+
+.pc-profile-dropdown {
+  position: absolute;
+  top: calc(100% + 0.42rem);
+  right: 0;
+  z-index: 40;
+  min-width: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  padding: 0.35rem;
+  border: 1px solid var(--pc-border);
+  border-radius: 0.75rem;
+  background: var(--pc-card);
+  box-shadow: 0 12px 28px rgba(29, 29, 31, 0.12);
+}
+
+.pc-profile-dropdown button {
+  width: 100%;
+  min-height: 2.35rem;
+  border: 0;
+  border-radius: 0.55rem;
+  background: transparent;
+  color: var(--pc-text);
+  text-align: left;
+  padding: 0.48rem 0.65rem;
+  font-size: 0.84rem;
+  font-weight: 600;
+}
+
+.pc-profile-dropdown button:hover {
+  background: var(--pc-inset);
 }
 
 .pc-main {
@@ -1641,7 +1723,7 @@ button {
 
 .pc-dashboard-hero {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(280px, 0.48fr);
+  grid-template-columns: minmax(0, 1fr) minmax(360px, 0.48fr);
   gap: 1rem;
   align-items: stretch;
   padding: 1.25rem;
@@ -1709,7 +1791,7 @@ button {
 
 .pc-dashboard-actions {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 0.65rem;
 }
 
@@ -2106,6 +2188,10 @@ button {
   }
 
   .pc-topbar-inner > .pc-row:last-child .pc-pill {
+    display: none;
+  }
+
+  .pc-profile-name {
     display: none;
   }
 
