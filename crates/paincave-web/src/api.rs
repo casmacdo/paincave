@@ -312,6 +312,12 @@ pub struct WorkoutsResponse {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
+pub struct WorkoutResponse {
+    pub workout: WorkoutRecord,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct CreateWorkoutResponse {
     pub workout: WorkoutRecord,
     pub warnings: Vec<String>,
@@ -1100,6 +1106,12 @@ pub mod client {
     pub async fn get_workouts() -> Result<Vec<WorkoutRecord>, String> {
         let res: WorkoutsResponse = request_json("/api/workouts", "GET", None).await?;
         Ok(res.workouts)
+    }
+
+    pub async fn get_workout(id: &str) -> Result<WorkoutRecord, String> {
+        let url = format!("/api/workouts/{}", url_encode_component(id));
+        let res: WorkoutResponse = request_json(&url, "GET", None).await?;
+        Ok(res.workout)
     }
 
     pub async fn create_workout(

@@ -40,6 +40,7 @@ pub fn LiveWorkoutChart(
     #[prop(default = 180.0)] height: f64,
     #[prop(default = true)] interactive: bool,
     #[prop(default = false)] compact: bool,
+    #[prop(default = None)] on_step_click: Option<Callback<usize>>,
     #[prop(into, default = Signal::derive(|| Locale::FrCa))] locale: Signal<Locale>,
 ) -> impl IntoView {
     let hover_s = RwSignal::new(Option::<f64>::None);
@@ -169,6 +170,15 @@ pub fn LiveWorkoutChart(
                                 Some(t)
                             };
                         });
+                        if let Some(cb) = on_step_click {
+                            if let Some(step) = steps.get_untracked().into_iter().find(|step| {
+                                let start = f64::from(step.start_offset_s);
+                                let end = start + f64::from(step.duration_s);
+                                t >= start && t < end
+                            }) {
+                                cb.run(step.step_index);
+                            }
+                        }
                     }
                 }
             >
