@@ -40,6 +40,7 @@ Workspace crates:
 - [docs/MCP_SPEC.md](docs/MCP_SPEC.md) — MCP tools, physiological guardrails, and training notes
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — Cloudflare Free Tier & Basement Linux deployment runbook
 - [docs/PLAN.md](docs/PLAN.md) — Phased implementation roadmap
+- [docs/UI_STYLE_GUIDE.md](docs/UI_STYLE_GUIDE.md) — Attention, journey, progressive disclosure, and Apple-inspired UI rules
 
 ## Quick Commands
 
