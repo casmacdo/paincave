@@ -236,17 +236,17 @@ pub fn MeasurementsPage(
     view! {
         <div class="pc-page-header">
             <div>
-                <h1 class="pc-h1">{move || tr(locale.get(), "measurements.title")}</h1>
-                <p class="pc-subtitle">{move || tr(locale.get(), "measurements.subtitle")}</p>
-            </div>
-            <div class="pc-row">
                 <button
                     type="button"
-                    class="pc-btn pc-btn-sm pc-btn-secondary"
+                    class="pc-btn pc-btn-sm pc-btn-secondary pc-page-back"
                     on:click=move |_| on_navigate.run(AppRoute::Overview)
                 >
                     {move || tr(locale.get(), "nav.back_to_overview")}
                 </button>
+                <h1 class="pc-h1">{move || tr(locale.get(), "measurements.title")}</h1>
+                <p class="pc-subtitle">{move || tr(locale.get(), "measurements.subtitle")}</p>
+            </div>
+            <div class="pc-row">
                 <button class="pc-btn" on:click=move |_| on_navigate.run(AppRoute::Trends)>
                     {move || tr(locale.get(), "measurements.view_trends")}
                 </button>

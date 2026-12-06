@@ -604,6 +604,13 @@ pub fn CalendarPage(
         <div>
             <div class="pc-page-header">
                 <div>
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-secondary pc-page-back"
+                        on:click=move |_| on_navigate.run(AppRoute::Overview)
+                    >
+                        {move || tr(locale.get(), "nav.back_to_overview")}
+                    </button>
                     <h1 class="pc-h1">{move || tr(locale.get(), "calendar.title")}</h1>
                     <p class="pc-subtitle">
                         {move || {
@@ -626,10 +633,10 @@ pub fn CalendarPage(
                 <div class="pc-row">
                     <button
                         type="button"
-                        class="pc-btn pc-btn-sm pc-btn-secondary"
-                        on:click=move |_| on_navigate.run(AppRoute::Overview)
+                        class="pc-btn pc-btn-sm"
+                        on:click=move |_| on_navigate.run(AppRoute::Workouts)
                     >
-                        {move || tr(locale.get(), "nav.back_to_overview")}
+                        {move || tr(locale.get(), "nav.workouts")}
                     </button>
                     <button class="pc-btn" on:click=move |_| window_start.update(|d| *d -= Duration::days(7))>{move || tr(locale.get(), "calendar.prev_week")}</button>
                     <button class="pc-btn" on:click=move |_| window_start.set(monday_of_week(today - Duration::days(7)))>{move || tr(locale.get(), "common.today")}</button>

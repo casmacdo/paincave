@@ -760,6 +760,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "ride.cadence_ease" => ("Ralentissez", "Slow cadence"),
         "ride.cadence_on_target" => ("Dans la cible", "On target"),
         "ride.power_3s" => ("Puissance (3 s)", "Power (3s)"),
+        "ride.watts_per_kg" => ("Watts par kg", "Watts per kg"),
         "ride.target_label" => ("Cible :", "Target:"),
         "ride.grade_label" => ("Pente :", "Grade:"),
         "ride.elapsed" => ("Écoulé", "Elapsed"),

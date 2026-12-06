@@ -5,7 +5,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::spawn_local;
 
-use crate::api::client::{clear_api_get_cache, get_me, get_profile, logout};
+use crate::api::client::{clear_api_get_cache, get_me, get_profile};
 use crate::api::{AthleteThreshold, AuthState, ProfileResponse};
 use crate::auto_update::start_version_auto_reloader;
 use crate::bridge_client::wasm::BridgeHandle;
@@ -43,7 +43,6 @@ pub fn App() -> impl IntoView {
     let auth_loaded = RwSignal::new(false);
     let profile_data = RwSignal::new(Option::<ProfileResponse>::None);
     let audio_enabled = RwSignal::new(true);
-    let profile_menu_open = RwSignal::new(false);
 
     // Persistent bridge WebSocket & safe auto-update checker live at app root
     let bridge = BridgeHandle::connect_persistent();
@@ -53,7 +52,6 @@ pub fn App() -> impl IntoView {
     if let Some(win) = web_sys::window() {
         let on_hash = Closure::<dyn FnMut()>::new(move || {
             route.set(AppRoute::from_hash(&read_current_hash()));
-            profile_menu_open.set(false);
         });
         let _ =
             win.add_event_listener_with_callback("hashchange", on_hash.as_ref().unchecked_ref());
@@ -86,7 +84,6 @@ pub fn App() -> impl IntoView {
 
     let navigate = Callback::new(move |next: AppRoute| {
         route.set(next);
-        profile_menu_open.set(false);
         write_current_hash(next);
     });
 
@@ -140,53 +137,6 @@ pub fn App() -> impl IntoView {
 
             view! {
                 <div class="pc-shell">
-                    <div class="pc-utilities">
-                        <div class="pc-profile-menu">
-                            <button
-                                class="pc-profile-button"
-                                aria-expanded=move || profile_menu_open.get()
-                                on:click=move |_| profile_menu_open.update(|open| *open = !*open)
-                            >
-                                <span class="pc-profile-name">
-                                    {move || {
-                                        let loc = locale.get();
-                                        profile_data
-                                            .get()
-                                            .map(|p| p.profile.display_name)
-                                            .filter(|s| !s.is_empty())
-                                            .or_else(|| auth_state.get().and_then(|s| s.user).map(|u| u.name))
-                                            .unwrap_or_else(|| tr(loc, "common.athlete").to_owned())
-                                    }}
-                                </span>
-                                <span class="pc-profile-chevron">"⌄"</span>
-                            </button>
-                            <Show when=move || profile_menu_open.get()>
-                                <div class="pc-profile-dropdown" role="menu">
-                                    <button
-                                        type="button"
-                                        role="menuitem"
-                                        on:click=move |_| navigate.run(AppRoute::Settings)
-                                    >
-                                        {move || tr(locale.get(), "nav.settings")}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        role="menuitem"
-                                        on:click=move |_| {
-                                            profile_menu_open.set(false);
-                                            spawn_local(async move {
-                                                let _ = logout().await;
-                                                handle_signed_out.run(());
-                                            });
-                                        }
-                                    >
-                                        {move || tr(locale.get(), "settings.sign_out")}
-                                    </button>
-                                </div>
-                            </Show>
-                        </div>
-                    </div>
-
                     <main class="pc-main">
                         {move || match route.get() {
                             AppRoute::Overview => view! {
@@ -196,6 +146,7 @@ pub fn App() -> impl IntoView {
                                     latest_thresholds=latest_thresholds
                                     bridge=bridge
                                     on_navigate=navigate
+                                    on_signed_out=handle_signed_out
                                 />
                             }.into_any(),
                             AppRoute::Calendar => view! {
