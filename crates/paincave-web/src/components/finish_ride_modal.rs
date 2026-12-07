@@ -343,7 +343,11 @@ pub fn FinishRideModal(
         let st = bridge.snapshot.get_untracked().telemetry.map(|t| t.state);
         match st {
             Some(WorkoutExecutionState::Completed) => {
-                bridge.send(BridgeCommand::ExtendStep { seconds: 300 });
+                if bridge.snapshot.get_untracked().loaded_route.is_some() {
+                    bridge.send(BridgeCommand::ContinueOnRoute);
+                } else {
+                    bridge.send(BridgeCommand::ExtendStep { seconds: 300 });
+                }
             }
             Some(WorkoutExecutionState::Paused | WorkoutExecutionState::AutoPaused) => {
                 bridge.send(BridgeCommand::Resume);
@@ -664,7 +668,16 @@ pub fn FinishRideModal(
                                             type="button"
                                             class="pc-btn"
                                             on:click=on_continue
-                                        >{move || tr(locale.get(), "finish.continue_btn")}</button>
+                                        >{move || {
+                                            let snap = bridge.snapshot.get();
+                                            if snap.telemetry.as_ref().is_some_and(|t| t.state == WorkoutExecutionState::Completed)
+                                                && snap.loaded_route.is_some()
+                                            {
+                                                tr(locale.get(), "finish.continue_route_btn")
+                                            } else {
+                                                tr(locale.get(), "finish.continue_btn")
+                                            }
+                                        }}</button>
                                         {move || if confirm_discard.get() {
                                             view! {
                                                 <div class="pc-row">

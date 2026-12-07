@@ -296,6 +296,7 @@ pub enum BridgeCommand {
     Start,
     Pause,
     Resume,
+    ContinueOnRoute,
     SkipStep,
     PrevStep,
     ExtendStep {
@@ -484,6 +485,7 @@ impl BridgeCommand {
             | Self::Start
             | Self::Pause
             | Self::Resume
+            | Self::ContinueOnRoute
             | Self::SkipStep
             | Self::PrevStep
             | Self::ClearManualTarget
@@ -1027,6 +1029,17 @@ mod tests {
                 .is_err()
         );
         assert!(BridgeCommand::CancelHrvMeasurement.validate().is_ok());
+    }
+
+    #[test]
+    fn continue_on_route_command_round_trips_and_validates() -> Result<(), serde_json::Error> {
+        let cmd: BridgeCommand = serde_json::from_str(r#"{"type":"continue_on_route"}"#)?;
+        assert_eq!(cmd, BridgeCommand::ContinueOnRoute);
+        assert!(cmd.validate().is_ok());
+
+        let encoded = serde_json::to_string(&cmd)?;
+        assert_eq!(encoded, r#"{"type":"continue_on_route"}"#);
+        Ok(())
     }
 
     #[test]

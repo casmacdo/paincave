@@ -91,6 +91,7 @@
 - **Workout State Machine (`Idle` → `Armed` → `Running` ⇄ `Paused` / `AutoPaused` → `Completed`):**
   - Runs on a monotonic 1Hz `tokio::time::interval` tick.
   - Supports modes: `erg` (steady or linear ramp), `slope` (grade % for free-ride / FTP tests), `resistance` (%).
+  - A completed workout with a loaded route can transition back to `Running` through `continue_on_route`, preserving the same ride UUID and appending an open-ended route step so the selected route continues until the rider saves or discards the ride.
   - **ERG Spiral-of-Death Guard:** If in `erg` mode and cadence drops to `0` for >= 3 consecutive seconds while elapsed > 0, transitions to `AutoPaused` and sets safe recovery wattage (`min(100W, 0.45 * target)`). When cadence rises >= 40 RPM for 2 consecutive seconds, smoothly ramps target back to full interval watts over 3 seconds and resumes.
   - **Live Controls:** `pause`, `resume`, `skip_step`, `prev_step`, `extend_step(seconds)`, `set_erg_bias(pct)` (e.g., 50%–150%), `stop_and_save`, `discard`.
 - **Crash-Safe Recording & Upload Queue:**

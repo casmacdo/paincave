@@ -398,6 +398,7 @@ impl BridgeStateMachine {
                         "set_route_mode",
                         "clear_manual_target",
                         "retry_uploads",
+                        "continue_on_route",
                     ]
                     .iter()
                     .any(|command| message.contains(command));
@@ -531,6 +532,19 @@ impl BridgeStateMachine {
                     )
                 {
                     telemetry.state = WorkoutExecutionState::Running;
+                    persist_dirty = true;
+                }
+            }
+            BridgeCommand::ContinueOnRoute => {
+                if let Some(ref mut telemetry) = self.snapshot.telemetry
+                    && telemetry.state == WorkoutExecutionState::Completed
+                    && self.snapshot.loaded_route.is_some()
+                {
+                    telemetry.state = WorkoutExecutionState::Running;
+                    telemetry.step_index = telemetry.total_steps;
+                    telemetry.step_elapsed_s = 0;
+                    telemetry.step_remaining_s = 0;
+                    telemetry.total_steps = telemetry.total_steps.saturating_add(1);
                     persist_dirty = true;
                 }
             }

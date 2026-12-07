@@ -594,6 +594,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "finish.workout_title" => ("Titre de la séance", "Workout Title"),
         "finish.strava_checkbox" => ("Envoyer aussi sur Strava", "Also upload to Strava"),
         "finish.continue_btn" => ("Continuer la séance", "Continue Workout"),
+        "finish.continue_route_btn" => ("Continuer sur le parcours", "Continue on Route"),
         "finish.save_upload_btn" => ("Enregistrer et téléverser", "Save & Upload"),
         "finish.saving_title" => (
             "Enregistrement et téléversement...",
@@ -786,9 +787,10 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "ride.select_workout" => ("Choisir un entraînement", "Pick workout"),
         "ride.select_route" => ("Choisir un parcours (SIM)", "Pick route (SIM)"),
         "ride.completed_banner" => (
-            "Entraînement terminé! Enregistrez la séance ou ajoutez 5 min de retour au calme.",
-            "Workout complete! Finish & save or add a 5-min cooldown.",
+            "Séance terminée! Continuez sur le parcours, ajoutez 5 min de retour au calme ou enregistrez.",
+            "Workout complete! Continue on the route, add a 5-min cooldown, or finish & save.",
         ),
+        "ride.continue_route" => ("Continuer sur le parcours", "Continue on Route"),
         "ride.cooldown_5m" => ("+5 min calme", "+5m Cooldown"),
         "ride.pending_uploads_banner" => ("Séance(s) en attente d'envoi :", "Pending upload(s):"),
         "ride.retry_upload" => ("Réessayer l'envoi", "Retry Upload"),

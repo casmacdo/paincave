@@ -1103,6 +1103,13 @@ pub fn RidePage(
                 <div class="pc-alert pc-alert-ok pc-between" style="margin: 0;">
                     <strong>{move || tr(locale.get(), "ride.completed_banner")}</strong>
                     <div class="pc-row">
+                        <Show when=move || bridge.snapshot.get().loaded_route.is_some()>
+                            <button
+                                type="button"
+                                class="pc-btn pc-btn-sm pc-btn-primary"
+                                on:click=move |_| { bridge.send(BridgeCommand::ContinueOnRoute); }
+                            >{move || tr(locale.get(), "ride.continue_route")}</button>
+                        </Show>
                         <button
                             type="button"
                             class="pc-btn pc-btn-sm"
@@ -1383,6 +1390,13 @@ pub fn RidePage(
                                         <button class="pc-btn pc-btn-primary" on:click=move |_| { bridge.send(BridgeCommand::Resume); }>{tr(loc, "ride.resume_btn")}</button>
                                     }.into_any(),
                                     Some(WorkoutExecutionState::Completed) => view! {
+                                        {if route_loaded {
+                                            view! {
+                                                <button class="pc-btn pc-btn-primary" on:click=move |_| { bridge.send(BridgeCommand::ContinueOnRoute); }>{tr(loc, "ride.continue_route")}</button>
+                                            }.into_any()
+                                        } else {
+                                            view! { <span></span> }.into_any()
+                                        }}
                                         <button class="pc-btn pc-btn-primary" on:click=move |_| { bridge.send(BridgeCommand::ExtendStep { seconds: 300 }); }>{tr(loc, "ride.cooldown_5m")}</button>
                                     }.into_any(),
                                     _ => view! {

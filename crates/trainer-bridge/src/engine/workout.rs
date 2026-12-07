@@ -1040,6 +1040,97 @@ impl WorkoutEngine {
                     events.push(self.snapshot_telemetry_event().await);
                 }
             }
+            BridgeCommand::ContinueOnRoute => {
+                if self.state != WorkoutExecutionState::Completed {
+                    events.push(BridgeEvent::Error {
+                        code: "INVALID_STATE".to_string(),
+                        message: "Continue on route is only available after completing a workout"
+                            .to_string(),
+                    });
+                    return events;
+                }
+                let Some(route) = self.loaded_route_payload.clone() else {
+                    events.push(BridgeEvent::Error {
+                        code: "ROUTE_NOT_LOADED".to_string(),
+                        message: "Continue on route requires a route loaded with the workout"
+                            .to_string(),
+                    });
+                    return events;
+                };
+                if !self.session_route_active {
+                    events.push(BridgeEvent::Error {
+                        code: "ROUTE_NOT_LOADED".to_string(),
+                        message: "Continue on route requires a route loaded with the workout"
+                            .to_string(),
+                    });
+                    return events;
+                }
+
+                self.manual_mode_override = None;
+                self.manual_watts_override = None;
+                self.manual_grade_override = None;
+                self.manual_resistance_override = None;
+                self.erg_guard.reset();
+
+                let route_name = route.name;
+                let route_step_index = self.steps.len();
+                let route_step = if self.route_sim_mode {
+                    FlattenedStep {
+                        step_index: route_step_index,
+                        label: format!("SIM: {route_name}"),
+                        start_offset_s: self.elapsed_s,
+                        duration_s: OPEN_ENDED_STEP_DURATION_S,
+                        mode: WorkoutStepMode::Slope,
+                        watts_start: None,
+                        watts_end: None,
+                        grade_pct: Some(0.0),
+                        resistance_pct: None,
+                        cadence_rpm: None,
+                        text_cue: None,
+                        is_work_interval: false,
+                    }
+                } else {
+                    let endurance_w = ((u32::from(self.meta.ftp_watts) * 65) / 100) as u16;
+                    FlattenedStep {
+                        step_index: route_step_index,
+                        label: format!("Route: {route_name}"),
+                        start_offset_s: self.elapsed_s,
+                        duration_s: OPEN_ENDED_STEP_DURATION_S,
+                        mode: WorkoutStepMode::Erg,
+                        watts_start: Some(endurance_w),
+                        watts_end: Some(endurance_w),
+                        grade_pct: None,
+                        resistance_pct: None,
+                        cadence_rpm: None,
+                        text_cue: None,
+                        is_work_interval: false,
+                    }
+                };
+                self.steps.push(route_step);
+                self.step_index = route_step_index;
+                self.step_elapsed_s = 0;
+                self.state = WorkoutExecutionState::Running;
+
+                let (mut mode, mut target_watts, mut target_grade, mut target_res) =
+                    self.compute_desired_target();
+                if self.route_sim_mode {
+                    let current_grade = self
+                        .synthetic_route
+                        .position_at(self.synthetic_route.distance_m())
+                        .grade_pct;
+                    let scaled = (current_grade * f64::from(self.route_trainer_difficulty_pct)
+                        / 100.0)
+                        .clamp(-10.0, 20.0);
+                    mode = WorkoutStepMode::Slope;
+                    target_watts = None;
+                    target_grade = Some((scaled * 10.0).round() / 10.0);
+                    target_res = None;
+                }
+                self.apply_trainer_command(mode, target_watts, target_grade, target_res)
+                    .await;
+                events.push(self.session_state_event());
+                events.push(self.snapshot_telemetry_event().await);
+            }
             BridgeCommand::SkipStep => {
                 if self.step_index + 1 < self.steps.len() {
                     let next_index = self.step_index + 1;
@@ -1048,12 +1139,19 @@ impl WorkoutEngine {
                 }
             }
             BridgeCommand::PrevStep => {
-                if self.step_elapsed_s <= 5 && self.step_index > 0 {
-                    self.move_to_step(self.step_index - 1);
+                if self
+                    .current_step()
+                    .is_some_and(|step| step.duration_s == OPEN_ENDED_STEP_DURATION_S)
+                {
+                    events.push(self.snapshot_telemetry_event().await);
                 } else {
-                    self.move_to_step(self.step_index);
+                    if self.step_elapsed_s <= 5 && self.step_index > 0 {
+                        self.move_to_step(self.step_index - 1);
+                    } else {
+                        self.move_to_step(self.step_index);
+                    }
+                    events.push(self.snapshot_telemetry_event().await);
                 }
-                events.push(self.snapshot_telemetry_event().await);
             }
             BridgeCommand::ExtendStep { seconds } => {
                 if self.state == WorkoutExecutionState::Completed && seconds > 0 {
@@ -1118,10 +1216,10 @@ impl WorkoutEngine {
                     payload.sim_mode = sim_mode;
                     payload.trainer_difficulty_pct = self.route_trainer_difficulty_pct;
                 }
-                if self.steps.len() == 1
-                    && let Some(step) = self.steps.first_mut()
-                    && (step.label.starts_with("SIM: ") || step.label.starts_with("Route: "))
-                {
+                if let Some(step) = self.steps.iter_mut().find(|step| {
+                    step.duration_s == OPEN_ENDED_STEP_DURATION_S
+                        && (step.label.starts_with("SIM: ") || step.label.starts_with("Route: "))
+                }) {
                     let route_name = step
                         .label
                         .strip_prefix("SIM: ")
@@ -2168,6 +2266,151 @@ mod tests {
         assert_eq!(summary_val["name"], "Custom Renamed Ride");
         assert_eq!(summary_val["rpe"], 8);
         assert_eq!(summary_val["upload_strava"], false);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_workout_continues_on_loaded_route() -> anyhow::Result<()> {
+        let transport = Arc::new(MockTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport, store, notify);
+
+        let route = paincave_core::routes::mont_royal_circuit_preset();
+        let payload = RoutePayload {
+            name: route.name.clone(),
+            points: route.points,
+            loop_route: true,
+            sim_mode: false,
+            trainer_difficulty_pct: 100,
+        };
+        engine
+            .handle_command(BridgeCommand::LoadWorkout {
+                workout_id: None,
+                planned_session_id: None,
+                name: "Endurance with Mont-Royal".to_string(),
+                ftp_watts: 250,
+                lthr_bpm: None,
+                hrmax_bpm: None,
+                weight_kg: Some(72.0),
+                steps: vec![FlattenedStep {
+                    step_index: 0,
+                    label: "Steady".to_string(),
+                    start_offset_s: 0,
+                    duration_s: 1,
+                    mode: WorkoutStepMode::Erg,
+                    watts_start: Some(200),
+                    watts_end: Some(200),
+                    grade_pct: None,
+                    resistance_pct: None,
+                    cadence_rpm: None,
+                    text_cue: None,
+                    is_work_interval: false,
+                }],
+                route: Some(payload),
+            })
+            .await;
+        engine.handle_command(BridgeCommand::Start).await;
+        let ride_uuid = engine.ride_uuid.clone();
+
+        engine.tick_one_second().await;
+        assert_eq!(engine.state(), WorkoutExecutionState::Completed);
+        assert_eq!(engine.ride_uuid, ride_uuid);
+
+        let continuation_events = engine.handle_command(BridgeCommand::ContinueOnRoute).await;
+        assert!(
+            continuation_events
+                .iter()
+                .any(|event| matches!(event, BridgeEvent::SessionState { route: Some(_), .. }))
+        );
+        assert_eq!(engine.state(), WorkoutExecutionState::Running);
+        assert_eq!(engine.ride_uuid, ride_uuid);
+        assert_eq!(engine.steps.len(), 2);
+        assert_eq!(engine.step_index, 1);
+        assert_eq!(engine.step_elapsed_s, 0);
+        assert_eq!(engine.steps[1].duration_s, OPEN_ENDED_STEP_DURATION_S);
+        assert_eq!(engine.steps[1].mode, WorkoutStepMode::Erg);
+
+        let erg_event = engine.tick_one_second().await;
+        match erg_event {
+            BridgeEvent::Telemetry {
+                mode,
+                state,
+                synthetic_route,
+                ..
+            } => {
+                assert_eq!(state, WorkoutExecutionState::Running);
+                assert_eq!(mode, WorkoutStepMode::Erg);
+                assert!(synthetic_route);
+            }
+            other => anyhow::bail!("expected Telemetry, got {other:?}"),
+        }
+
+        engine
+            .handle_command(BridgeCommand::SetRouteMode {
+                sim_mode: true,
+                trainer_difficulty_pct: Some(75),
+            })
+            .await;
+        let sim_event = engine.tick_one_second().await;
+        match sim_event {
+            BridgeEvent::Telemetry { mode, state, .. } => {
+                assert_eq!(state, WorkoutExecutionState::Running);
+                assert_eq!(mode, WorkoutStepMode::Slope);
+                assert_eq!(engine.steps[1].mode, WorkoutStepMode::Slope);
+            }
+            other => anyhow::bail!("expected Telemetry in SIM mode, got {other:?}"),
+        }
+
+        engine.handle_command(BridgeCommand::PrevStep).await;
+        assert_eq!(engine.step_index, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn completed_workout_without_route_cannot_continue_on_route() -> anyhow::Result<()> {
+        let transport = Arc::new(MockTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport, store, notify);
+
+        engine
+            .handle_command(BridgeCommand::LoadWorkout {
+                workout_id: None,
+                planned_session_id: None,
+                name: "No Route".to_string(),
+                ftp_watts: 250,
+                lthr_bpm: None,
+                hrmax_bpm: None,
+                weight_kg: None,
+                steps: vec![FlattenedStep {
+                    step_index: 0,
+                    label: "Steady".to_string(),
+                    start_offset_s: 0,
+                    duration_s: 1,
+                    mode: WorkoutStepMode::Erg,
+                    watts_start: Some(200),
+                    watts_end: Some(200),
+                    grade_pct: None,
+                    resistance_pct: None,
+                    cadence_rpm: None,
+                    text_cue: None,
+                    is_work_interval: false,
+                }],
+                route: None,
+            })
+            .await;
+        engine.handle_command(BridgeCommand::Start).await;
+        engine.tick_one_second().await;
+        assert_eq!(engine.state(), WorkoutExecutionState::Completed);
+
+        let events = engine.handle_command(BridgeCommand::ContinueOnRoute).await;
+        assert!(matches!(
+            &events[0],
+            BridgeEvent::Error { code, .. } if code == "ROUTE_NOT_LOADED"
+        ));
+        assert_eq!(engine.state(), WorkoutExecutionState::Completed);
+        assert_eq!(engine.steps.len(), 1);
         Ok(())
     }
 
