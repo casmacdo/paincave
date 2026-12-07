@@ -118,32 +118,6 @@ pub fn OverviewPage(
 
     view! {
         <div class="pc-dashboard">
-            <div class="pc-overview-header">
-                <button
-                    type="button"
-                    class="pc-overview-button"
-                    on:click=move |_| on_navigate.run(AppRoute::Overview)
-                >
-                    <span class="pc-logo-dot"></span>
-                    <span>{move || tr(locale.get(), "nav.overview")}</span>
-                </button>
-                <div class="pc-row">
-                    <button
-                        type="button"
-                        class="pc-btn pc-btn-sm pc-btn-secondary"
-                        on:click=move |_| on_navigate.run(AppRoute::Settings)
-                    >
-                        {move || tr(locale.get(), "nav.settings")}
-                    </button>
-                    <button
-                        type="button"
-                        class="pc-btn pc-btn-sm pc-btn-secondary"
-                        on:click=sign_out
-                    >
-                        {move || tr(locale.get(), "settings.sign_out")}
-                    </button>
-                </div>
-            </div>
             {move || error_msg.get().map(|e| view! { <div class="pc-alert pc-alert-error">{e}</div> })}
 
             <div class="pc-dashboard-hero pc-card">
@@ -512,6 +486,26 @@ pub fn OverviewPage(
                             </>
                         }.into_any()
                     }}
+                </div>
+            </div>
+
+            <div class="pc-card pc-between pc-sec pc-overview-footer">
+                <strong>{move || tr(locale.get(), "settings.account_title")}</strong>
+                <div class="pc-row">
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-secondary"
+                        on:click=move |_| on_navigate.run(AppRoute::Settings)
+                    >
+                        {move || tr(locale.get(), "nav.settings")}
+                    </button>
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm pc-btn-secondary"
+                        on:click=sign_out
+                    >
+                        {move || tr(locale.get(), "settings.sign_out")}
+                    </button>
                 </div>
             </div>
 

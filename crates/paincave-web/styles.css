@@ -1559,12 +1559,17 @@ button {
 }
 
 @media (max-width: 640px) {
-  .pc-overview-header {
-    align-items: flex-start;
+  .pc-overview-footer {
+    align-items: stretch;
+    flex-direction: column;
   }
 
-  .pc-overview-header > .pc-row {
-    flex-wrap: nowrap;
+  .pc-overview-footer > .pc-row {
+    width: 100%;
+  }
+
+  .pc-overview-footer > .pc-row > .pc-btn {
+    flex: 1;
   }
 
   .pc-trainer-selector-bar {
@@ -1657,31 +1662,8 @@ button {
   margin-bottom: 0.1rem;
 }
 
-.pc-overview-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  margin-bottom: 0.15rem;
-}
-
-.pc-overview-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.48rem;
-  min-height: 2.35rem;
-  border: 1px solid transparent;
-  border-radius: 0.65rem;
-  background: transparent;
-  color: var(--pc-text);
-  padding: 0.38rem 0.48rem;
-  font-weight: 700;
-  font-size: 0.92rem;
-}
-
-.pc-overview-button:hover {
-  border-color: var(--pc-border);
-  background: var(--pc-inset);
+.pc-overview-footer {
+  margin-top: 0.25rem;
 }
 
 .pc-dashboard-hero {
