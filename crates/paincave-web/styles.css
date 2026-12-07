@@ -1559,10 +1559,6 @@ button {
 }
 
 @media (max-width: 640px) {
-  .pc-overview-footer {
-    align-items: center;
-  }
-
   .pc-trainer-selector-bar {
     align-items: stretch;
   }
@@ -1656,15 +1652,9 @@ button {
 .pc-overview-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 0.65rem;
+  justify-content: flex-end;
   margin-top: 0.25rem;
-  padding: 0.55rem 0.25rem 0;
-  border-top: 1px solid var(--pc-border);
-}
-
-.pc-overview-footer-label {
-  font-size: 0.72rem;
+  padding: 0 0.25rem;
 }
 
 .pc-overview-footer .pc-row {

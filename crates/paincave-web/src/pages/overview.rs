@@ -489,10 +489,7 @@ pub fn OverviewPage(
                 </div>
             </div>
 
-            <div class="pc-between pc-overview-footer">
-                <span class="pc-muted pc-overview-footer-label">
-                    {move || tr(locale.get(), "settings.account_title")}
-                </span>
+            <div class="pc-overview-footer">
                 <div class="pc-row">
                     <button
                         type="button"
