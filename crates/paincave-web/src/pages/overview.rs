@@ -489,19 +489,21 @@ pub fn OverviewPage(
                 </div>
             </div>
 
-            <div class="pc-card pc-between pc-sec pc-overview-footer">
-                <strong>{move || tr(locale.get(), "settings.account_title")}</strong>
+            <div class="pc-between pc-overview-footer">
+                <span class="pc-muted pc-overview-footer-label">
+                    {move || tr(locale.get(), "settings.account_title")}
+                </span>
                 <div class="pc-row">
                     <button
                         type="button"
-                        class="pc-btn pc-btn-sm pc-btn-secondary"
+                        class="pc-btn pc-btn-sm"
                         on:click=move |_| on_navigate.run(AppRoute::Settings)
                     >
                         {move || tr(locale.get(), "nav.settings")}
                     </button>
                     <button
                         type="button"
-                        class="pc-btn pc-btn-sm pc-btn-secondary"
+                        class="pc-btn pc-btn-sm"
                         on:click=sign_out
                     >
                         {move || tr(locale.get(), "settings.sign_out")}
