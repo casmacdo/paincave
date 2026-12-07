@@ -1,4 +1,4 @@
-//! `/api/routes/*` endpoints (UI-only SIM route presets, GPX upload, FIT GPS extraction, route editing, and default loop).
+//! `/api/routes/*` endpoints (GPX upload, FIT GPS extraction, route duplication/editing, and default loop).
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -14,8 +14,7 @@ use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::protocol::RoutePoint;
 use paincave_core::routes::{
     AnalyzedRoute, BuiltInRoutePreset, analyze_route_points, built_in_route_presets,
-    extract_route_from_samples, get_built_in_route_preset, mont_royal_circuit_preset,
-    parse_gpx_route, trim_route_points,
+    extract_route_from_samples, get_built_in_route_preset, parse_gpx_route, trim_route_points,
 };
 
 #[derive(Debug, Deserialize)]
@@ -34,7 +33,12 @@ struct UpdateRouteBody {
     set_default: Option<bool>,
 }
 
-const DEFAULT_FALLBACK_PRESET_ID: &str = "preset-mont-royal-loop";
+#[derive(Debug, Deserialize)]
+struct DuplicateRouteBody {
+    name: Option<String>,
+    loop_route: Option<bool>,
+    set_default: Option<bool>,
+}
 
 /// Dispatch all `/api/routes/*` endpoints.
 pub async fn handle_route_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -52,6 +56,13 @@ pub async fn handle_route_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
         (HttpMethod::Post, p) if p.starts_with("/api/routes/from-ride/") => {
             let uuid = p.strip_prefix("/api/routes/from-ride/").unwrap_or("");
             extract_from_ride(rt, uid, &pct_decode(uuid)).await
+        }
+        (HttpMethod::Post, p) if p.starts_with("/api/routes/") && p.ends_with("/duplicate") => {
+            let id = p
+                .strip_prefix("/api/routes/")
+                .and_then(|s| s.strip_suffix("/duplicate"))
+                .unwrap_or("");
+            duplicate_route(rt, uid, &pct_decode(id), req).await
         }
         (HttpMethod::Post, p) if p.starts_with("/api/routes/") && p.ends_with("/default") => {
             let id = p
@@ -77,9 +88,7 @@ pub async fn handle_route_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
 }
 
 fn all_presets() -> Vec<BuiltInRoutePreset> {
-    let mut presets = vec![mont_royal_circuit_preset()];
-    presets.extend(built_in_route_presets());
-    presets
+    built_in_route_presets()
 }
 
 fn format_preset_summary(preset: &BuiltInRoutePreset, default_route_id: &str) -> Value {
@@ -148,6 +157,14 @@ async fn resolve_default_route_id(
         }
     }
 
+    if let Some(montreal) = user_rows.iter().find(|r| {
+        row_str(r, "name")
+            .trim()
+            .eq_ignore_ascii_case("Montreal Pro Tour")
+    }) {
+        return Ok(row_str(montreal, "id"));
+    }
+
     if let Some(custom) = user_rows
         .iter()
         .find(|r| row_f64(r, "distance_m") >= 5000.0)
@@ -155,7 +172,7 @@ async fn resolve_default_route_id(
         return Ok(row_str(custom, "id"));
     }
 
-    Ok(DEFAULT_FALLBACK_PRESET_ID.to_owned())
+    Ok(String::new())
 }
 
 async fn load_user_route_rows(rt: &dyn Runtime, user_id: &str) -> Result<Vec<SqlRow>, String> {
@@ -196,6 +213,9 @@ async fn get_default_route(rt: &dyn Runtime, user_id: &str) -> AppResponse {
         Ok(id) => id,
         Err(e) => return AppResponse::error(500, e),
     };
+    if default_id.trim().is_empty() {
+        return AppResponse::error(404, "No default route configured");
+    }
     get_route_with_default(rt, user_id, &default_id, &default_id).await
 }
 
@@ -384,6 +404,93 @@ async fn persist_user_route(
         points_val,
         id,
     ))
+}
+
+async fn duplicate_route(
+    rt: &dyn Runtime,
+    user_id: &str,
+    id: &str,
+    req: &AppRequest,
+) -> AppResponse {
+    let body: DuplicateRouteBody = match req.json() {
+        Ok(b) => b,
+        Err(e) => return AppResponse::error(400, e),
+    };
+
+    let (_is_preset, row_opt, points, cur_name, cur_loop) =
+        match load_route_points_for_edit(rt, user_id, id).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    let copy_name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| name.chars().take(140).collect::<String>())
+        .unwrap_or_else(|| format!("{cur_name} (Copy)").chars().take(140).collect());
+    let copy_loop = body.loop_route.unwrap_or(cur_loop);
+    let analyzed = match analyze_route_points(&points, &copy_name, 900) {
+        Ok(analyzed) => analyzed,
+        Err(e) => return AppResponse::error(400, e),
+    };
+    let source = row_opt
+        .as_ref()
+        .map(|row| row_str(row, "source"))
+        .unwrap_or_else(|| "gpx".to_owned());
+
+    let (_, points_val, new_id) = match persist_user_route(
+        rt,
+        user_id,
+        &source,
+        &analyzed,
+        Some(&copy_name),
+        copy_loop,
+        None,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => return AppResponse::error(500, e),
+    };
+
+    if body.set_default.unwrap_or(false) {
+        if let Err(e) = get_or_create_profile(rt, user_id).await {
+            return AppResponse::error(500, e);
+        }
+        if let Err(e) = rt
+            .db_run(
+                "UPDATE athlete_profile SET default_route_id = ? WHERE user_id = ?",
+                &[SqlVal::from(new_id.as_str()), SqlVal::from(user_id)],
+            )
+            .await
+        {
+            return AppResponse::error(500, e);
+        }
+    }
+
+    let rows = match load_user_route_rows(rt, user_id).await {
+        Ok(rows) => rows,
+        Err(e) => return AppResponse::error(500, e),
+    };
+    let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+        Ok(id) => id,
+        Err(e) => return AppResponse::error(500, e),
+    };
+    let route_val = match rt
+        .db_first(
+            "SELECT * FROM routes WHERE id = ? AND user_id = ?",
+            &[SqlVal::from(new_id.as_str()), SqlVal::from(user_id)],
+        )
+        .await
+    {
+        Ok(Some(row)) => format_user_route_summary(&row, &default_id),
+        Ok(None) => json!({ "id": new_id, "name": copy_name }),
+        Err(e) => return AppResponse::error(500, e),
+    };
+
+    AppResponse::json(201, &json!({ "route": route_val, "points": points_val }))
 }
 
 async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppRequest) -> AppResponse {

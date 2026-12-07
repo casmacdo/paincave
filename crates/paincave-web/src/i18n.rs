@@ -827,6 +827,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "Loop route (continuous laps)",
         ),
         "routes.reset_trim" => ("Réinitialiser", "Reset Trim"),
+        "routes.duplicate_btn" => ("Dupliquer", "Duplicate"),
         "routes.save_edit" => ("Enregistrer", "Save Changes"),
         "routes.save_as_copy" => ("Enregistrer une copie", "Save as Copy"),
         "routes.edited_saved" => ("Parcours mis à jour :", "Route updated:"),

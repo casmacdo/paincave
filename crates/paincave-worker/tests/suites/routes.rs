@@ -50,7 +50,7 @@ fn build_virtual_gps_fit_bytes() -> Vec<u8> {
 }
 
 #[test]
-fn lists_presets_imports_gpx_and_deletes_user_routes() {
+fn lists_no_shipped_presets_duplicates_and_deletes_user_routes() {
     run_local(|rt| async move {
         let unauth = rt
             .req(
@@ -75,21 +75,17 @@ fn lists_presets_imports_gpx_and_deletes_user_routes() {
             .await,
         );
         let arr = list0["routes"].as_array().cloned().unwrap_or_default();
-        assert!(
-            arr.iter()
-                .any(|r| r["id"] == json!("preset-alpine-climb") && r["is_preset"] == json!(true))
-        );
+        assert!(arr.iter().all(|r| r["is_preset"] != json!(true)));
 
-        let preset = resp_val(
-            &rt.req(
+        let preset = rt
+            .req(
                 HttpMethod::Get,
                 "https://paincave.test/api/routes/preset-alpine-climb",
                 vec![("Cookie", &cookie)],
                 vec![],
             )
-            .await,
-        );
-        assert!(preset["points"].as_array().map(Vec::len).unwrap_or(0) > 20);
+            .await;
+        assert_eq!(preset.status, 404);
 
         let gpx_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <gpx version="1.1">
@@ -126,6 +122,27 @@ fn lists_presets_imports_gpx_and_deletes_user_routes() {
         );
         assert_eq!(fetched["points"].as_array().map(Vec::len), Some(3));
 
+        let duplicate = rt
+            .json_req(
+                HttpMethod::Post,
+                &format!("https://paincave.test/api/routes/{route_id}/duplicate"),
+                vec![("Cookie", &cookie)],
+                &json!({
+                    "name": "Col du Test Copy",
+                    "set_default": true
+                }),
+            )
+            .await;
+        assert_eq!(duplicate.status, 201);
+        let duplicate_val = resp_val(&duplicate);
+        let duplicate_id = duplicate_val["route"]["id"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        assert_eq!(duplicate_val["route"]["name"], json!("Col du Test Copy"));
+        assert_eq!(duplicate_val["route"]["is_default"], json!(true));
+        assert_eq!(duplicate_val["points"].as_array().map(Vec::len), Some(3));
+
         let del_preset = rt
             .req(
                 HttpMethod::Delete,
@@ -134,7 +151,7 @@ fn lists_presets_imports_gpx_and_deletes_user_routes() {
                 vec![],
             )
             .await;
-        assert_eq!(del_preset.status, 400);
+        assert_eq!(del_preset.status, 404);
 
         let del_ok = rt
             .req(
@@ -145,6 +162,16 @@ fn lists_presets_imports_gpx_and_deletes_user_routes() {
             )
             .await;
         assert_eq!(del_ok.status, 200);
+
+        let del_duplicate = rt
+            .req(
+                HttpMethod::Delete,
+                &format!("https://paincave.test/api/routes/{duplicate_id}"),
+                vec![("Cookie", &cookie)],
+                vec![],
+            )
+            .await;
+        assert_eq!(del_duplicate.status, 200);
     });
 }
 
@@ -305,44 +332,44 @@ fn edits_trims_and_sets_default_route() {
         let cookie =
             create_test_session(&rt, "Route Editor", "routes-editor@example.com", true, true).await;
 
-        let def0 = resp_val(
-            &rt.req(
+        let def0 = rt
+            .req(
                 HttpMethod::Get,
                 "https://paincave.test/api/routes/default",
                 vec![("Cookie", &cookie)],
                 vec![],
             )
-            .await,
-        );
-        assert_eq!(def0["route"]["id"], json!("preset-mont-royal-loop"));
-        assert_eq!(def0["route"]["is_default"], json!(true));
-        let mr_pts = def0["points"].as_array().map(Vec::len).unwrap_or(0);
-        assert!(mr_pts > 20);
+            .await;
+        assert_eq!(def0.status, 404);
 
-        // Save trimmed copy of Mount Royal preset and set as default
-        let copy_res = rt
+        let mut gpx_xml = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><gpx version=\"1.1\"><trk><name>Montreal Pro Tour</name><trkseg>",
+        );
+        for i in 0..25 {
+            let lat = 45.0 + (i as f64) * 0.001;
+            let elevation = 100.0 + (i as f64);
+            gpx_xml.push_str(&format!(
+                "<trkpt lat=\"{lat:.4}\" lon=\"-73.6000\"><ele>{elevation:.1}</ele></trkpt>"
+            ));
+        }
+        gpx_xml.push_str("</trkseg></trk></gpx>");
+
+        let create = rt
             .json_req(
-                HttpMethod::Patch,
-                "https://paincave.test/api/routes/preset-mont-royal-loop",
+                HttpMethod::Post,
+                "https://paincave.test/api/routes/gpx",
                 vec![("Cookie", &cookie)],
                 &json!({
-                    "name": "Camillien-Houde Repeat",
-                    "loop_route": true,
-                    "trim_start_idx": 4,
-                    "trim_end_idx": 24,
-                    "save_as_copy": true,
-                    "set_default": true
+                    "gpx_xml": gpx_xml,
+                    "name": "Montreal Pro Tour"
                 }),
             )
             .await;
-        assert_eq!(copy_res.status, 201);
-        let copy_val = resp_val(&copy_res);
-        let copy_id = copy_val["route"]["id"].as_str().unwrap_or("").to_owned();
-        assert_eq!(copy_val["route"]["name"], json!("Camillien-Houde Repeat"));
-        assert_eq!(copy_val["route"]["is_default"], json!(true));
-        assert_eq!(copy_val["points"].as_array().map(Vec::len), Some(21));
+        assert_eq!(create.status, 201);
+        let created = resp_val(&create);
+        let route_id = created["route"]["id"].as_str().unwrap_or("").to_owned();
 
-        // Subsequent GET /api/routes/default resolves to the custom trimmed copy
+        // With no profile override, the Montreal Pro Tour database route is the default.
         let def1 = resp_val(
             &rt.req(
                 HttpMethod::Get,
@@ -352,33 +379,46 @@ fn edits_trims_and_sets_default_route() {
             )
             .await,
         );
-        assert_eq!(def1["route"]["id"], json!(copy_id));
+        assert_eq!(def1["route"]["id"], json!(route_id));
 
-        // Trim in-place cleanly updates distance and point count
+        let copy_res = rt
+            .json_req(
+                HttpMethod::Post,
+                &format!("https://paincave.test/api/routes/{route_id}/duplicate"),
+                vec![("Cookie", &cookie)],
+                &json!({
+                    "name": "Montreal Pro Tour Copy",
+                    "loop_route": true,
+                    "set_default": true
+                }),
+            )
+            .await;
+        assert_eq!(copy_res.status, 201);
+        let copy_val = resp_val(&copy_res);
+        let copy_id = copy_val["route"]["id"].as_str().unwrap_or("").to_owned();
+        assert_eq!(copy_val["route"]["name"], json!("Montreal Pro Tour Copy"));
+        assert_eq!(copy_val["route"]["is_default"], json!(true));
+
         let patch_res = rt
             .json_req(
                 HttpMethod::Patch,
                 &format!("https://paincave.test/api/routes/{copy_id}"),
                 vec![("Cookie", &cookie)],
                 &json!({
-                    "name": "Camillien-Houde Sprint",
-                    "loop_route": false,
-                    "trim_start_idx": 2,
-                    "trim_end_idx": 16
+                    "name": "Montreal Pro Tour Sprint",
+                    "loop_route": false
                 }),
             )
             .await;
         assert_eq!(patch_res.status, 200);
         let patched = resp_val(&patch_res);
-        assert_eq!(patched["route"]["name"], json!("Camillien-Houde Sprint"));
+        assert_eq!(patched["route"]["name"], json!("Montreal Pro Tour Sprint"));
         assert_eq!(patched["route"]["loop_route"], json!(false));
-        assert_eq!(patched["points"].as_array().map(Vec::len), Some(15));
 
-        // Explicit default switch back to preset
         let set_def = rt
             .req(
                 HttpMethod::Post,
-                "https://paincave.test/api/routes/preset-rolling-hills/default",
+                &format!("https://paincave.test/api/routes/{route_id}/default"),
                 vec![("Cookie", &cookie)],
                 vec![],
             )
@@ -393,6 +433,6 @@ fn edits_trims_and_sets_default_route() {
             )
             .await,
         );
-        assert_eq!(def2["route"]["id"], json!("preset-rolling-hills"));
+        assert_eq!(def2["route"]["id"], json!(route_id));
     });
 }

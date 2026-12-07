@@ -1,4 +1,4 @@
-//! Routes & SIM Launcher page: presets, GPX upload, interactive route editor (trim/loop/copy/default), elevation & MapLibre view.
+//! Routes & SIM Launcher page: GPX upload, interactive route editor (trim/loop/copy/default), elevation & MapLibre view.
 
 use leptos::prelude::*;
 use paincave_core::protocol::{BridgeCommand, RoutePoint};
@@ -9,11 +9,12 @@ use wasm_bindgen_futures::spawn_local;
 use web_sys::HtmlInputElement;
 
 use crate::api::client::{
-    delete_route, get_flattened_workout, get_route, get_routes, get_workouts, set_default_route,
-    update_route, upload_gpx_route,
+    delete_route, duplicate_route, get_flattened_workout, get_route, get_routes, get_workouts,
+    set_default_route, update_route, upload_gpx_route,
 };
 use crate::api::{
-    AthleteThreshold, RouteDetailResponse, RouteRecord, UpdateRoutePayload, WorkoutRecord,
+    AthleteThreshold, DuplicateRoutePayload, RouteDetailResponse, RouteRecord, UpdateRoutePayload,
+    WorkoutRecord,
 };
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::maplibre_map::MapLibreMap;
@@ -287,6 +288,41 @@ pub fn RoutesPage(
         });
     };
 
+    let on_duplicate_route = Callback::new(move |id: String| {
+        let loc_now = locale.get_untracked();
+        error_msg.set(None);
+        spawn_local(async move {
+            match duplicate_route(
+                &id,
+                &DuplicateRoutePayload {
+                    name: None,
+                    loop_route: None,
+                    set_default: None,
+                },
+            )
+            .await
+            {
+                Ok(duplicated) => {
+                    let _ = status_msg.try_set(Some(format!(
+                        "{} {}",
+                        tr(loc_now, "routes.copied_saved"),
+                        duplicated.route.name
+                    )));
+                    reset_editor_from_detail(&duplicated);
+                    let _ = edit_open.try_set(false);
+                    let _ = selected.try_set(Some(duplicated));
+                    let _ = refresh_tick.try_update(|v| *v += 1);
+                    if let Some(cb) = on_routes_changed {
+                        cb.run(());
+                    }
+                }
+                Err(err) => {
+                    let _ = error_msg.try_set(Some(err));
+                }
+            }
+        });
+    });
+
     let on_launch = Callback::new(move |_: web_sys::MouseEvent| {
         let loc_now = locale.get_untracked();
         if bridge.snapshot.get_untracked().has_active_ride() {
@@ -470,6 +506,7 @@ pub fn RoutesPage(
                             let rid_confirm = r.id.clone();
                             let rid_del = r.id.clone();
                             let rid_arm = r.id.clone();
+                            let rid_duplicate = r.id.clone();
                             let is_sel = cur_id.as_deref() == Some(rid.as_str());
                             let is_preset = r.is_preset;
                             let is_def = r.is_default;
@@ -494,6 +531,10 @@ pub fn RoutesPage(
                                             <span class="pc-pill">{if is_preset { tr(loc, "routes.preset") } else { "GPX" }}</span>
                                         </div>
                                     </button>
+                                    <button
+                                        class="pc-btn pc-btn-sm"
+                                        on:click=move |_| on_duplicate_route.run(rid_duplicate.clone())
+                                    >{tr(loc, "routes.duplicate_btn")}</button>
                                     {(!is_preset).then(|| if is_confirm_del {
                                         view! {
                                             <div class="pc-row">
@@ -572,12 +613,18 @@ pub fn RoutesPage(
                         selected.get().map(|det| {
                             let id_def = det.route.id.clone();
                             let name_def = det.route.name.clone();
+                            let rid_duplicate_detail = id_def.clone();
                             let is_def = det.route.is_default;
                             view! {
                                 <div class="pc-stack" style="gap: 0.45rem;">
                                     <div class="pc-between" style="flex-wrap: wrap; gap: 0.4rem;">
                                         <strong>{det.route.name.clone()}</strong>
                                         <div class="pc-row">
+                                            <button
+                                                type="button"
+                                                class="pc-btn pc-btn-sm"
+                                                on:click=move |_| on_duplicate_route.run(rid_duplicate_detail.clone())
+                                            >{tr(loc, "routes.duplicate_btn")}</button>
                                             {(!is_def).then(|| view! {
                                                 <button
                                                     type="button"

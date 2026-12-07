@@ -638,6 +638,16 @@ pub struct UpdateRoutePayload {
     pub set_default: Option<bool>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DuplicateRoutePayload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loop_route: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_default: Option<bool>,
+}
+
 impl RouteRecord {
     /// Build a `RoutePayload` suitable for sending to `trainer-bridge`.
     pub fn to_route_payload(
@@ -1328,6 +1338,15 @@ pub mod client {
         let url = format!("/api/routes/{}", url_encode_component(id));
         let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
         request_json(&url, "PATCH", Some(body)).await
+    }
+
+    pub async fn duplicate_route(
+        id: &str,
+        payload: &DuplicateRoutePayload,
+    ) -> Result<RouteDetailResponse, String> {
+        let url = format!("/api/routes/{}/duplicate", url_encode_component(id));
+        let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
+        request_json(&url, "POST", Some(body)).await
     }
 
     pub async fn set_default_route(id: &str) -> Result<(), String> {
