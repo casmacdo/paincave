@@ -1,0 +1,49 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "paincave-worker",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-08",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "APP_ENV": "development",
+    "BUILD_SHA": "dev"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "USER_VAULT",
+        "class_name": "UserVaultDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserVaultDO"]
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DIRECTORY_DB",
+      "database_name": "paincave-directory",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "./migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "RIDES_BUCKET",
+      "bucket_name": "paincave-rides"
+    }
+  ],
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}

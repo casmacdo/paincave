@@ -1,0 +1,226 @@
+import { Hono } from "hono";
+
+import {
+  createBetterAuth,
+  getBetterAuthSession,
+  isGoogleConfigured,
+  resolveAuthSecret,
+  isLocalPreviewRequest,
+  parseAllowedEmails,
+} from "./lib/better-auth";
+import { verifyMutationCsrf } from "./lib/csrf";
+import {
+  createDeviceToken,
+  deleteDeviceToken,
+  listDeviceTokens,
+} from "./lib/device-tokens";
+import { handleLocalPreview } from "./lib/local-preview";
+import { securityJson, withSecurityHeaders } from "./lib/security";
+import type { WorkerEnv } from "./lib/types";
+
+export { UserVaultDO } from "./do/userVault";
+
+function clearCookieHeader(name: string, secure: boolean): string {
+  return `${name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure ? "; Secure" : ""}`;
+}
+
+export function createApp(env: WorkerEnv) {
+  const app = new Hono<{ Bindings: WorkerEnv }>();
+
+  app.get("/api/auth/me", async (context) => {
+    if (!resolveAuthSecret(env)) {
+      return securityJson(503, { error: "Authentication secret is not configured" });
+    }
+    try {
+      const auth = createBetterAuth(env, context.req.raw);
+      const session = await getBetterAuthSession(auth, env, context.req.raw);
+      const ownerCount = await env.DIRECTORY_DB.prepare(
+        "SELECT COUNT(*) AS count FROM user",
+      ).first<number>("count");
+      const hasOwner = (ownerCount ?? 0) > 0;
+      const allowed = parseAllowedEmails(env);
+      return securityJson(200, {
+        authenticated: session !== null,
+        configured: true,
+        auth_mode: session ? "better_auth" : null,
+        user: session?.user ?? null,
+        has_owner: hasOwner,
+        owner_email_restricted: allowed.length > 0,
+        allow_registration: allowed.length > 0 || !hasOwner,
+        local_preview: isLocalPreviewRequest(env, context.req.raw),
+        providers: {
+          google: isGoogleConfigured(env),
+        },
+      });
+    } catch {
+      return securityJson(500, { error: "Failed to verify authentication" });
+    }
+  });
+
+  app.get("/api/auth/status", async (context) => {
+    if (!resolveAuthSecret(env)) {
+      return securityJson(503, { error: "Authentication secret is not configured" });
+    }
+    const auth = createBetterAuth(env, context.req.raw);
+    const session = await getBetterAuthSession(auth, env, context.req.raw);
+    const ownerCount = await env.DIRECTORY_DB.prepare(
+      "SELECT COUNT(*) AS count FROM user",
+    ).first<number>("count");
+    const allowed = parseAllowedEmails(env);
+    return securityJson(200, {
+      authenticated: session !== null,
+      configured: true,
+      auth_mode: session ? "better_auth" : null,
+      user: session?.user ?? null,
+      has_owner: (ownerCount ?? 0) > 0,
+      owner_email_restricted: allowed.length > 0,
+      allow_registration: allowed.length > 0 || (ownerCount ?? 0) === 0,
+      local_preview: isLocalPreviewRequest(env, context.req.raw),
+      providers: { google: isGoogleConfigured(env) },
+    });
+  });
+
+  app.get("/api/auth/get-session", async (context) => {
+    if (!resolveAuthSecret(env)) {
+      return securityJson(503, { error: "Authentication secret is not configured" });
+    }
+    const auth = createBetterAuth(env, context.req.raw);
+    const session = await getBetterAuthSession(auth, env, context.req.raw);
+    if (!session) return securityJson(200, null);
+    return securityJson(200, {
+      session: { token: session.token },
+      user: session.user,
+    });
+  });
+
+  app.post("/api/auth/local-preview", async (context) => {
+    const csrf = verifyMutationCsrf(env, context.req.raw);
+    if (csrf) return csrf;
+    return handleLocalPreview(env, context.req.raw);
+  });
+
+  app.post("/api/auth/logout", async (context) => {
+    const csrf = verifyMutationCsrf(env, context.req.raw);
+    if (csrf) return csrf;
+    if (!resolveAuthSecret(env)) {
+      return securityJson(503, { error: "Authentication secret is not configured" });
+    }
+    const auth = createBetterAuth(env, context.req.raw);
+    const session = await getBetterAuthSession(auth, env, context.req.raw);
+    if (session) {
+      await env.DIRECTORY_DB.prepare("DELETE FROM session WHERE token = ?")
+        .bind(session.token)
+        .run();
+    }
+    const secure = new URL(context.req.url).protocol === "https:";
+    const headers = new Headers({
+      "Content-Type": "application/json; charset=utf-8",
+      "Set-Cookie": clearCookieHeader(
+        "__Secure-better-auth.session_token",
+        true,
+      ),
+    });
+    headers.append(
+      "Set-Cookie",
+      clearCookieHeader("better-auth.session_token", secure),
+    );
+    const response = new Response(JSON.stringify({ ok: true, success: true }), {
+      status: 200,
+      headers,
+    });
+    return withSecurityHeaders(response);
+  });
+
+  app.post("/api/auth/sign-out", async (context) => {
+    const csrf = verifyMutationCsrf(env, context.req.raw);
+    if (csrf) return csrf;
+    if (!resolveAuthSecret(env)) {
+      return securityJson(503, { error: "Authentication secret is not configured" });
+    }
+    const auth = createBetterAuth(env, context.req.raw);
+    const session = await getBetterAuthSession(auth, env, context.req.raw);
+    if (session) {
+      await env.DIRECTORY_DB.prepare("DELETE FROM session WHERE token = ?")
+        .bind(session.token)
+        .run();
+    }
+    return securityJson(200, { ok: true });
+  });
+
+  app.post("/api/auth/login", (context) =>
+    securityJson(404, { error: "Not found" }),
+  );
+  app.post("/api/auth/sign-in/email", (context) =>
+    securityJson(400, { error: "Email and password authentication is disabled" }),
+  );
+
+  app.get("/api/auth/tokens", (context) =>
+    listDeviceTokens(env, context.req.raw),
+  );
+  app.get("/api/auth/device-tokens", (context) =>
+    listDeviceTokens(env, context.req.raw),
+  );
+  app.post("/api/auth/tokens", (context) =>
+    createDeviceToken(env, context.req.raw),
+  );
+  app.post("/api/auth/device-tokens", (context) =>
+    createDeviceToken(env, context.req.raw),
+  );
+  app.delete("/api/auth/tokens/:tokenHash", (context) =>
+    deleteDeviceToken(env, context.req.raw, context.req.param("tokenHash")),
+  );
+  app.delete("/api/auth/device-tokens/:tokenHash", (context) =>
+    deleteDeviceToken(env, context.req.raw, context.req.param("tokenHash")),
+  );
+
+  app.all("/api/auth/*", async (context) => {
+    if (!resolveAuthSecret(env)) {
+      return securityJson(503, { error: "Authentication secret is not configured" });
+    }
+    try {
+      const auth = createBetterAuth(env, context.req.raw);
+      return await auth.handler(context.req.raw);
+    } catch {
+      return securityJson(500, { error: "Authentication request failed" });
+    }
+  });
+
+  app.get("*", async (context) => {
+    if (context.req.path.startsWith("/api/")) {
+      return securityJson(404, { error: "Not found" });
+    }
+    try {
+      const asset = await env.ASSETS.fetch(context.req.raw);
+      return withSecurityHeaders(asset);
+    } catch {
+      return securityJson(404, { error: "Not found" });
+    }
+  });
+
+  app.post("*", (context) => {
+    if (context.req.path.startsWith("/api/")) {
+      return securityJson(404, { error: "Not found" });
+    }
+    return withSecurityHeaders(new Response(null, { status: 204 }));
+  });
+
+  app.delete("*", (context) => {
+    if (context.req.path.startsWith("/api/")) {
+      return securityJson(404, { error: "Not found" });
+    }
+    return withSecurityHeaders(new Response(null, { status: 204 }));
+  });
+
+  app.notFound((context) =>
+    securityJson(404, { error: "Not found" }),
+  );
+
+  return app;
+}
+
+export default {
+  async fetch(request, env, ctx): Promise<Response> {
+    const app = createApp(env);
+    return app.fetch(request, env, ctx);
+  },
+} satisfies ExportedHandler<Env>;
