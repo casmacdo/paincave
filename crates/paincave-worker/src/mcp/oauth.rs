@@ -8,8 +8,8 @@ use url::Url;
 
 use crate::auth::{get_better_auth_session_user, resolve_auth_secret, timing_safe_compare};
 use crate::runtime::{
-    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, now_iso_utc, now_unix_s, pct_encode,
-    resolve_public_origin, row_i64, row_opt_i64, row_str,
+    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, format_iso_utc, now_iso_utc, now_unix_s,
+    pct_encode, resolve_public_origin, row_i64, row_opt_i64, row_str,
 };
 
 const MAX_REGISTERED_CLIENTS: i64 = 50;
@@ -17,6 +17,37 @@ const AUTH_CODE_TTL_SECS: i64 = 300;
 const ACCESS_TOKEN_TTL_SECS: i64 = 3600;
 const REFRESH_TOKEN_TTL_SECS: i64 = 30 * 24 * 3600;
 const OAUTH_CONSENT_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
+
+fn build_oauth_consent_csp(redirect_uri: &str) -> String {
+    let extra_target = Url::parse(redirect_uri).ok().and_then(|parsed| {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        if scheme == "http" || scheme == "https" {
+            let origin = parsed.origin().ascii_serialization();
+            if origin != "null"
+                && !origin
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || b == b';' || b == b',')
+            {
+                return Some(origin);
+            }
+            None
+        } else if !scheme.is_empty()
+            && !scheme
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7f || b == b';' || b == b',')
+        {
+            Some(format!("{scheme}:"))
+        } else {
+            None
+        }
+    });
+    match extra_target {
+        Some(target) => format!(
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' {target}; frame-ancestors 'none'; base-uri 'none'"
+        ),
+        None => OAUTH_CONSENT_CSP.to_owned(),
+    }
+}
 
 fn oauth_error(status: u16, error: &str, description: &str) -> AppResponse {
     AppResponse::json(
@@ -120,7 +151,16 @@ fn is_allowed_redirect_uri(raw: &str) -> Result<(), String> {
     if raw.len() > 1024 {
         return Err("redirect_uri exceeds 1024 characters".to_owned());
     }
+    if raw != raw.trim() || raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(
+            "redirect_uri must not contain control characters or leading/trailing whitespace"
+                .to_owned(),
+        );
+    }
     let parsed = Url::parse(raw).map_err(|_| format!("Invalid redirect_uri: {raw}"))?;
+    if raw != parsed.as_str() {
+        return Err("redirect_uri must be in canonical normalized form".to_owned());
+    }
     if parsed.fragment().is_some() {
         return Err("redirect_uri must not contain a fragment".to_owned());
     }
@@ -188,39 +228,56 @@ async fn dynamic_client_register(rt: &dyn Runtime, req: &AppRequest) -> AppRespo
 
     // Cap table at MAX_REGISTERED_CLIENTS; prune only unused clients first.
     let now_s = now_unix_s(rt);
-    let mut cnt = rt
+    let prune_before_iso = format_iso_utc(rt.now_utc() - chrono::Duration::minutes(10));
+    let mut cnt = match rt
         .db_first("SELECT COUNT(*) AS cnt FROM mcp_oauth_clients", &[])
         .await
-        .ok()
-        .flatten()
-        .map(|r| row_i64(&r, "cnt"))
-        .unwrap_or(0);
+    {
+        Ok(Some(r)) => row_i64(&r, "cnt"),
+        Ok(None) => 0,
+        Err(e) => return AppResponse::error(500, e),
+    };
     if cnt >= MAX_REGISTERED_CLIENTS {
-        let _ = rt
+        if let Err(e) = rt
             .db_run(
                 "DELETE FROM mcp_oauth_clients
                  WHERE client_id IN (
                    SELECT c.client_id
                    FROM mcp_oauth_clients c
-                   WHERE NOT EXISTS (
-                     SELECT 1 FROM mcp_oauth_tokens t
-                     WHERE t.client_id = c.client_id
-                       AND t.revoked = 0
-                       AND t.refresh_expires_at >= ?
-                   )
+                   WHERE c.created_at < ?
+                     AND NOT EXISTS (
+                       SELECT 1 FROM mcp_oauth_tokens t
+                       WHERE t.client_id = c.client_id
+                         AND t.revoked = 0
+                         AND t.refresh_expires_at >= ?
+                     )
+                     AND NOT EXISTS (
+                       SELECT 1 FROM mcp_oauth_codes code
+                       WHERE code.client_id = c.client_id
+                         AND code.used = 0
+                         AND code.expires_at >= ?
+                     )
                    ORDER BY c.created_at ASC
                    LIMIT 10
                  )",
-                &[SqlVal::from(now_s)],
+                &[
+                    SqlVal::from(prune_before_iso.as_str()),
+                    SqlVal::from(now_s),
+                    SqlVal::from(now_s),
+                ],
             )
-            .await;
-        cnt = rt
+            .await
+        {
+            return AppResponse::error(500, e);
+        }
+        cnt = match rt
             .db_first("SELECT COUNT(*) AS cnt FROM mcp_oauth_clients", &[])
             .await
-            .ok()
-            .flatten()
-            .map(|r| row_i64(&r, "cnt"))
-            .unwrap_or(0);
+        {
+            Ok(Some(r)) => row_i64(&r, "cnt"),
+            Ok(None) => 0,
+            Err(e) => return AppResponse::error(500, e),
+        };
         if cnt >= MAX_REGISTERED_CLIENTS {
             return AppResponse::error(429, "Maximum registered MCP OAuth clients reached");
         }
@@ -297,16 +354,16 @@ async fn validate_authorize_params(
     if scope != "mcp:tools" {
         return Err(AppResponse::error(400, "Unsupported OAuth scope"));
     }
-    let Some(client_row) = rt
+    let client_row = match rt
         .db_first(
             "SELECT client_name, redirect_uris_json FROM mcp_oauth_clients WHERE client_id = ?",
             &[SqlVal::from(client_id)],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return Err(AppResponse::error(400, "Unknown OAuth client_id"));
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return Err(AppResponse::error(400, "Unknown OAuth client_id")),
+        Err(e) => return Err(AppResponse::error(500, e)),
     };
 
     let allowed: Vec<String> =
@@ -383,11 +440,17 @@ fn compute_oauth_csrf_token(
     session_token: &str,
     client_id: &str,
     code_challenge: &str,
-) -> String {
-    paincave_core::crypto::hmac_sha256_base64(
+    redirect_uri: &str,
+    scope: &str,
+    state: &str,
+) -> Result<String, String> {
+    paincave_core::crypto::try_hmac_sha256_base64(
         secret,
-        &format!("oauth-csrf:{session_token}:{client_id}:{code_challenge}"),
+        &format!(
+            "oauth-csrf\0{session_token}\0{client_id}\0{code_challenge}\0{redirect_uri}\0{scope}\0{state}"
+        ),
     )
+    .map_err(|e| e.to_string())
 }
 
 async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -417,7 +480,10 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         Err(resp) => return resp,
     };
 
-    let session = get_better_auth_session_user(rt, req).await.ok().flatten();
+    let session = match get_better_auth_session_user(rt, req).await {
+        Ok(session) => session,
+        Err(e) => return AppResponse::error(500, e),
+    };
 
     let full_return = format!(
         "/oauth/authorize?{}",
@@ -430,8 +496,19 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         let Some(secret) = resolve_auth_secret(rt) else {
             return AppResponse::error(503, "Authentication secret is not configured");
         };
-        let csrf_token =
-            compute_oauth_csrf_token(&secret, &session_token, &client_id, &code_challenge);
+        let csrf_token = match compute_oauth_csrf_token(
+            &secret,
+            &session_token,
+            &client_id,
+            &code_challenge,
+            &redirect_uri,
+            &scope,
+            &state,
+        ) {
+            Ok(token) => token,
+            Err(e) => return AppResponse::error(500, e),
+        };
+        let consent_csp = build_oauth_consent_csp(&redirect_uri);
         let html = format!(
             r#"<!doctype html>
 <html lang="en">
@@ -449,7 +526,6 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
       <input type="hidden" name="code_challenge_method" value="{}" />
       <input type="hidden" name="scope" value="{}" />
       <input type="hidden" name="csrf_token" value="{}" />
-      <input type="hidden" name="session_approve" value="1" />
       <button type="submit">Approve Access</button>
     </form>
   </main>
@@ -466,7 +542,7 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             escape_html(&scope),
             escape_html(&csrf_token),
         );
-        AppResponse::html(200, html).set_header("Content-Security-Policy", OAUTH_CONSENT_CSP)
+        AppResponse::html(200, html).set_header("Content-Security-Policy", consent_csp)
     } else {
         let sign_in_href = format!("/?returnTo={}", pct_encode(&full_return));
         let html = format!(
@@ -489,6 +565,11 @@ async fn authorize_get(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
 }
 
 async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
+    if let Some(sfs) = req.header("Sec-Fetch-Site")
+        && sfs.trim().eq_ignore_ascii_case("cross-site")
+    {
+        return AppResponse::error(403, "Cross-origin OAuth approval rejected");
+    }
     if let Some(origin) = req.header("Origin") {
         let public_origin = match resolve_public_origin(rt, req) {
             Ok(o) => o,
@@ -537,8 +618,11 @@ async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         Err(resp) => return resp,
     };
 
-    let Some((user, session_token)) = get_better_auth_session_user(rt, req).await.ok().flatten()
-    else {
+    let session = match get_better_auth_session_user(rt, req).await {
+        Ok(session) => session,
+        Err(e) => return AppResponse::error(500, e),
+    };
+    let Some((user, session_token)) = session else {
         let return_target = format!(
             "/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&code_challenge={}&code_challenge_method=S256&state={}&scope={}",
             pct_encode(&client_id),
@@ -565,8 +649,18 @@ async fn authorize_post(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     let Some(secret) = resolve_auth_secret(rt) else {
         return AppResponse::error(503, "Authentication secret is not configured");
     };
-    let expected_csrf =
-        compute_oauth_csrf_token(&secret, &session_token, &client_id, &code_challenge);
+    let expected_csrf = match compute_oauth_csrf_token(
+        &secret,
+        &session_token,
+        &client_id,
+        &code_challenge,
+        &redirect_uri,
+        &scope,
+        &state,
+    ) {
+        Ok(token) => token,
+        Err(e) => return AppResponse::error(500, e),
+    };
     let provided_csrf = params.get("csrf_token").map(String::as_str).unwrap_or("");
     if !timing_safe_compare(provided_csrf, &expected_csrf) {
         return AppResponse::error(403, "Invalid or missing CSRF token");
@@ -644,21 +738,19 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             }
 
             let code_hash = paincave_core::crypto::sha256_hex(code.as_bytes());
-            let Some(row) = rt
+            let row = match rt
                 .db_first(
                     "SELECT user_id, client_id, redirect_uri, code_challenge, scope, expires_at, used
                      FROM mcp_oauth_codes WHERE code_hash = ?",
                     &[SqlVal::from(code_hash.as_str())],
                 )
                 .await
-                .ok()
-                .flatten()
-            else {
-                return oauth_error(
-                    400,
-                    "invalid_grant",
-                    "Invalid authorization code",
-                );
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return oauth_error(400, "invalid_grant", "Invalid authorization code");
+                }
+                Err(e) => return AppResponse::error(500, e),
             };
 
             if row_i64(&row, "used") != 0 || row_i64(&row, "expires_at") < now_s {
@@ -714,17 +806,17 @@ async fn token_exchange(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
                 return oauth_error(400, "invalid_request", "Missing refresh_token or client_id");
             }
             let refresh_hash = paincave_core::crypto::sha256_hex(raw_refresh.as_bytes());
-            let Some(row) = rt
+            let row = match rt
                 .db_first(
                     "SELECT token_hash, user_id, client_id, scope, refresh_expires_at, revoked
                      FROM mcp_oauth_tokens WHERE refresh_token_hash = ?",
                     &[SqlVal::from(refresh_hash.as_str())],
                 )
                 .await
-                .ok()
-                .flatten()
-            else {
-                return oauth_error(400, "invalid_grant", "Invalid refresh token");
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => return oauth_error(400, "invalid_grant", "Invalid refresh token"),
+                Err(e) => return AppResponse::error(500, e),
             };
 
             let family_user_id = row_str(&row, "user_id");
@@ -827,6 +919,8 @@ async fn issue_token_pair(
             "scope": scope,
         }),
     )
+    .set_header("Cache-Control", "no-store")
+    .set_header("Pragma", "no-cache")
 }
 
 fn parse_form_or_json(req: &AppRequest) -> HashMap<String, String> {

@@ -16,8 +16,10 @@ use paincave_core::physiology::{DailyPmcOptions, DailyPmcPoint, DailyTssInput, c
 /// Default threshold fallbacks when the athlete has not recorded any threshold snapshot yet.
 pub const DEFAULT_FTP_WATTS: i64 = 250;
 pub const DEFAULT_THRESHOLD_PACE_S_PER_KM: f64 = 270.0;
+const MAX_PMC_DAYS: i64 = 14_610;
 
-async fn athlete_local_today(rt: &dyn Runtime, user_id: &str) -> String {
+/// Resolve today's `YYYY-MM-DD` date in the athlete's configured IANA timezone (fallback UTC).
+pub async fn athlete_local_today(rt: &dyn Runtime, user_id: &str) -> String {
     match rt
         .db_first(
             "SELECT timezone FROM athlete_profile WHERE user_id = ?",
@@ -90,6 +92,17 @@ pub fn format_profile_row(row: &SqlRow) -> Value {
 
 /// Fetch (or auto-create) the athlete profile for `user_id`.
 pub async fn get_or_create_profile(rt: &dyn Runtime, user_id: &str) -> Result<Value, String> {
+    if let Some(row) = rt
+        .db_first(
+            "SELECT user_id, display_name, timezone, units, primary_sports_json, features_json, created_at, updated_at
+             FROM athlete_profile WHERE user_id = ?",
+            &[SqlVal::from(user_id)],
+        )
+        .await?
+    {
+        return Ok(format_profile_row(&row));
+    }
+
     let is_owner = user_id == crate::auth::DEFAULT_OWNER_USER_ID
         || crate::auth::resolve_primary_owner_user_id(rt)
             .await
@@ -225,44 +238,16 @@ pub async fn list_active_coaching_notes(
         .collect())
 }
 
-/// Recompute `daily_pmc` for `user_id` starting from `from_day` through `max(today, latest_ride_day)`.
-/// Deletes stale trailing rows if rides were deleted so the series stays consistent.
-pub async fn recompute_pmc_from_day(
+async fn load_prior_ctl_window(
     rt: &dyn Runtime,
     user_id: &str,
-    from_day: &str,
-) -> Result<Vec<DailyPmcPoint>, String> {
-    let today = athlete_local_today(rt, user_id).await;
-
-    let prior_day_row = rt
-        .db_first(
-            "SELECT day, ctl, atl
-             FROM daily_pmc
-             WHERE user_id = ? AND day < ?
-             ORDER BY day DESC LIMIT 1",
-            &[SqlVal::from(user_id), SqlVal::from(from_day)],
-        )
-        .await?;
-
-    let (initial_ctl, initial_atl, start_day) = match prior_day_row {
-        Some(ref r) => {
-            let prior_day = row_str(r, "day");
-            let next_after = shift_day(&prior_day, 1).unwrap_or_else(|| from_day.to_owned());
-            let effective_start = if next_after.as_str() < from_day {
-                next_after
-            } else {
-                from_day.to_owned()
-            };
-            (row_f64(r, "ctl"), row_f64(r, "atl"), effective_start)
-        }
-        None => (0.0, 0.0, from_day.to_owned()),
-    };
-
-    let win_start = shift_day(&start_day, -7).unwrap_or_else(|| start_day.clone());
-    let win_end = shift_day(&start_day, -1).unwrap_or_else(|| start_day.clone());
+    start_day: &str,
+) -> Result<Vec<f64>, String> {
+    let win_start = shift_day(start_day, -7).unwrap_or_else(|| start_day.to_owned());
+    let win_end = shift_day(start_day, -1).unwrap_or_else(|| start_day.to_owned());
     let win_rows = rt
         .db_all(
-            "SELECT ctl FROM daily_pmc
+            "SELECT day, ctl FROM daily_pmc
              WHERE user_id = ? AND day >= ? AND day <= ?
              ORDER BY day ASC",
             &[
@@ -272,7 +257,84 @@ pub async fn recompute_pmc_from_day(
             ],
         )
         .await?;
-    let prior_ctl_window: Vec<f64> = win_rows.iter().map(|r| row_f64(r, "ctl")).collect();
+    let mut ctl_by_day: BTreeMap<String, f64> = BTreeMap::new();
+    for r in &win_rows {
+        ctl_by_day.insert(row_str(r, "day"), row_f64(r, "ctl"));
+    }
+    let mut window = Vec::with_capacity(7);
+    for offset in -7..=-1 {
+        let day_key = shift_day(start_day, offset).unwrap_or_default();
+        window.push(ctl_by_day.get(&day_key).copied().unwrap_or(0.0));
+    }
+    Ok(window)
+}
+
+/// Recompute `daily_pmc` for `user_id` starting from `from_day` through `max(today, latest_ride_day)`.
+/// Deletes stale trailing rows if rides were deleted so the series stays consistent.
+pub async fn recompute_pmc_from_day(
+    rt: &dyn Runtime,
+    user_id: &str,
+    from_day: &str,
+) -> Result<Vec<DailyPmcPoint>, String> {
+    let today = athlete_local_today(rt, user_id).await;
+
+    let max_future_day = shift_day(&today, 365).unwrap_or_else(|| today.clone());
+    let max_ride_row = rt
+        .db_first(
+            "SELECT MAX(ride_day) AS max_day FROM rides WHERE user_id = ?",
+            &[SqlVal::from(user_id)],
+        )
+        .await?;
+    let max_ride_day = max_ride_row.and_then(|r| row_opt_str(&r, "max_day"));
+    let end_day = match max_ride_day {
+        Some(ref d) if d.as_str() > today.as_str() => {
+            if d.as_str() > max_future_day.as_str() {
+                max_future_day.clone()
+            } else {
+                d.clone()
+            }
+        }
+        _ => today.clone(),
+    };
+    let earliest_allowed =
+        shift_day(&end_day, -(MAX_PMC_DAYS - 1)).unwrap_or_else(|| end_day.clone());
+    let clamped_from_day = if from_day < earliest_allowed.as_str() {
+        earliest_allowed.as_str()
+    } else {
+        from_day
+    };
+
+    let prior_day_row = rt
+        .db_first(
+            "SELECT day, ctl, atl
+             FROM daily_pmc
+             WHERE user_id = ? AND day < ?
+             ORDER BY day DESC LIMIT 1",
+            &[SqlVal::from(user_id), SqlVal::from(clamped_from_day)],
+        )
+        .await?;
+
+    let (initial_ctl, initial_atl, raw_start_day) = match prior_day_row {
+        Some(ref r) => {
+            let prior_day = row_str(r, "day");
+            let next_after =
+                shift_day(&prior_day, 1).unwrap_or_else(|| clamped_from_day.to_owned());
+            let effective_start = if next_after.as_str() < clamped_from_day {
+                next_after
+            } else {
+                clamped_from_day.to_owned()
+            };
+            (row_f64(r, "ctl"), row_f64(r, "atl"), effective_start)
+        }
+        None => (0.0, 0.0, clamped_from_day.to_owned()),
+    };
+    let start_day = if raw_start_day.as_str() < earliest_allowed.as_str() {
+        earliest_allowed
+    } else {
+        raw_start_day
+    };
+
+    let prior_ctl_window = load_prior_ctl_window(rt, user_id, &start_day).await?;
 
     let agg_rows = rt
         .db_all(
@@ -292,19 +354,6 @@ pub async fn recompute_pmc_from_day(
             total_tss: row_f64(r, "total_tss"),
         })
         .collect();
-
-    let max_future_day = shift_day(&today, 365).unwrap_or_else(|| today.clone());
-    let max_ride_day = inputs.last().map(|i| i.day.clone());
-    let end_day = match max_ride_day {
-        Some(ref d) if d.as_str() > today.as_str() => {
-            if d.as_str() > max_future_day.as_str() {
-                max_future_day.clone()
-            } else {
-                d.clone()
-            }
-        }
-        _ => today.clone(),
-    };
 
     let points = compute_daily_pmc(
         &inputs,
@@ -368,6 +417,17 @@ pub async fn project_pmc_with_planned_sessions(
     user_id: &str,
     target_end_day: &str,
 ) -> Result<Vec<DailyPmcPoint>, String> {
+    project_pmc_with_planned_sessions_range(rt, user_id, None, target_end_day).await
+}
+
+/// Project future CTL/ATL/TSB (or bounded historical PMC when `target_end_day < today`)
+/// with an optional lower bound `historical_start_day`.
+pub async fn project_pmc_with_planned_sessions_range(
+    rt: &dyn Runtime,
+    user_id: &str,
+    historical_start_day: Option<&str>,
+    target_end_day: &str,
+) -> Result<Vec<DailyPmcPoint>, String> {
     let today = athlete_local_today(rt, user_id).await;
     let max_end_day = shift_day(&today, 365).unwrap_or_else(|| today.clone());
     let end_day = if !is_valid_day(target_end_day) {
@@ -379,13 +439,21 @@ pub async fn project_pmc_with_planned_sessions(
     };
 
     if end_day.as_str() < today.as_str() {
+        let start_date = historical_start_day
+            .filter(|d| is_valid_day(d))
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| shift_day(&end_day, -365).unwrap_or_else(|| end_day.clone()));
         let rows = rt
             .db_all(
                 "SELECT day, total_tss, ctl, atl, tsb, ramp_rate_7d
                  FROM daily_pmc
-                 WHERE user_id = ? AND day <= ?
+                 WHERE user_id = ? AND day >= ? AND day <= ?
                  ORDER BY day ASC",
-                &[SqlVal::from(user_id), SqlVal::from(end_day.as_str())],
+                &[
+                    SqlVal::from(user_id),
+                    SqlVal::from(start_date.as_str()),
+                    SqlVal::from(end_day.as_str()),
+                ],
             )
             .await?;
         return Ok(rows
@@ -419,7 +487,7 @@ pub async fn project_pmc_with_planned_sessions(
             "SELECT COUNT(*) AS planned_count,
                     COALESCE(SUM(w.predicted_tss), 0) AS planned_tss
              FROM planned_sessions ps
-             INNER JOIN workouts w ON w.id = ps.workout_id
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
              WHERE ps.user_id = ?
                AND ps.status = 'planned'
                AND ps.scheduled_date = ?",
@@ -453,7 +521,11 @@ pub async fn project_pmc_with_planned_sessions(
             }
         };
         match yesterday_or_prior {
-            Some(r) => (row_f64(&r, "ctl"), row_f64(&r, "atl"), today.clone()),
+            Some(r) => {
+                let bday = row_str(&r, "day");
+                let next_day = shift_day(&bday, 1).unwrap_or_else(|| today.clone());
+                (row_f64(&r, "ctl"), row_f64(&r, "atl"), next_day)
+            }
             None => (0.0, 0.0, today.clone()),
         }
     } else {
@@ -498,25 +570,13 @@ pub async fn project_pmc_with_planned_sessions(
             .collect());
     }
 
-    let win_start = shift_day(&start_day, -7).unwrap_or_else(|| start_day.clone());
-    let win_end = shift_day(&start_day, -1).unwrap_or_else(|| start_day.clone());
-    let win_rows = rt
-        .db_all(
-            "SELECT ctl FROM daily_pmc WHERE user_id = ? AND day >= ? AND day <= ? ORDER BY day ASC",
-            &[
-                SqlVal::from(user_id),
-                SqlVal::from(win_start),
-                SqlVal::from(win_end),
-            ],
-        )
-        .await?;
-    let prior_ctl_window: Vec<f64> = win_rows.iter().map(|r| row_f64(r, "ctl")).collect();
+    let prior_ctl_window = load_prior_ctl_window(rt, user_id, &start_day).await?;
 
     let planned_rows = rt
         .db_all(
             "SELECT ps.scheduled_date AS day, COALESCE(SUM(w.predicted_tss), 0) AS planned_tss
              FROM planned_sessions ps
-             INNER JOIN workouts w ON w.id = ps.workout_id
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
              WHERE ps.user_id = ?
                AND ps.status = 'planned'
                AND ps.scheduled_date >= ?
@@ -524,7 +584,7 @@ pub async fn project_pmc_with_planned_sessions(
              GROUP BY ps.scheduled_date",
             &[
                 SqlVal::from(user_id),
-                SqlVal::from(start_day.as_str()),
+                SqlVal::from(today.as_str()),
                 SqlVal::from(end_day.as_str()),
             ],
         )
@@ -573,9 +633,4 @@ pub async fn find_earliest_ride_day(
 /// Compute ISO week `(mon, sun)` helper exposed for schedule/running guardrails.
 pub fn week_bounds(day: &str) -> Option<(String, String)> {
     iso_week_bounds(day)
-}
-
-#[allow(dead_code)]
-fn _unused_row_i64(r: &SqlRow, k: &str) -> i64 {
-    row_i64(r, k)
 }

@@ -2,6 +2,8 @@
 
 mod common;
 
+#[path = "suites/audit_regressions.rs"]
+mod audit_regressions;
 #[path = "suites/auth_athlete.rs"]
 mod auth_athlete;
 #[path = "suites/better_auth.rs"]

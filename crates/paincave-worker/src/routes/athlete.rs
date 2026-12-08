@@ -56,67 +56,132 @@ struct CreateNoteBody {
     content: String,
 }
 
-fn validate_threshold_body(body: &CreateThresholdBody) -> Result<(), String> {
-    if !is_valid_day(&body.effective_from) {
-        return Err("effective_from must be YYYY-MM-DD".to_owned());
-    }
-    if body.ftp_watts.is_none()
-        && body.threshold_pace_s_per_km.is_none()
-        && body.lthr_bpm.is_none()
-        && body.hrmax_bpm.is_none()
-        && body.hrrest_bpm.is_none()
-        && body.cp_watts.is_none()
-        && body.w_prime_j.is_none()
-        && body.weight_kg.is_none()
+/// Shared threshold metric range validator used by both REST `/api/athlete/thresholds` and MCP tools.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_threshold_values(
+    ftp_watts: Option<i64>,
+    threshold_pace_s_per_km: Option<f64>,
+    lthr_bpm: Option<i64>,
+    hrmax_bpm: Option<i64>,
+    hrrest_bpm: Option<i64>,
+    cp_watts: Option<i64>,
+    w_prime_j: Option<i64>,
+    weight_kg: Option<f64>,
+    notes: Option<&str>,
+) -> Result<(), String> {
+    if ftp_watts.is_none()
+        && threshold_pace_s_per_km.is_none()
+        && lthr_bpm.is_none()
+        && hrmax_bpm.is_none()
+        && hrrest_bpm.is_none()
+        && cp_watts.is_none()
+        && w_prime_j.is_none()
+        && weight_kg.is_none()
     {
         return Err("At least one threshold metric is required".to_owned());
     }
-    if let Some(v) = body.ftp_watts
+    if let Some(v) = ftp_watts
         && !(50..=600).contains(&v)
     {
         return Err("ftp_watts must be between 50 and 600".to_owned());
     }
-    if let Some(v) = body.threshold_pace_s_per_km
+    if let Some(v) = threshold_pace_s_per_km
         && (!v.is_finite() || !(120.0..=900.0).contains(&v))
     {
         return Err("threshold_pace_s_per_km must be between 120 and 900".to_owned());
     }
-    if let Some(v) = body.lthr_bpm
+    if let Some(v) = lthr_bpm
         && !(100..=230).contains(&v)
     {
         return Err("lthr_bpm must be between 100 and 230".to_owned());
     }
-    if let Some(v) = body.hrmax_bpm
+    if let Some(v) = hrmax_bpm
         && !(120..=240).contains(&v)
     {
         return Err("hrmax_bpm must be between 120 and 240".to_owned());
     }
-    if let Some(v) = body.hrrest_bpm
+    if let Some(v) = hrrest_bpm
         && !(30..=120).contains(&v)
     {
         return Err("hrrest_bpm must be between 30 and 120".to_owned());
     }
-    if let Some(v) = body.cp_watts
+    if let Some(v) = cp_watts
         && !(50..=600).contains(&v)
     {
         return Err("cp_watts must be between 50 and 600".to_owned());
     }
-    if let Some(v) = body.w_prime_j
-        && !(1000..=100000).contains(&v)
+    if let Some(v) = w_prime_j
+        && !(2000..=60000).contains(&v)
     {
-        return Err("w_prime_j must be between 1000 and 100000".to_owned());
+        return Err("w_prime_j must be between 2000 and 60000".to_owned());
     }
-    if let Some(v) = body.weight_kg
+    if let Some(v) = weight_kg
         && (!v.is_finite() || !(35.0..=200.0).contains(&v))
     {
         return Err("weight_kg must be between 35 and 200".to_owned());
     }
-    if let Some(ref notes) = body.notes
+    if let Some(notes) = notes
         && notes.chars().count() > 500
     {
         return Err("notes must be at most 500 characters".to_owned());
     }
     Ok(())
+}
+
+/// Shared validator for training block weekday constraints JSON object.
+pub fn validate_training_block_constraints(constraints: &Value) -> Result<(), String> {
+    let Some(obj) = constraints.as_object() else {
+        return Err("constraints must be an object".to_owned());
+    };
+    const ALLOWED: [&str; 14] = [
+        "mon",
+        "tue",
+        "wed",
+        "thu",
+        "fri",
+        "sat",
+        "sun",
+        "mon_max_min",
+        "tue_max_min",
+        "wed_max_min",
+        "thu_max_min",
+        "fri_max_min",
+        "sat_max_min",
+        "sun_max_min",
+    ];
+    for (key, value) in obj {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(format!("unknown training block constraint field '{key}'"));
+        }
+        if key.ends_with("_max_min") {
+            let Some(n) = value.as_i64() else {
+                return Err(format!("constraint '{key}' must be an integer"));
+            };
+            if !(0..=1440).contains(&n) {
+                return Err(format!("constraint '{key}' must be within 0..=1440"));
+            }
+        } else if value.as_str().is_none_or(|v| v != "rest" && v != "train") {
+            return Err(format!("constraint '{key}' must be 'rest' or 'train'"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_threshold_body(body: &CreateThresholdBody) -> Result<(), String> {
+    if !is_valid_day(&body.effective_from) {
+        return Err("effective_from must be YYYY-MM-DD".to_owned());
+    }
+    validate_threshold_values(
+        body.ftp_watts,
+        body.threshold_pace_s_per_km,
+        body.lthr_bpm,
+        body.hrmax_bpm,
+        body.hrrest_bpm,
+        body.cp_watts,
+        body.w_prime_j,
+        body.weight_kg,
+        body.notes.as_deref(),
+    )
 }
 
 /// Dispatch all `/api/athlete/*` routes.
@@ -192,11 +257,16 @@ async fn put_profile(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppRe
         Err(e) => return AppResponse::error(500, e),
     };
 
-    let display_name = body
-        .display_name
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| row_str(&current, "display_name"));
+    let display_name = match body.display_name {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 100 {
+                return AppResponse::error(400, "display_name must be 1..=100 characters");
+            }
+            trimmed.to_owned()
+        }
+        None => row_str(&current, "display_name"),
+    };
     let timezone = match body.timezone {
         Some(value) => match normalize_timezone_name(&value) {
             Some(tz) => tz,
@@ -212,12 +282,33 @@ async fn put_profile(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppRe
     }
 
     let sports_json = match body.primary_sports {
-        Some(list) => serde_json::to_string(&list).unwrap_or_else(|_| r#"["cycling"]"#.to_owned()),
+        Some(list) => {
+            if list.is_empty() || list.len() > 10 {
+                return AppResponse::error(400, "primary_sports must contain 1..=10 entries");
+            }
+            for s in &list {
+                if !matches!(
+                    s.as_str(),
+                    "cycling" | "running" | "strength" | "mobility" | "other"
+                ) {
+                    return AppResponse::error(400, format!("Unsupported sport '{s}'"));
+                }
+            }
+            serde_json::to_string(&list).unwrap_or_else(|_| r#"["cycling"]"#.to_owned())
+        }
         None => row_str(&current, "primary_sports_json"),
     };
     let features_json = match body.features {
         Some(val) => {
-            serde_json::to_string(&val).unwrap_or_else(|_| r#"{"indoor_trainer":true}"#.to_owned())
+            if !val.is_object() {
+                return AppResponse::error(400, "features must be a JSON object");
+            }
+            let encoded = serde_json::to_string(&val)
+                .unwrap_or_else(|_| r#"{"indoor_trainer":true}"#.to_owned());
+            if encoded.len() > 4096 {
+                return AppResponse::error(400, "features object exceeds maximum size");
+            }
+            encoded
         }
         None => row_str(&current, "features_json"),
     };
@@ -365,9 +456,19 @@ async fn list_blocks(rt: &dyn Runtime, user_id: &str) -> AppResponse {
     }
 }
 
+fn normalize_opt_nonempty(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 fn validate_block_body(body: &UpsertBlockBody) -> Result<(), String> {
-    if body.name.trim().is_empty() {
-        return Err("Block name is required".to_owned());
+    let name_trimmed = body.name.trim();
+    if name_trimmed.is_empty() || name_trimmed.chars().count() > 120 {
+        return Err("Block name must be 1..=120 characters".to_owned());
+    }
+    if let Some(goal) = body.goal_event.as_deref()
+        && goal.chars().count() > 200
+    {
+        return Err("goal_event must be at most 200 characters".to_owned());
     }
     if !matches!(
         body.phase.as_str(),
@@ -378,17 +479,14 @@ fn validate_block_body(body: &UpsertBlockBody) -> Result<(), String> {
     if !is_valid_day(&body.start_date) {
         return Err("start_date must be YYYY-MM-DD".to_owned());
     }
-    if let Some(ref end_d) = body.end_date
-        && !end_d.is_empty()
-        && !is_valid_day(end_d)
-    {
-        return Err("end_date must be YYYY-MM-DD".to_owned());
-    }
-    if let Some(ref end_d) = body.end_date
-        && !end_d.is_empty()
-        && body.start_date > *end_d
-    {
-        return Err("start_date must be on or before end_date".to_owned());
+    let end_date = normalize_opt_nonempty(&body.end_date);
+    if let Some(end_d) = end_date {
+        if !is_valid_day(end_d) {
+            return Err("end_date must be YYYY-MM-DD".to_owned());
+        }
+        if body.start_date.as_str() > end_d {
+            return Err("start_date must be on or before end_date".to_owned());
+        }
     }
     if let Some(ref sport) = body.sport
         && !matches!(
@@ -396,54 +494,21 @@ fn validate_block_body(body: &UpsertBlockBody) -> Result<(), String> {
             "cycling" | "running" | "strength" | "mobility" | "other"
         )
     {
-        return Err(format!("INVALID_REQUEST: unknown sport '{sport}'"));
+        return Err(format!("Unknown sport '{sport}'"));
     }
-    if let Some(ref target) = body.target_date
+    if let Some(target) = normalize_opt_nonempty(&body.target_date)
         && !is_valid_day(target)
     {
         return Err("target_date must be YYYY-MM-DD".to_owned());
     }
-    if !(body.weekly_hours_target > 0.0 && body.weekly_hours_target <= 35.0) {
+    if !(body.weekly_hours_target.is_finite()
+        && body.weekly_hours_target > 0.0
+        && body.weekly_hours_target <= 35.0)
+    {
         return Err("weekly_hours_target must be > 0 and <= 35".to_owned());
     }
-    if let Some(constraints) = body.constraints.as_ref()
-        && let Some(obj) = constraints.as_object()
-    {
-        let allowed = [
-            "mon",
-            "tue",
-            "wed",
-            "thu",
-            "fri",
-            "sat",
-            "sun",
-            "mon_max_min",
-            "tue_max_min",
-            "wed_max_min",
-            "thu_max_min",
-            "fri_max_min",
-            "sat_max_min",
-            "sun_max_min",
-        ];
-        for (key, value) in obj {
-            if !allowed.contains(&key.as_str()) {
-                return Err(format!("unknown training block constraint field '{key}'"));
-            }
-            if key.ends_with("_max_min") {
-                let Some(n) = value.as_i64() else {
-                    return Err(format!("constraint '{key}' must be an integer"));
-                };
-                if !(0..=1440).contains(&n) {
-                    return Err(format!("constraint '{key}' must be within 0..=1440"));
-                }
-            } else if value.as_str().is_none_or(|v| v != "rest" && v != "train") {
-                return Err(format!("constraint '{key}' must be 'rest' or 'train'"));
-            }
-        }
-    } else if let Some(constraints) = body.constraints.as_ref()
-        && !constraints.is_object()
-    {
-        return Err("constraints must be an object".to_owned());
+    if let Some(constraints) = body.constraints.as_ref() {
+        validate_training_block_constraints(constraints)?;
     }
     Ok(())
 }
@@ -464,6 +529,8 @@ async fn create_block(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
         .and_then(|v| serde_json::to_string(v).ok())
         .unwrap_or_else(|| "{}".to_owned());
     let active = body.active.unwrap_or(true);
+    let target_date = normalize_opt_nonempty(&body.target_date);
+    let end_date = normalize_opt_nonempty(&body.end_date);
 
     if let Err(e) = rt
         .db_run(
@@ -477,10 +544,10 @@ async fn create_block(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
                 SqlVal::from(body.name.trim()),
                 SqlVal::from(body.sport.as_deref()),
                 SqlVal::from(body.goal_event.as_deref()),
-                SqlVal::from(body.target_date.as_deref()),
+                SqlVal::from(target_date),
                 SqlVal::from(body.phase.as_str()),
                 SqlVal::from(body.start_date.as_str()),
-                SqlVal::from(body.end_date.as_deref()),
+                SqlVal::from(end_date),
                 SqlVal::from(body.weekly_hours_target),
                 SqlVal::from(constraints_json),
                 SqlVal::from(active),
@@ -525,6 +592,8 @@ async fn update_block(
         .and_then(|v| serde_json::to_string(v).ok())
         .unwrap_or_else(|| "{}".to_owned());
     let active = body.active.unwrap_or(true);
+    let target_date = normalize_opt_nonempty(&body.target_date);
+    let end_date = normalize_opt_nonempty(&body.end_date);
 
     match rt
         .db_run(
@@ -537,10 +606,10 @@ async fn update_block(
                 SqlVal::from(body.name.trim()),
                 SqlVal::from(body.sport.as_deref()),
                 SqlVal::from(body.goal_event.as_deref()),
-                SqlVal::from(body.target_date.as_deref()),
+                SqlVal::from(target_date),
                 SqlVal::from(body.phase.as_str()),
                 SqlVal::from(body.start_date.as_str()),
-                SqlVal::from(body.end_date.as_deref()),
+                SqlVal::from(end_date),
                 SqlVal::from(body.weekly_hours_target),
                 SqlVal::from(constraints_json),
                 SqlVal::from(active),

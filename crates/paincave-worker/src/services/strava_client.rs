@@ -10,6 +10,7 @@ use crate::runtime::{
     now_unix_s, pct_encode, resolve_public_origin, row_f64, row_i64, row_opt_f64, row_opt_i64,
     row_opt_str, row_str,
 };
+use crate::services::ServiceError;
 use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::physiology::js_round;
 
@@ -103,11 +104,11 @@ pub async fn exchange_strava_code(
     rt: &dyn Runtime,
     user_id: &str,
     code: &str,
-) -> Result<(), String> {
-    let client_id =
-        env_non_empty(rt, "STRAVA_CLIENT_ID").ok_or_else(|| "Strava not configured".to_owned())?;
+) -> Result<(), ServiceError> {
+    let client_id = env_non_empty(rt, "STRAVA_CLIENT_ID")
+        .ok_or_else(|| ServiceError::Internal("Strava not configured".to_owned()))?;
     let client_secret = env_non_empty(rt, "STRAVA_CLIENT_SECRET")
-        .ok_or_else(|| "Strava secret not configured".to_owned())?;
+        .ok_or_else(|| ServiceError::Internal("Strava secret not configured".to_owned()))?;
 
     let body = format!(
         "client_id={}&client_secret={}&code={}&grant_type=authorization_code",
@@ -125,16 +126,19 @@ pub async fn exchange_strava_code(
             )],
             body: Some(body.into_bytes()),
         })
-        .await?;
+        .await
+        .map_err(|e| ServiceError::Upstream(sanitize_strava_upstream_text(&e)))?;
     if !resp.is_ok() {
-        return Err(format!(
+        return Err(ServiceError::Upstream(format!(
             "Strava token exchange failed ({}): {}",
             resp.status,
             sanitize_strava_upstream_text(&resp.text())
-        ));
+        )));
     }
 
-    let tok: StravaTokenResponse = resp.json()?;
+    let tok: StravaTokenResponse = resp
+        .json()
+        .map_err(|e| ServiceError::Upstream(format!("Strava token response invalid: {e}")))?;
     let ext_id = tok.athlete.and_then(|a| match a.id {
         Value::String(s) => Some(s),
         Value::Number(n) => Some(n.to_string()),
@@ -144,8 +148,10 @@ pub async fn exchange_strava_code(
         .scope
         .unwrap_or_else(|| "activity:write,read".to_owned());
     let now = now_iso_utc(rt);
-    let enc_access = encrypt_provider_secret(rt, user_id, "strava", &tok.access_token)?;
-    let enc_refresh = encrypt_provider_secret(rt, user_id, "strava", &tok.refresh_token)?;
+    let enc_access = encrypt_provider_secret(rt, user_id, "strava", &tok.access_token)
+        .map_err(ServiceError::Internal)?;
+    let enc_refresh = encrypt_provider_secret(rt, user_id, "strava", &tok.refresh_token)
+        .map_err(ServiceError::Internal)?;
 
     rt.db_run(
         "INSERT INTO provider_connections (
@@ -170,7 +176,8 @@ pub async fn exchange_strava_code(
             SqlVal::from(now),
         ],
     )
-    .await?;
+    .await
+    .map_err(ServiceError::Internal)?;
 
     Ok(())
 }
@@ -179,7 +186,15 @@ pub async fn exchange_strava_code(
 pub async fn get_valid_strava_access_token(
     rt: &dyn Runtime,
     user_id: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, ServiceError> {
+    get_strava_access_token_inner(rt, user_id, false).await
+}
+
+async fn get_strava_access_token_inner(
+    rt: &dyn Runtime,
+    user_id: &str,
+    force_refresh: bool,
+) -> Result<Option<String>, ServiceError> {
     let Some(row) = rt
         .db_first(
             "SELECT access_token, refresh_token, expires_at
@@ -187,7 +202,8 @@ pub async fn get_valid_strava_access_token(
              WHERE user_id = ? AND provider = 'strava'",
             &[SqlVal::from(user_id)],
         )
-        .await?
+        .await
+        .map_err(ServiceError::Internal)?
     else {
         return Ok(None);
     };
@@ -199,19 +215,23 @@ pub async fn get_valid_strava_access_token(
         return Ok(None);
     }
 
-    if expires_at > now_unix_s(rt) + 60 {
-        let plain_access = decrypt_provider_secret(rt, user_id, "strava", &stored_access)?;
+    if !force_refresh && expires_at > now_unix_s(rt) + 60 {
+        let plain_access = decrypt_provider_secret(rt, user_id, "strava", &stored_access)
+            .map_err(ServiceError::Internal)?;
         return Ok(Some(plain_access));
     }
     if stored_refresh.is_empty() {
-        return Err("Strava refresh token missing".to_owned());
+        return Err(ServiceError::Upstream(
+            "Strava refresh token missing".to_owned(),
+        ));
     }
-    let refresh_token = decrypt_provider_secret(rt, user_id, "strava", &stored_refresh)?;
+    let refresh_token = decrypt_provider_secret(rt, user_id, "strava", &stored_refresh)
+        .map_err(ServiceError::Internal)?;
 
-    let client_id =
-        env_non_empty(rt, "STRAVA_CLIENT_ID").ok_or_else(|| "Strava not configured".to_owned())?;
+    let client_id = env_non_empty(rt, "STRAVA_CLIENT_ID")
+        .ok_or_else(|| ServiceError::Internal("Strava not configured".to_owned()))?;
     let client_secret = env_non_empty(rt, "STRAVA_CLIENT_SECRET")
-        .ok_or_else(|| "Strava secret not configured".to_owned())?;
+        .ok_or_else(|| ServiceError::Internal("Strava secret not configured".to_owned()))?;
 
     let body = format!(
         "client_id={}&client_secret={}&refresh_token={}&grant_type=refresh_token",
@@ -229,19 +249,24 @@ pub async fn get_valid_strava_access_token(
             )],
             body: Some(body.into_bytes()),
         })
-        .await?;
+        .await
+        .map_err(|e| ServiceError::Upstream(sanitize_strava_upstream_text(&e)))?;
     if !resp.is_ok() {
-        return Err(format!(
+        return Err(ServiceError::Upstream(format!(
             "Strava token refresh failed ({}): {}",
             resp.status,
             sanitize_strava_upstream_text(&resp.text())
-        ));
+        )));
     }
 
-    let fresh: StravaTokenResponse = resp.json()?;
+    let fresh: StravaTokenResponse = resp.json().map_err(|e| {
+        ServiceError::Upstream(format!("Strava token refresh response invalid: {e}"))
+    })?;
     let now = now_iso_utc(rt);
-    let enc_access = encrypt_provider_secret(rt, user_id, "strava", &fresh.access_token)?;
-    let enc_refresh = encrypt_provider_secret(rt, user_id, "strava", &fresh.refresh_token)?;
+    let enc_access = encrypt_provider_secret(rt, user_id, "strava", &fresh.access_token)
+        .map_err(ServiceError::Internal)?;
+    let enc_refresh = encrypt_provider_secret(rt, user_id, "strava", &fresh.refresh_token)
+        .map_err(ServiceError::Internal)?;
     rt.db_run(
         "UPDATE provider_connections
          SET access_token = ?, refresh_token = ?, expires_at = ?, updated_at = ?, last_error = NULL
@@ -254,7 +279,8 @@ pub async fn get_valid_strava_access_token(
             SqlVal::from(user_id),
         ],
     )
-    .await?;
+    .await
+    .map_err(ServiceError::Internal)?;
 
     Ok(Some(fresh.access_token))
 }
@@ -295,24 +321,30 @@ pub fn format_strava_ride_description(
         paragraphs.push(stats.join(" · "));
     }
 
-    if !work_intervals.is_empty() {
-        let total_s: u32 = work_intervals.iter().map(|i| i.actual_duration_s).sum();
+    let active_intervals: Vec<&StravaWorkIntervalInfo> = work_intervals
+        .iter()
+        .filter(|i| i.actual_duration_s > 0)
+        .collect();
+    if !active_intervals.is_empty() {
+        let total_s: u32 = active_intervals.iter().map(|i| i.actual_duration_s).sum();
         let total_min = js_round(f64::from(total_s) / 60.0) as i64;
-        let watts_samples: Vec<u16> = work_intervals
-            .iter()
-            .filter_map(|i| i.actual_avg_watts)
-            .collect();
-        let line = if !watts_samples.is_empty() {
-            let avg_w = js_round(
-                watts_samples.iter().map(|w| f64::from(*w)).sum::<f64>()
-                    / (watts_samples.len() as f64),
-            ) as i64;
+        let mut weighted_watts = 0.0_f64;
+        let mut weighted_duration = 0.0_f64;
+        for iv in &active_intervals {
+            if let Some(w) = iv.actual_avg_watts {
+                let dur = f64::from(iv.actual_duration_s);
+                weighted_watts += f64::from(w) * dur;
+                weighted_duration += dur;
+            }
+        }
+        let line = if weighted_duration > 0.0 {
+            let avg_w = js_round(weighted_watts / weighted_duration) as i64;
             format!(
                 "Work intervals: {} ({total_min}m @ {avg_w}W avg)",
-                work_intervals.len()
+                active_intervals.len()
             )
         } else {
-            format!("Work intervals: {} ({total_min}m)", work_intervals.len())
+            format!("Work intervals: {} ({total_min}m)", active_intervals.len())
         };
         paragraphs.push(line);
     }
@@ -341,16 +373,27 @@ pub async fn upload_fit_to_strava(
     rt: &dyn Runtime,
     user_id: &str,
     ride_uuid: &str,
-) -> Result<Option<StravaUploadOutcome>, String> {
+) -> Result<Option<StravaUploadOutcome>, ServiceError> {
     let Some(ride) = rt
         .db_first(
             "SELECT * FROM rides WHERE ride_uuid = ? AND user_id = ?",
             &[SqlVal::from(ride_uuid), SqlVal::from(user_id)],
         )
-        .await?
+        .await
+        .map_err(ServiceError::Internal)?
     else {
         return Ok(None);
     };
+
+    if row_str(&ride, "strava_upload_status") == "uploaded" {
+        return Ok(Some(StravaUploadOutcome {
+            ride_uuid: ride_uuid.to_owned(),
+            status: "uploaded".to_owned(),
+            upload_id: row_opt_str(&ride, "strava_upload_id"),
+            activity_id: row_opt_str(&ride, "strava_activity_id"),
+            error: None,
+        }));
+    }
 
     let token = match get_valid_strava_access_token(rt, user_id).await {
         Ok(Some(t)) => t,
@@ -363,29 +406,43 @@ pub async fn upload_fit_to_strava(
                 error: None,
             }));
         }
+        Err(ServiceError::Internal(msg)) => return Err(ServiceError::Internal(msg)),
         Err(err) => {
-            let err = sanitize_strava_upstream_text(&err);
-            if is_retryable_strava_error(&err) {
-                record_strava_pending(rt, user_id, ride_uuid, &err).await;
+            let err_msg = sanitize_strava_upstream_text(err.detail());
+            let retryable = is_retryable_strava_error(&err_msg);
+            if retryable {
+                record_strava_pending(rt, user_id, ride_uuid, &err_msg).await;
             } else {
-                record_strava_failure(rt, user_id, ride_uuid, &err).await;
+                record_strava_failure(rt, user_id, ride_uuid, &err_msg).await;
             }
             return Ok(Some(StravaUploadOutcome {
                 ride_uuid: ride_uuid.to_owned(),
-                status: if is_retryable_strava_error(&err) {
+                status: if retryable {
                     "pending".to_owned()
                 } else {
                     "failed".to_owned()
                 },
                 upload_id: None,
                 activity_id: None,
-                error: Some(err),
+                error: Some(err_msg),
             }));
         }
     };
 
+    let fit_size = row_i64(&ride, "fit_bytes");
     let r2_key = row_str(&ride, "r2_fit_key");
-    let raw_bytes = match rt.r2_get(&r2_key).await? {
+    if fit_size <= 0 || r2_key.trim().is_empty() {
+        let err = "FIT file missing from storage".to_owned();
+        record_strava_failure(rt, user_id, ride_uuid, &err).await;
+        return Ok(Some(StravaUploadOutcome {
+            ride_uuid: ride_uuid.to_owned(),
+            status: "failed".to_owned(),
+            upload_id: None,
+            activity_id: None,
+            error: Some(err),
+        }));
+    }
+    let raw_bytes = match rt.r2_get(&r2_key).await.map_err(ServiceError::Internal)? {
         Some(b) if !b.is_empty() => b,
         _ => {
             let err = "FIT file missing from storage".to_owned();
@@ -415,22 +472,28 @@ pub async fn upload_fit_to_strava(
         }
     };
     let parsed = parse_fit_records(&fit_bytes).ok();
+    let ride_sport = row_opt_str(&ride, "sport").unwrap_or_else(|| "cycling".to_owned());
+    let is_cycling = ride_sport == "cycling";
     let ride_source = row_str(&ride, "source");
     let has_gps = parsed.as_ref().is_some_and(|p| p.has_gps);
     let sub_sport = parsed.as_ref().and_then(|p| p.sub_sport);
-    let is_virtual_gps = has_gps && (sub_sport == Some(58) || ride_source == "indoor_bridge");
-    let is_indoor_without_gps =
-        !has_gps && (ride_source == "indoor_bridge" || matches!(sub_sport, Some(5 | 6)));
+    let is_virtual_gps =
+        is_cycling && has_gps && (sub_sport == Some(58) || ride_source == "indoor_bridge");
+    let is_indoor_without_gps = is_cycling
+        && !has_gps
+        && (ride_source == "indoor_bridge" || matches!(sub_sport, Some(5 | 6)));
 
     let interval_rows = rt
         .db_all(
             "SELECT label, actual_duration_s, actual_avg_watts
              FROM ride_intervals
              WHERE ride_uuid = ? AND is_work_interval = 1
+               AND status != 'skipped' AND actual_duration_s > 0
              ORDER BY step_index ASC",
             &[SqlVal::from(ride_uuid)],
         )
-        .await?;
+        .await
+        .map_err(ServiceError::Internal)?;
     let work_intervals: Vec<StravaWorkIntervalInfo> = interval_rows
         .iter()
         .map(|r| StravaWorkIntervalInfo {
@@ -464,19 +527,19 @@ pub async fn upload_fit_to_strava(
         )
         .finish();
 
-    let resp = rt
-        .http_fetch(HttpRequestOut {
+    let send_upload = |bearer: &str, ct: &str, payload: Vec<u8>| {
+        rt.http_fetch(HttpRequestOut {
             method: HttpMethod::Post,
             url: STRAVA_UPLOAD_URL.to_owned(),
             headers: vec![
-                ("Authorization".to_owned(), format!("Bearer {token}")),
-                ("Content-Type".to_owned(), content_type),
+                ("Authorization".to_owned(), format!("Bearer {bearer}")),
+                ("Content-Type".to_owned(), ct.to_owned()),
             ],
-            body: Some(body),
+            body: Some(payload),
         })
-        .await;
+    };
 
-    let resp = match resp {
+    let mut resp = match send_upload(&token, &content_type, body.clone()).await {
         Ok(r) => r,
         Err(err) => {
             let err = sanitize_strava_upstream_text(&err);
@@ -490,6 +553,57 @@ pub async fn upload_fit_to_strava(
             }));
         }
     };
+
+    if resp.status == 401 {
+        match get_strava_access_token_inner(rt, user_id, true).await {
+            Ok(Some(fresh_token)) => {
+                resp = match send_upload(&fresh_token, &content_type, body).await {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let err = sanitize_strava_upstream_text(&err);
+                        record_strava_pending(rt, user_id, ride_uuid, &err).await;
+                        return Ok(Some(StravaUploadOutcome {
+                            ride_uuid: ride_uuid.to_owned(),
+                            status: "pending".to_owned(),
+                            upload_id: None,
+                            activity_id: None,
+                            error: Some(err),
+                        }));
+                    }
+                };
+            }
+            Ok(None) => {
+                return Ok(Some(StravaUploadOutcome {
+                    ride_uuid: ride_uuid.to_owned(),
+                    status: "not_connected".to_owned(),
+                    upload_id: None,
+                    activity_id: None,
+                    error: None,
+                }));
+            }
+            Err(ServiceError::Internal(msg)) => return Err(ServiceError::Internal(msg)),
+            Err(err) => {
+                let err_msg = sanitize_strava_upstream_text(err.detail());
+                let retryable = is_retryable_strava_error(&err_msg);
+                if retryable {
+                    record_strava_pending(rt, user_id, ride_uuid, &err_msg).await;
+                } else {
+                    record_strava_failure(rt, user_id, ride_uuid, &err_msg).await;
+                }
+                return Ok(Some(StravaUploadOutcome {
+                    ride_uuid: ride_uuid.to_owned(),
+                    status: if retryable {
+                        "pending".to_owned()
+                    } else {
+                        "failed".to_owned()
+                    },
+                    upload_id: None,
+                    activity_id: None,
+                    error: Some(err_msg),
+                }));
+            }
+        }
+    }
 
     if !resp.is_ok() {
         let detail = sanitize_strava_upstream_text(&resp.text());
@@ -571,7 +685,8 @@ pub async fn upload_fit_to_strava(
             SqlVal::from(user_id),
         ],
     )
-    .await?;
+    .await
+    .map_err(ServiceError::Internal)?;
 
     Ok(Some(StravaUploadOutcome {
         ride_uuid: ride_uuid.to_owned(),
@@ -670,7 +785,7 @@ async fn record_strava_failure(rt: &dyn Runtime, user_id: &str, ride_uuid: &str,
         .await;
 }
 
-/// Retry up to 10 pending Strava uploads during the hourly Worker cron sweep.
+/// Retry up to 3 pending Strava uploads during the hourly Worker cron sweep (oldest-updated first).
 pub async fn retry_pending_strava_uploads(rt: &dyn Runtime) -> Result<usize, String> {
     if !is_strava_configured(rt) {
         return Ok(0);
@@ -682,7 +797,7 @@ pub async fn retry_pending_strava_uploads(rt: &dyn Runtime) -> Result<usize, Str
              INNER JOIN provider_connections pc
                ON pc.user_id = r.user_id AND pc.provider = 'strava'
              WHERE r.strava_upload_status = 'pending' AND r.fit_bytes > 0
-             ORDER BY r.created_at ASC LIMIT 10",
+             ORDER BY r.updated_at ASC LIMIT 3",
             &[],
         )
         .await?;
@@ -698,7 +813,7 @@ pub async fn retry_pending_strava_uploads(rt: &dyn Runtime) -> Result<usize, Str
                 rt.log_json(
                     "warn",
                     "strava cron retry failed",
-                    json!({ "ride_uuid": uuid, "error": err }),
+                    json!({ "ride_uuid": uuid, "error": err.detail() }),
                 );
             }
         }

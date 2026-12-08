@@ -405,7 +405,7 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
         rt.flush_background().await;
         assert_eq!(upload_calls.get(), 1);
 
-        // Explicit retry runs synchronously
+        // Explicit retry on an already-uploaded ride short-circuits idempotently without re-uploading
         let retry = rt
             .req(
                 HttpMethod::Post,
@@ -419,7 +419,7 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
         assert_eq!(r_val["status"], json!("uploaded"));
         assert_eq!(r_val["upload_id"], json!("424242"));
         assert_eq!(refresh_calls.get(), 1);
-        assert_eq!(upload_calls.get(), 2);
+        assert_eq!(upload_calls.get(), 1);
 
         // Immediate Strava upload via upload_strava=true on POST /api/rides
         let uuid_imm = "550e8400-e29b-41d4-a716-446655440097";
@@ -446,7 +446,7 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             .await;
         assert_eq!(up_imm.status, 201);
         assert_eq!(resp_val(&up_imm)["strava_upload_status"], json!("uploaded"));
-        assert_eq!(upload_calls.get(), 3);
+        assert_eq!(upload_calls.get(), 2);
 
         // Explicitly skipping Strava via upload_strava=false on POST /api/rides
         let uuid_skip = "550e8400-e29b-41d4-a716-446655440098";
@@ -473,7 +473,7 @@ fn enforces_csrf_state_refreshes_tokens_and_uploads_fit_idempotently() {
             .await;
         assert_eq!(up_skip.status, 201);
         assert_eq!(resp_val(&up_skip)["strava_upload_status"], json!("skipped"));
-        assert_eq!(upload_calls.get(), 3);
+        assert_eq!(upload_calls.get(), 2);
 
         let disconnect = rt
             .req(

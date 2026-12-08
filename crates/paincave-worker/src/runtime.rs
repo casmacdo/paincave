@@ -1,8 +1,6 @@
 //! Environment-agnostic Worker runtime abstraction (`wasm32` D1/R2/Fetch vs native `rusqlite` tests).
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -434,17 +432,11 @@ pub trait Runtime {
     /// Issue an outbound HTTP request (Strava, Google OAuth, Garmin Personal API).
     async fn http_fetch(&self, req: HttpRequestOut) -> Result<HttpResponseOut, String>;
 
-    /// Forward a non-API/MCP/OAuth request to Cloudflare Static Assets SPA fallback.
-    async fn fetch_asset(&self, req: &AppRequest) -> Result<AppResponse, String>;
-
     /// Read a Worker plaintext `var` or `secret` (`None` when unset or blank-missing).
     fn env_var(&self, name: &str) -> Option<String>;
 
     /// Current UTC timestamp (real clock on Workers, controllable clock in tests).
     fn now_utc(&self) -> DateTime<Utc>;
-
-    /// Schedule background async work (`ctx.wait_until` in Workers, `spawn_local` in tests).
-    fn spawn_background(&self, fut: Pin<Box<dyn Future<Output = ()> + 'static>>);
 
     /// Emit structured JSON log line.
     fn log_json(&self, level: &str, message: &str, fields: Value);
@@ -671,4 +663,16 @@ pub fn resolve_public_origin(rt: &dyn Runtime, req: &AppRequest) -> Result<Strin
         });
     }
     Ok(req.origin())
+}
+
+/// Escape SQL `LIKE` wildcard characters (`\`, `%`, `_`) using `\` as the escape char.
+pub fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }

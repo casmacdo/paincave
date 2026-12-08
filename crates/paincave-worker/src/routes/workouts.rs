@@ -4,7 +4,8 @@ use serde_json::{Value, json};
 
 use crate::auth::require_ui_auth;
 use crate::runtime::{
-    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, now_iso_utc, pct_decode, row_str,
+    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, escape_like, now_iso_utc, pct_decode,
+    row_str,
 };
 use crate::services::pmc_store::{
     DEFAULT_FTP_WATTS, DEFAULT_THRESHOLD_PACE_S_PER_KM, get_effective_thresholds,
@@ -16,33 +17,6 @@ use paincave_core::fit::{EncodeFitWorkoutOptions, encode_workout_to_fit};
 use paincave_core::workout::{
     AnyWorkoutSpec, flatten_workout, to_erg_text, to_mrc_text, to_zwo_xml,
 };
-
-fn escape_like(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn workout_error_status(msg: &str) -> u16 {
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("d1")
-        || lower.contains("database")
-        || lower.contains("sql")
-        || lower.contains("db ")
-        || lower.contains("no such table")
-        || lower.contains("missing after")
-        || lower.contains("write failure")
-    {
-        500
-    } else {
-        400
-    }
-}
 
 /// Dispatch all `/api/workouts/*` routes.
 pub async fn handle_workout_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -140,7 +114,19 @@ async fn list_workouts(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> App
         params.push(SqlVal::from(pat.clone()));
         params.push(SqlVal::from(pat));
     }
-    sql.push_str(" ORDER BY updated_at DESC");
+    let limit = req
+        .query_param("limit")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(200)
+        .clamp(1, 200);
+    let offset = req
+        .query_param("offset")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0);
+    sql.push_str(" ORDER BY updated_at DESC LIMIT ? OFFSET ?");
+    params.push(SqlVal::from(limit));
+    params.push(SqlVal::from(offset));
 
     match rt.db_all(&sql, &params).await {
         Ok(rows) => {
@@ -170,15 +156,16 @@ async fn create_workout(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> Ap
         Ok(v) => v,
         Err(e) => return AppResponse::error(400, e),
     };
-    if let Err(msg) = prepare_and_validate_workout(rt, user_id, raw.clone()).await {
-        return AppResponse::error(workout_error_status(&msg), msg);
-    }
+    let prepared = match prepare_and_validate_workout(rt, user_id, raw).await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
     let created_by = match req.query_param("source").as_deref() {
         Some("import") => "import",
         _ => "user",
     };
 
-    match create_workout_record(rt, user_id, raw, created_by).await {
+    match create_workout_record(rt, user_id, prepared, created_by).await {
         Ok((workout, predicted, warnings)) => AppResponse::json(
             201,
             &json!({
@@ -187,7 +174,7 @@ async fn create_workout(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> Ap
                 "warnings": warnings,
             }),
         ),
-        Err(msg) => AppResponse::error(workout_error_status(&msg), msg),
+        Err(err) => err.into_response(),
     }
 }
 
@@ -201,10 +188,11 @@ async fn update_workout(
         Ok(v) => v,
         Err(e) => return AppResponse::error(400, e),
     };
-    if let Err(msg) = prepare_and_validate_workout(rt, user_id, raw.clone()).await {
-        return AppResponse::error(workout_error_status(&msg), msg);
-    }
-    match update_workout_record(rt, user_id, id, raw).await {
+    let prepared = match prepare_and_validate_workout(rt, user_id, raw).await {
+        Ok(p) => p,
+        Err(err) => return err.into_response(),
+    };
+    match update_workout_record(rt, user_id, id, prepared).await {
         Ok(Some((workout, predicted, warnings))) => AppResponse::json(
             200,
             &json!({
@@ -214,7 +202,7 @@ async fn update_workout(
             }),
         ),
         Ok(None) => AppResponse::error(404, "Workout not found"),
-        Err(msg) => AppResponse::error(workout_error_status(&msg), msg),
+        Err(err) => err.into_response(),
     }
 }
 

@@ -18,7 +18,7 @@ pub enum ToolError {
 }
 
 /// Prefixes of failures raised by the storage/network runtime layer.
-const RUNTIME_ERROR_PREFIXES: [&str; 8] = [
+const RUNTIME_ERROR_PREFIXES: [&str; 10] = [
     "D1 ",
     "R2 ",
     "SQL ",
@@ -26,6 +26,8 @@ const RUNTIME_ERROR_PREFIXES: [&str; 8] = [
     "Request build",
     "Header error",
     "Workout missing after insert",
+    "Workout missing after update",
+    "Athlete profile missing after initialization",
     "Serialize",
 ];
 
@@ -87,6 +89,19 @@ impl fmt::Display for ToolError {
 impl From<String> for ToolError {
     fn from(msg: String) -> Self {
         Self::Internal(msg)
+    }
+}
+
+impl From<crate::services::ServiceError> for ToolError {
+    fn from(err: crate::services::ServiceError) -> Self {
+        match err {
+            crate::services::ServiceError::Validation(m)
+            | crate::services::ServiceError::Conflict(m) => Self::InvalidInput(m),
+            crate::services::ServiceError::NotFound(m) => Self::NotFound(m),
+            crate::services::ServiceError::RateLimited(m)
+            | crate::services::ServiceError::Upstream(m)
+            | crate::services::ServiceError::Internal(m) => Self::Internal(m),
+        }
     }
 }
 

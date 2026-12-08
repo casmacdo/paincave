@@ -777,7 +777,11 @@ fn garmin_evening_utc_maps_to_toronto_ride_day_and_caps_explicit_range() {
         )
         .await;
         assert!(
-            too_long.err().unwrap_or_default().contains("90 days"),
+            too_long
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+                .contains("90 days"),
             "explicit range must be capped at 90 days"
         );
     });

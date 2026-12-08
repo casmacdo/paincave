@@ -1,12 +1,15 @@
 //! 14 state-mutating MCP tools (including the `save_coaching_note` / `archive_coaching_note` compatibility aliases) with physiological guardrails, dry-run checks, and coaching memory notes.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
+
 use serde_json::{Map, Value, json};
 
 use crate::mcp::error::ToolError;
 use crate::mcp::read_tools::{McpToolSpec, arg_opt_bool, arg_opt_f64, arg_opt_i64, arg_opt_str};
+use crate::routes::athlete::{validate_threshold_values, validate_training_block_constraints};
 use crate::runtime::{
-    Runtime, SqlVal, is_valid_day, now_iso_utc, row_bool, row_f64, row_opt_f64, row_opt_i64,
-    row_opt_str, row_str, shift_day,
+    Runtime, SqlRow, SqlVal, is_valid_day, now_iso_utc, row_bool, row_f64, row_opt_f64,
+    row_opt_i64, row_opt_str, row_str, shift_day,
 };
 use crate::services::pmc_store::{
     format_block_row, project_pmc_with_planned_sessions, recompute_pmc_from_day,
@@ -54,6 +57,7 @@ fn cycling_atomic_step_schemas() -> Vec<Value> {
         common(
             "ramp",
             json!({
+                "duration_s": { "type": "integer", "minimum": 10, "maximum": 7200 },
                 "start_ftp": { "type": "number", "exclusiveMinimum": 0 },
                 "end_ftp": { "type": "number", "exclusiveMinimum": 0 },
                 "start_watts": { "type": "integer", "minimum": 1, "maximum": 2500 },
@@ -240,49 +244,7 @@ fn training_constraints_json_schema() -> Value {
 }
 
 fn validate_training_constraints(value: &Value) -> Result<(), ToolError> {
-    let obj = value
-        .as_object()
-        .ok_or_else(|| ToolError::invalid("constraints must be an object"))?;
-    let allowed = [
-        "mon",
-        "tue",
-        "wed",
-        "thu",
-        "fri",
-        "sat",
-        "sun",
-        "mon_max_min",
-        "tue_max_min",
-        "wed_max_min",
-        "thu_max_min",
-        "fri_max_min",
-        "sat_max_min",
-        "sun_max_min",
-    ];
-    for (key, val) in obj {
-        if !allowed.contains(&key.as_str()) {
-            return Err(ToolError::invalid(format!(
-                "unknown training block constraint field '{key}'"
-            )));
-        }
-        if key.ends_with("_max_min") {
-            let Some(n) = val.as_i64() else {
-                return Err(ToolError::invalid(format!(
-                    "constraint '{key}' must be an integer"
-                )));
-            };
-            if !(0..=1440).contains(&n) {
-                return Err(ToolError::invalid(format!(
-                    "constraint '{key}' must be within 0..=1440"
-                )));
-            }
-        } else if val.as_str().is_none_or(|v| v != "rest" && v != "train") {
-            return Err(ToolError::invalid(format!(
-                "constraint '{key}' must be 'rest' or 'train'"
-            )));
-        }
-    }
-    Ok(())
+    validate_training_block_constraints(value).map_err(ToolError::invalid)
 }
 
 /// Catalog of all 14 state-mutating MCP tools.
@@ -521,7 +483,7 @@ pub fn write_tool_specs() -> &'static [McpToolSpec] {
                         "hrmax_bpm": { "type": "integer", "minimum": 120, "maximum": 240 },
                         "hrrest_bpm": { "type": "integer", "minimum": 30, "maximum": 120 },
                         "cp_watts": { "type": "integer", "minimum": 50, "maximum": 600 },
-                        "w_prime_j": { "type": "integer", "minimum": 1000, "maximum": 100000 },
+                        "w_prime_j": { "type": "integer", "minimum": 2000, "maximum": 60000 },
                         "weight_kg": { "type": "number", "minimum": 35, "maximum": 200 },
                         "notes": { "type": "string", "maxLength": 500 }
                     }
@@ -568,10 +530,8 @@ async fn tool_create_workout(
         .ok_or_else(|| ToolError::invalid("spec object is required"))?;
     let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
 
+    let prep = prepare_and_validate_workout(rt, user_id, spec).await?;
     if dry_run {
-        let prep = prepare_and_validate_workout(rt, user_id, spec)
-            .await
-            .map_err(ToolError::from_service)?;
         return Ok(json!({
             "dry_run": true,
             "valid": true,
@@ -581,9 +541,7 @@ async fn tool_create_workout(
         }));
     }
 
-    let (workout, predicted, warnings) = create_workout_record(rt, user_id, spec, "llm")
-        .await
-        .map_err(ToolError::from_service)?;
+    let (workout, predicted, warnings) = create_workout_record(rt, user_id, prep, "llm").await?;
     let workout_id = workout["id"].as_str().unwrap_or("").to_owned();
     let sport = workout["sport"].as_str().unwrap_or("cycling").to_owned();
     Ok(json!({
@@ -618,10 +576,8 @@ async fn tool_update_workout(
         .ok_or_else(|| ToolError::invalid("spec object is required"))?;
     let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
 
+    let prep = prepare_and_validate_workout(rt, user_id, spec).await?;
     if dry_run {
-        let prep = prepare_and_validate_workout(rt, user_id, spec)
-            .await
-            .map_err(ToolError::from_service)?;
         return Ok(json!({
             "dry_run": true,
             "workout_id": wid,
@@ -631,9 +587,8 @@ async fn tool_update_workout(
         }));
     }
 
-    let (workout, predicted, warnings) = update_workout_record(rt, user_id, &wid, spec)
-        .await
-        .map_err(ToolError::from_service)?
+    let (workout, predicted, warnings) = update_workout_record(rt, user_id, &wid, prep)
+        .await?
         .ok_or_else(|| ToolError::not_found(format!("Workout not found: {wid}")))?;
     Ok(json!({
         "dry_run": false,
@@ -645,48 +600,21 @@ async fn tool_update_workout(
     }))
 }
 
-async fn project_pmc_virtual_schedule(
+async fn project_pmc_virtual_deltas(
     rt: &dyn Runtime,
     user_id: &str,
     target_end_day: &str,
-    scheduled_date: &str,
-    predicted_tss: f64,
-    replace_existing: bool,
-) -> Result<Option<DailyPmcPoint>, String> {
+    deltas_by_day: &BTreeMap<String, f64>,
+) -> Result<Vec<DailyPmcPoint>, String> {
     let projected = project_pmc_with_planned_sessions(rt, user_id, target_end_day).await?;
     if projected.is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-
-    let existing_tss = if replace_existing {
-        let row = rt
-            .db_first(
-                "SELECT COALESCE(SUM(w.predicted_tss), 0) AS existing_tss
-                 FROM planned_sessions ps
-                 INNER JOIN workouts w ON w.id = ps.workout_id
-                 WHERE ps.user_id = ?
-                   AND ps.scheduled_date = ?
-                   AND ps.status = 'planned'",
-                &[SqlVal::from(user_id), SqlVal::from(scheduled_date)],
-            )
-            .await?;
-        row.as_ref()
-            .map(|r| row_f64(r, "existing_tss"))
-            .unwrap_or(0.0)
-            .max(0.0)
-    } else {
-        0.0
-    };
-    let delta = if replace_existing {
-        predicted_tss.max(0.0) - existing_tss
-    } else {
-        predicted_tss.max(0.0)
-    };
 
     let start_day = projected
         .first()
         .map(|p| p.day.as_str())
-        .unwrap_or(scheduled_date);
+        .unwrap_or(target_end_day);
     let end_day = projected
         .last()
         .map(|p| p.day.clone())
@@ -725,16 +653,12 @@ async fn project_pmc_virtual_schedule(
         .iter()
         .map(|point| DailyTssInput {
             day: point.day.clone(),
-            total_tss: point.total_tss
-                + if point.day == scheduled_date {
-                    delta
-                } else {
-                    0.0
-                },
+            total_tss: (point.total_tss + deltas_by_day.get(&point.day).copied().unwrap_or(0.0))
+                .max(0.0),
         })
         .collect::<Vec<_>>();
 
-    let recomputed = compute_daily_pmc(
+    compute_daily_pmc(
         &inputs,
         Some(DailyPmcOptions {
             start_day: Some(start_day.to_owned()),
@@ -748,7 +672,44 @@ async fn project_pmc_virtual_schedule(
                     .collect::<Vec<_>>(),
             ),
         }),
-    )?;
+    )
+}
+
+async fn project_pmc_virtual_schedule(
+    rt: &dyn Runtime,
+    user_id: &str,
+    target_end_day: &str,
+    scheduled_date: &str,
+    predicted_tss: f64,
+    replace_existing: bool,
+) -> Result<Option<DailyPmcPoint>, String> {
+    let existing_tss = if replace_existing {
+        let row = rt
+            .db_first(
+                "SELECT COALESCE(SUM(w.predicted_tss), 0) AS existing_tss
+                 FROM planned_sessions ps
+                 INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
+                 WHERE ps.user_id = ?
+                   AND ps.scheduled_date = ?
+                   AND ps.status = 'planned'",
+                &[SqlVal::from(user_id), SqlVal::from(scheduled_date)],
+            )
+            .await?;
+        row.as_ref()
+            .map(|r| row_f64(r, "existing_tss"))
+            .unwrap_or(0.0)
+            .max(0.0)
+    } else {
+        0.0
+    };
+    let delta = if replace_existing {
+        predicted_tss.max(0.0) - existing_tss
+    } else {
+        predicted_tss.max(0.0)
+    };
+    let mut deltas = BTreeMap::new();
+    deltas.insert(scheduled_date.to_owned(), delta);
+    let recomputed = project_pmc_virtual_deltas(rt, user_id, target_end_day, &deltas).await?;
     Ok(recomputed
         .into_iter()
         .find(|point| point.day == scheduled_date))
@@ -876,22 +837,31 @@ async fn tool_schedule_batch(
         return Err(ToolError::invalid("sessions must contain 1..=50 entries"));
     }
     let dry_run = arg_opt_bool(args, "dry_run")?.unwrap_or(false);
-    let mut results = Vec::with_capacity(sessions.len());
+
+    struct BatchItem {
+        scheduled_date: String,
+        workout_id: String,
+        coach_rationale: String,
+        replace_existing: bool,
+        workout: SqlRow,
+        predicted_tss: f64,
+        warnings: Vec<String>,
+    }
+
+    // 1. Validate syntax & load referenced workouts and existing planned dates upfront.
     let mut errors = Vec::<Value>::new();
+    let mut raw_items: Vec<(usize, String, String, String, bool)> =
+        Vec::with_capacity(sessions.len());
+    let mut unique_workout_ids: Vec<String> = Vec::new();
+    let mut unique_dates: Vec<String> = Vec::new();
 
     for (index, session) in sessions.iter().enumerate() {
         let Some(obj) = session.as_object() else {
             errors.push(json!({ "index": index, "error": "session must be an object" }));
             continue;
         };
-        let scheduled_date = obj
-            .get("scheduled_date")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let workout_id = obj
-            .get("workout_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let scheduled_date = arg_opt_str(obj, "scheduled_date");
+        let workout_id = arg_opt_str(obj, "workout_id");
         let (Some(scheduled_date), Some(workout_id)) = (scheduled_date, workout_id) else {
             errors.push(json!({
                 "index": index,
@@ -899,32 +869,252 @@ async fn tool_schedule_batch(
             }));
             continue;
         };
-
-        let mut call = Map::new();
-        call.insert("scheduled_date".to_owned(), json!(scheduled_date));
-        call.insert("workout_id".to_owned(), json!(workout_id));
-        if let Some(rationale) = obj.get("coach_rationale").and_then(Value::as_str) {
-            call.insert("coach_rationale".to_owned(), json!(rationale));
+        if !is_valid_day(&scheduled_date) {
+            errors.push(json!({
+                "index": index,
+                "error": "scheduled_date must be YYYY-MM-DD"
+            }));
+            continue;
         }
-        if let Some(replace) = obj.get("replace_existing").and_then(Value::as_bool) {
-            call.insert("replace_existing".to_owned(), json!(replace));
-        }
-        call.insert("dry_run".to_owned(), json!(dry_run));
-
-        match tool_schedule_workout(rt, user_id, &call).await {
-            Ok(result) => results.push(result),
-            Err(error) => {
-                error.log(rt, "schedule_batch");
-                errors.push(json!({ "index": index, "error": error.client_message() }));
+        let replace_existing = match arg_opt_bool(obj, "replace_existing") {
+            Ok(v) => v.unwrap_or(false),
+            Err(e) => {
+                errors.push(json!({ "index": index, "error": e.client_message() }));
+                continue;
             }
+        };
+        let coach_rationale = arg_opt_str(obj, "coach_rationale").unwrap_or_default();
+        if !unique_workout_ids.contains(&workout_id) {
+            unique_workout_ids.push(workout_id.clone());
+        }
+        if !unique_dates.contains(&scheduled_date) {
+            unique_dates.push(scheduled_date.clone());
+        }
+        raw_items.push((
+            index,
+            scheduled_date,
+            workout_id,
+            coach_rationale,
+            replace_existing,
+        ));
+    }
+
+    let mut workouts_by_id: HashMap<String, SqlRow> = HashMap::new();
+    if !unique_workout_ids.is_empty() {
+        let placeholders = std::iter::repeat_n("?", unique_workout_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT * FROM workouts WHERE user_id = ? AND archived = 0 AND id IN ({placeholders})"
+        );
+        let mut params = vec![SqlVal::from(user_id)];
+        params.extend(
+            unique_workout_ids
+                .iter()
+                .map(|id| SqlVal::from(id.as_str())),
+        );
+        for row in rt.db_all(&sql, &params).await? {
+            workouts_by_id.insert(row_str(&row, "id"), row);
         }
     }
 
+    let mut existing_planned_tss: HashMap<String, f64> = HashMap::new();
+    let mut occupied_dates: HashSet<String> = HashSet::new();
+    if !unique_dates.is_empty() {
+        let placeholders = std::iter::repeat_n("?", unique_dates.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT ps.scheduled_date, COALESCE(SUM(w.predicted_tss), 0) AS existing_tss
+             FROM planned_sessions ps
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
+             WHERE ps.user_id = ? AND ps.status = 'planned'
+               AND ps.scheduled_date IN ({placeholders})
+             GROUP BY ps.scheduled_date"
+        );
+        let mut params = vec![SqlVal::from(user_id)];
+        params.extend(unique_dates.iter().map(|d| SqlVal::from(d.as_str())));
+        for row in rt.db_all(&sql, &params).await? {
+            let day = row_str(&row, "scheduled_date");
+            occupied_dates.insert(day.clone());
+            existing_planned_tss.insert(day, row_f64(&row, "existing_tss").max(0.0));
+        }
+    }
+
+    // 2. Check workout existence and DB + intra-batch date conflicts before writing anything.
+    let mut prepared: Vec<BatchItem> = Vec::with_capacity(raw_items.len());
+    for (index, scheduled_date, workout_id, coach_rationale, replace_existing) in raw_items {
+        let Some(workout) = workouts_by_id.get(&workout_id).cloned() else {
+            errors.push(json!({
+                "index": index,
+                "error": format!("Workout not found: {workout_id}")
+            }));
+            continue;
+        };
+        if !replace_existing && occupied_dates.contains(&scheduled_date) {
+            errors.push(json!({
+                "index": index,
+                "error": "A planned session already exists on that date; set replace_existing=true to overwrite"
+            }));
+            continue;
+        }
+        occupied_dates.insert(scheduled_date.clone());
+        let predicted_tss = row_opt_f64(&workout, "predicted_tss")
+            .unwrap_or(0.0)
+            .max(0.0);
+        prepared.push(BatchItem {
+            scheduled_date,
+            workout_id,
+            coach_rationale,
+            replace_existing,
+            workout,
+            predicted_tss,
+            warnings: Vec::new(),
+        });
+    }
+
+    if !errors.is_empty() {
+        return Ok(json!({
+            "dry_run": dry_run,
+            "scheduled": false,
+            "sessions": [],
+            "errors": errors,
+        }));
+    }
+
+    // 3. Evaluate schedule warnings for every validated item.
+    for item in &mut prepared {
+        let exclusion = if item.replace_existing {
+            ScheduleExclusion::PlannedOnDate(&item.scheduled_date)
+        } else {
+            ScheduleExclusion::None
+        };
+        item.warnings = check_schedule_warnings_excluding(
+            rt,
+            user_id,
+            &item.scheduled_date,
+            &item.workout,
+            exclusion,
+        )
+        .await?;
+    }
+
+    let max_date = prepared
+        .iter()
+        .map(|item| item.scheduled_date.as_str())
+        .max()
+        .unwrap_or("")
+        .to_owned();
+
+    if dry_run {
+        let mut net_tss_by_day: BTreeMap<String, f64> = BTreeMap::new();
+        for item in &prepared {
+            if item.replace_existing {
+                net_tss_by_day.insert(item.scheduled_date.clone(), item.predicted_tss);
+            } else {
+                let base = net_tss_by_day
+                    .get(&item.scheduled_date)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        existing_planned_tss
+                            .get(&item.scheduled_date)
+                            .copied()
+                            .unwrap_or(0.0)
+                    });
+                net_tss_by_day.insert(item.scheduled_date.clone(), base + item.predicted_tss);
+            }
+        }
+        let mut deltas: BTreeMap<String, f64> = BTreeMap::new();
+        for (day, new_tss) in net_tss_by_day {
+            let old_tss = existing_planned_tss.get(&day).copied().unwrap_or(0.0);
+            deltas.insert(day, new_tss - old_tss);
+        }
+        let projected = project_pmc_virtual_deltas(rt, user_id, &max_date, &deltas).await?;
+        let pmc_by_day: HashMap<String, DailyPmcPoint> =
+            projected.into_iter().map(|p| (p.day.clone(), p)).collect();
+        let results: Vec<Value> = prepared
+            .into_iter()
+            .map(|item| {
+                let pmc = pmc_by_day.get(&item.scheduled_date);
+                json!({
+                    "dry_run": true,
+                    "scheduled": false,
+                    "would_schedule": true,
+                    "scheduled_date": item.scheduled_date,
+                    "workout_id": item.workout_id,
+                    "replace_existing": item.replace_existing,
+                    "warnings": item.warnings,
+                    "projected_pmc_on_date": pmc,
+                })
+            })
+            .collect();
+        return Ok(json!({
+            "dry_run": true,
+            "scheduled": false,
+            "sessions": results,
+            "errors": [],
+        }));
+    }
+
+    // 4. Commit all sessions atomically in a single D1 batch (max 50 * 2 = 100 statements).
+    let now = now_iso_utc(rt);
+    let mut stmts: Vec<(String, Vec<SqlVal>)> = Vec::with_capacity(prepared.len() * 2);
+    let mut created_ids: Vec<String> = Vec::with_capacity(prepared.len());
+    for item in &prepared {
+        if item.replace_existing {
+            stmts.push((
+                "DELETE FROM planned_sessions WHERE user_id = ? AND scheduled_date = ? AND status = 'planned'"
+                    .to_owned(),
+                vec![
+                    SqlVal::from(user_id),
+                    SqlVal::from(item.scheduled_date.as_str()),
+                ],
+            ));
+        }
+        let id = paincave_core::crypto::generate_uuid_v4();
+        stmts.push((
+            "INSERT INTO planned_sessions (
+               id, user_id, scheduled_date, workout_id, status, coach_rationale, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?)"
+                .to_owned(),
+            vec![
+                SqlVal::from(id.as_str()),
+                SqlVal::from(user_id),
+                SqlVal::from(item.scheduled_date.as_str()),
+                SqlVal::from(item.workout_id.as_str()),
+                SqlVal::from(item.coach_rationale.as_str()),
+                SqlVal::from(now.as_str()),
+                SqlVal::from(now.as_str()),
+            ],
+        ));
+        created_ids.push(id);
+    }
+    rt.db_batch(stmts).await?;
+
+    let projected = project_pmc_with_planned_sessions(rt, user_id, &max_date).await?;
+    let pmc_by_day: HashMap<String, DailyPmcPoint> =
+        projected.into_iter().map(|p| (p.day.clone(), p)).collect();
+    let results: Vec<Value> = prepared
+        .into_iter()
+        .zip(created_ids)
+        .map(|(item, id)| {
+            let pmc = pmc_by_day.get(&item.scheduled_date);
+            json!({
+                "scheduled": true,
+                "session_id": id,
+                "scheduled_date": item.scheduled_date,
+                "workout_id": item.workout_id,
+                "warnings": item.warnings,
+                "projected_pmc_on_date": pmc,
+            })
+        })
+        .collect();
+
     Ok(json!({
-        "dry_run": dry_run,
-        "scheduled": !dry_run && errors.is_empty(),
+        "dry_run": false,
+        "scheduled": true,
         "sessions": results,
-        "errors": errors,
+        "errors": [],
     }))
 }
 
@@ -964,33 +1154,27 @@ async fn tool_update_activity_metadata(
         Some(_) => return Err(ToolError::invalid("notes must be a string")),
         None => row_str(&existing, "notes"),
     };
-    let rpe = match args.get("rpe") {
-        Some(Value::Null) => None,
-        Some(Value::Number(n)) => {
-            let value = n
-                .as_i64()
-                .ok_or_else(|| ToolError::invalid("rpe must be an integer"))?;
-            if !(1..=10).contains(&value) {
-                return Err(ToolError::invalid("rpe must be between 1 and 10"));
-            }
-            Some(value)
+    let rpe = if args.contains_key("rpe") {
+        let val = arg_opt_i64(args, "rpe")?;
+        if let Some(v) = val
+            && !(1..=10).contains(&v)
+        {
+            return Err(ToolError::invalid("rpe must be between 1 and 10"));
         }
-        Some(_) => return Err(ToolError::invalid("rpe must be an integer or null")),
-        None => row_opt_i64(&existing, "rpe"),
+        val
+    } else {
+        row_opt_i64(&existing, "rpe")
     };
-    let feel = match args.get("feel") {
-        Some(Value::Null) => None,
-        Some(Value::Number(n)) => {
-            let value = n
-                .as_i64()
-                .ok_or_else(|| ToolError::invalid("feel must be an integer"))?;
-            if !(1..=5).contains(&value) {
-                return Err(ToolError::invalid("feel must be between 1 and 5"));
-            }
-            Some(value)
+    let feel = if args.contains_key("feel") {
+        let val = arg_opt_i64(args, "feel")?;
+        if let Some(v) = val
+            && !(1..=5).contains(&v)
+        {
+            return Err(ToolError::invalid("feel must be between 1 and 5"));
         }
-        Some(_) => return Err(ToolError::invalid("feel must be an integer or null")),
-        None => row_opt_i64(&existing, "feel"),
+        val
+    } else {
+        row_opt_i64(&existing, "feel")
     };
     let workout_id = match args.get("workout_id") {
         Some(Value::Null) => None,
@@ -1014,27 +1198,22 @@ async fn tool_update_activity_metadata(
         Some(_) => return Err(ToolError::invalid("workout_id must be a string or null")),
         None => row_opt_str(&existing, "workout_id"),
     };
-    let (tss, tss_source) = match args.get("tss_override") {
-        Some(Value::Null) => (
+    let (tss, tss_source, tss_overridden) = match args.get("tss_override") {
+        Some(Value::Null) | None => (
             row_f64(&existing, "tss"),
             row_opt_str(&existing, "tss_source").unwrap_or_else(|| "duration_fallback".to_owned()),
+            false,
         ),
-        Some(Value::Number(n)) => {
-            let tss = n
-                .as_f64()
-                .ok_or_else(|| ToolError::invalid("tss_override must be a number"))?;
+        Some(_) => {
+            let tss = arg_opt_f64(args, "tss_override")?
+                .ok_or_else(|| ToolError::invalid("tss_override must be a number or null"))?;
             if !tss.is_finite() || !(0.0..=1000.0).contains(&tss) {
                 return Err(ToolError::invalid(
                     "tss_override must be finite and within 0..=1000",
                 ));
             }
-            (tss, "manual".to_owned())
+            (tss, "manual".to_owned(), true)
         }
-        Some(_) => return Err(ToolError::invalid("tss_override must be a number or null")),
-        None => (
-            row_f64(&existing, "tss"),
-            row_opt_str(&existing, "tss_source").unwrap_or_else(|| "duration_fallback".to_owned()),
-        ),
     };
     let now = now_iso_utc(rt);
     rt.db_run(
@@ -1054,7 +1233,7 @@ async fn tool_update_activity_metadata(
         ],
     )
     .await?;
-    if args.contains_key("tss_override") {
+    if tss_overridden {
         recompute_pmc_from_day(rt, user_id, &row_str(&existing, "ride_day")).await?;
     }
 
@@ -1136,7 +1315,9 @@ async fn tool_move_or_cancel_session(
             let reason = arg_opt_str(args, "reason")
                 .unwrap_or_else(|| row_str(&existing, "coach_rationale"));
             rt.db_run(
-                "UPDATE planned_sessions SET status = 'skipped', coach_rationale = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                "UPDATE planned_sessions
+                 SET status = 'skipped', completed_ride_uuid = NULL, coach_rationale = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ?",
                 &[
                     SqlVal::from(reason),
                     SqlVal::from(now),
@@ -1156,7 +1337,9 @@ async fn tool_move_or_cancel_session(
             let reason = arg_opt_str(args, "reason")
                 .unwrap_or_else(|| row_str(&existing, "coach_rationale"));
             rt.db_run(
-                "UPDATE planned_sessions SET scheduled_date = ?, status = 'planned', coach_rationale = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                "UPDATE planned_sessions
+                 SET scheduled_date = ?, status = 'planned', completed_ride_uuid = NULL, coach_rationale = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ?",
                 &[
                     SqlVal::from(new_date.as_str()),
                     SqlVal::from(reason),
@@ -1257,19 +1440,33 @@ async fn tool_upsert_training_block(
     {
         return Err(ToolError::invalid("target_date must be YYYY-MM-DD"));
     }
-    let active = arg_opt_bool(args, "active")?.unwrap_or(true);
-    let constraints = args.get("constraints").unwrap_or(&Value::Null);
-    let constraints_json = if constraints.is_null() {
-        "{}".to_owned()
-    } else {
-        validate_training_constraints(constraints)?;
-        serde_json::to_string(constraints)
-            .map_err(|e| format!("Serialize constraints error: {e}"))?
+    let active_arg = arg_opt_bool(args, "active")?;
+    let constraints_arg = args.get("constraints");
+    let explicit_constraints_json = match constraints_arg {
+        None => None,
+        Some(Value::Null) => Some("{}".to_owned()),
+        Some(c) => {
+            validate_training_constraints(c)?;
+            Some(
+                serde_json::to_string(c)
+                    .map_err(|e| format!("Serialize constraints error: {e}"))?,
+            )
+        }
     };
     let now = now_iso_utc(rt);
 
     let existing_id = arg_opt_str(args, "id");
     let block_id = if let Some(ref bid) = existing_id {
+        let existing_row = rt
+            .db_first(
+                "SELECT constraints_json, active FROM training_blocks WHERE id = ? AND user_id = ?",
+                &[SqlVal::from(bid.as_str()), SqlVal::from(user_id)],
+            )
+            .await?
+            .ok_or_else(|| ToolError::not_found(format!("Training block not found: {bid}")))?;
+        let constraints_json =
+            explicit_constraints_json.unwrap_or_else(|| row_str(&existing_row, "constraints_json"));
+        let active = active_arg.unwrap_or_else(|| row_bool(&existing_row, "active"));
         let updated = rt
             .db_run(
                 "UPDATE training_blocks SET
@@ -1301,6 +1498,8 @@ async fn tool_upsert_training_block(
         }
         bid.clone()
     } else {
+        let constraints_json = explicit_constraints_json.unwrap_or_else(|| "{}".to_owned());
+        let active = active_arg.unwrap_or(true);
         let id = paincave_core::crypto::generate_uuid_v4();
         rt.db_run(
             "INSERT INTO training_blocks (
@@ -1334,7 +1533,7 @@ async fn tool_upsert_training_block(
             &[SqlVal::from(block_id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| ToolError::invalid("Training block missing"))?;
+        .ok_or_else(|| ToolError::Internal("Training block missing after upsert".to_owned()))?;
     Ok(json!({ "block": format_block_row(&row) }))
 }
 
@@ -1391,7 +1590,7 @@ async fn tool_save_note(
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| ToolError::invalid("Note missing after insert"))?;
+        .ok_or_else(|| ToolError::Internal("Note missing after insert".to_owned()))?;
 
     Ok(json!({
         "note": {
@@ -1460,12 +1659,13 @@ async fn tool_update_note(
     };
     let content = match args.get("content") {
         Some(Value::String(content)) => {
-            if content.chars().count() > 1000 {
+            let trimmed = content.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 1000 {
                 return Err(ToolError::invalid(
-                    "Note content max length is 1000 characters",
+                    "Note content must be 1..=1000 characters",
                 ));
             }
-            content.to_owned()
+            trimmed.to_owned()
         }
         Some(Value::Null) | None => row_str(&existing, "content"),
         Some(_) => return Err(ToolError::invalid("content must be a string")),
@@ -1491,7 +1691,7 @@ async fn tool_update_note(
             &[SqlVal::from(note_id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| ToolError::invalid("Note missing after update"))?;
+        .ok_or_else(|| ToolError::Internal("Note missing after update".to_owned()))?;
 
     Ok(json!({
         "note": {
@@ -1550,68 +1750,18 @@ async fn tool_log_threshold_update(
     let weight_kg = arg_opt_f64(args, "weight_kg")?;
     let notes = arg_opt_str(args, "notes");
 
-    if ftp_watts.is_none()
-        && threshold_pace.is_none()
-        && lthr_bpm.is_none()
-        && hrmax_bpm.is_none()
-        && hrrest_bpm.is_none()
-        && cp_watts.is_none()
-        && w_prime_j.is_none()
-        && weight_kg.is_none()
-    {
-        return Err(ToolError::invalid(
-            "At least one threshold metric is required",
-        ));
-    }
-    if let Some(v) = ftp_watts
-        && !(50..=600).contains(&v)
-    {
-        return Err(ToolError::invalid("ftp_watts must be between 50 and 600"));
-    }
-    if let Some(v) = threshold_pace
-        && (!v.is_finite() || !(120.0..=900.0).contains(&v))
-    {
-        return Err(ToolError::invalid(
-            "threshold_pace_s_per_km must be between 120 and 900",
-        ));
-    }
-    if let Some(v) = lthr_bpm
-        && !(100..=230).contains(&v)
-    {
-        return Err(ToolError::invalid("lthr_bpm must be between 100 and 230"));
-    }
-    if let Some(v) = hrmax_bpm
-        && !(120..=240).contains(&v)
-    {
-        return Err(ToolError::invalid("hrmax_bpm must be between 120 and 240"));
-    }
-    if let Some(v) = hrrest_bpm
-        && !(30..=120).contains(&v)
-    {
-        return Err(ToolError::invalid("hrrest_bpm must be between 30 and 120"));
-    }
-    if let Some(v) = cp_watts
-        && !(50..=600).contains(&v)
-    {
-        return Err(ToolError::invalid("cp_watts must be between 50 and 600"));
-    }
-    if let Some(v) = w_prime_j
-        && !(1000..=100000).contains(&v)
-    {
-        return Err(ToolError::invalid(
-            "w_prime_j must be between 1000 and 100000",
-        ));
-    }
-    if let Some(v) = weight_kg
-        && (!v.is_finite() || !(35.0..=200.0).contains(&v))
-    {
-        return Err(ToolError::invalid("weight_kg must be between 35 and 200"));
-    }
-    if let Some(ref notes) = notes
-        && notes.chars().count() > 500
-    {
-        return Err(ToolError::invalid("notes must be at most 500 characters"));
-    }
+    validate_threshold_values(
+        ftp_watts,
+        threshold_pace,
+        lthr_bpm,
+        hrmax_bpm,
+        hrrest_bpm,
+        cp_watts,
+        w_prime_j,
+        weight_kg,
+        notes.as_deref(),
+    )
+    .map_err(ToolError::invalid)?;
 
     let id = paincave_core::crypto::generate_uuid_v4();
     let now = now_iso_utc(rt);
@@ -1644,7 +1794,7 @@ async fn tool_log_threshold_update(
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await?
-        .ok_or_else(|| ToolError::invalid("Threshold snapshot missing after insert"))?;
+        .ok_or_else(|| ToolError::Internal("Threshold snapshot missing after insert".to_owned()))?;
 
     Ok(json!({ "threshold": row }))
 }

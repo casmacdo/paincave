@@ -59,8 +59,11 @@ pub async fn handle_request(rt: Rc<dyn Runtime>, req: AppRequest) -> AppResponse
 
     let mut resp = if req.method == HttpMethod::Other {
         AppResponse::error(405, "Method not allowed")
-    } else if !matches!(req.method, HttpMethod::Get | HttpMethod::Head)
-        && req.body.len() > max_body_bytes_for_path(&path)
+            .set_header("Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD")
+    } else if !matches!(
+        req.method,
+        HttpMethod::Get | HttpMethod::Head | HttpMethod::Options
+    ) && req.body.len() > max_body_bytes_for_path(&path)
     {
         AppResponse::error(413, "Payload too large")
     } else {
@@ -84,6 +87,11 @@ pub async fn handle_request(rt: Rc<dyn Runtime>, req: AppRequest) -> AppResponse
             }),
         );
         if resp.status == 500 {
+            let preserved_cookies: Vec<String> = resp
+                .header_all("Set-Cookie")
+                .into_iter()
+                .map(ToOwned::to_owned)
+                .collect();
             resp = AppResponse::json(
                 500,
                 &json!({
@@ -91,6 +99,9 @@ pub async fn handle_request(rt: Rc<dyn Runtime>, req: AppRequest) -> AppResponse
                     "request_id": request_id,
                 }),
             );
+            for cookie in preserved_cookies {
+                resp = resp.append_header("Set-Cookie", cookie);
+            }
         }
     }
 
@@ -146,7 +157,7 @@ async fn route_inner(rt: Rc<dyn Runtime>, req: &AppRequest, path: &str) -> AppRe
         return handle_calendar_routes(rt.as_ref(), req).await;
     }
     if path == "/api/rides" || path.starts_with("/api/rides/") {
-        return handle_ride_routes(rt, req).await;
+        return handle_ride_routes(rt.as_ref(), req).await;
     }
     if path.starts_with("/api/fitness/") {
         return handle_fitness_routes(rt.as_ref(), req).await;
@@ -170,14 +181,7 @@ async fn route_inner(rt: Rc<dyn Runtime>, req: &AppRequest, path: &str) -> AppRe
         return oauth_resp;
     }
 
-    if is_dynamic_worker_path(path) {
-        return AppResponse::error(404, "Not found");
-    }
-
-    match rt.fetch_asset(req).await {
-        Ok(r) => r,
-        Err(e) => AppResponse::error(500, e),
-    }
+    AppResponse::error(404, "Not found")
 }
 
 /// Apply standard security headers and strict no-store caching to API and OAuth endpoints.

@@ -2,10 +2,9 @@
 
 #![allow(dead_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::pin::Pin;
 use std::rc::Rc;
 
 use async_trait::async_trait;
@@ -38,7 +37,6 @@ pub struct TestRuntime {
     env: RefCell<HashMap<String, String>>,
     now: RefCell<DateTime<Utc>>,
     http_mock: RefCell<Option<HttpMockFn>>,
-    pending_bg: Rc<Cell<usize>>,
 }
 
 impl TestRuntime {
@@ -74,6 +72,10 @@ impl TestRuntime {
             (
                 "0009",
                 include_str!("../../migrations/0009_drop_redundant_indexes.sql"),
+            ),
+            (
+                "0010",
+                include_str!("../../migrations/0010_audit_hardening_cleanup.sql"),
             ),
         ] {
             conn.execute_batch(sql)
@@ -116,7 +118,6 @@ impl TestRuntime {
             env: RefCell::new(env),
             now: RefCell::new(Utc::now()),
             http_mock: RefCell::new(None),
-            pending_bg: Rc::new(Cell::new(0)),
         }))
     }
 
@@ -156,12 +157,6 @@ impl TestRuntime {
     }
 
     pub async fn flush_background(&self) {
-        for _ in 0..100 {
-            if self.pending_bg.get() == 0 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
         tokio::task::yield_now().await;
     }
 
@@ -325,28 +320,12 @@ impl Runtime for TestRuntime {
         }
     }
 
-    async fn fetch_asset(&self, _req: &AppRequest) -> Result<AppResponse, String> {
-        Ok(AppResponse::html(
-            200,
-            "<!doctype html><div id='app'></div>",
-        ))
-    }
-
     fn env_var(&self, name: &str) -> Option<String> {
         self.env.borrow().get(name).cloned()
     }
 
     fn now_utc(&self) -> DateTime<Utc> {
         *self.now.borrow()
-    }
-
-    fn spawn_background(&self, fut: Pin<Box<dyn Future<Output = ()> + 'static>>) {
-        let ctr = Rc::clone(&self.pending_bg);
-        ctr.set(ctr.get() + 1);
-        tokio::task::spawn_local(async move {
-            fut.await;
-            ctr.set(ctr.get().saturating_sub(1));
-        });
     }
 
     fn log_json(&self, _level: &str, _message: &str, _fields: Value) {}
@@ -443,7 +422,8 @@ pub async fn create_test_session(
         .await;
 
     let secret = resolve_auth_secret(rt).unwrap_or_else(|| TEST_SESSION_SECRET.to_owned());
-    let signed = sign_session_cookie_value(&raw_token, &secret);
+    let signed = sign_session_cookie_value(&raw_token, &secret)
+        .unwrap_or_else(|e| panic!("sign session cookie failed: {e}"));
     format!("__Secure-better-auth.session_token={}", pct_encode(&signed))
 }
 

@@ -7,16 +7,16 @@ use serde_json::{Map, Value, json};
 
 use crate::mcp::error::ToolError;
 use crate::runtime::{
-    Runtime, SqlVal, is_valid_day, local_day, row_f64, row_i64, row_opt_f64, row_opt_i64,
-    row_opt_str, row_str, shift_day,
+    Runtime, SqlVal, escape_like, is_valid_day, local_day, row_f64, row_i64, row_opt_f64,
+    row_opt_i64, row_opt_str, row_str, shift_day,
 };
 use crate::services::fitness_service::{
     compute_biometrics_baseline, get_biometrics_history, get_fitness_overview,
 };
 use crate::services::pmc_store::{
-    DEFAULT_FTP_WATTS, DEFAULT_THRESHOLD_PACE_S_PER_KM, get_effective_thresholds,
-    get_or_create_profile, list_active_coaching_notes, list_active_training_blocks,
-    project_pmc_with_planned_sessions,
+    DEFAULT_FTP_WATTS, DEFAULT_THRESHOLD_PACE_S_PER_KM, athlete_local_today,
+    get_effective_thresholds, get_or_create_profile, list_active_coaching_notes,
+    list_active_training_blocks, project_pmc_with_planned_sessions,
 };
 use crate::services::rides_service::{
     format_interval_row, format_ride_row, format_ride_summary_row,
@@ -35,6 +35,17 @@ pub struct McpToolSpec {
     pub input_schema: fn() -> Value,
 }
 
+fn finite_f64_to_i64(f: f64) -> Option<i64> {
+    if !f.is_finite() {
+        return None;
+    }
+    let rounded = f.round();
+    if rounded < (i64::MIN as f64) || rounded >= 9_223_372_036_854_775_808.0 {
+        return None;
+    }
+    Some(rounded as i64)
+}
+
 /// Coerce optional integer arguments that LLMs may pass as strings (`"42"`) or `null`/`""`.
 pub fn arg_opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, ToolError> {
     let Some(val) = args.get(key) else {
@@ -44,11 +55,7 @@ pub fn arg_opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, 
         Value::Null => Ok(None),
         Value::Number(n) => n
             .as_i64()
-            .or_else(|| {
-                n.as_f64()
-                    .filter(|f| f.is_finite())
-                    .map(|f| f.round() as i64)
-            })
+            .or_else(|| n.as_f64().and_then(finite_f64_to_i64))
             .map(Some)
             .ok_or_else(|| ToolError::invalid(format!("Argument '{key}' must be an integer"))),
         Value::String(s) => {
@@ -57,10 +64,10 @@ pub fn arg_opt_i64(args: &Map<String, Value>, key: &str) -> Result<Option<i64>, 
                 Ok(None)
             } else {
                 trimmed
-                    .parse::<f64>()
+                    .parse::<i64>()
                     .ok()
-                    .filter(|f| f.is_finite())
-                    .map(|f| Some(f.round() as i64))
+                    .or_else(|| trimmed.parse::<f64>().ok().and_then(finite_f64_to_i64))
+                    .map(Some)
                     .ok_or_else(|| {
                         ToolError::invalid(format!("Argument '{key}' must be an integer"))
                     })
@@ -397,24 +404,6 @@ const MAX_CALENDAR_SPAN_DAYS: i64 = 366;
 
 const NO_TELEMETRY_MSG: &str = "FIT telemetry not available in storage";
 
-/// Escape `\`, `%` and `_` so user text matches literally under `LIKE ... ESCAPE '\'`.
-fn escape_like(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-async fn athlete_local_today(rt: &dyn Runtime, user_id: &str) -> Result<String, String> {
-    let profile = get_or_create_profile(rt, user_id).await?;
-    let timezone = profile["timezone"].as_str().unwrap_or("UTC");
-    Ok(local_day(rt, timezone))
-}
-
 fn validate_sport_filter(sport: &str) -> Result<(), ToolError> {
     if matches!(
         sport,
@@ -565,7 +554,7 @@ async fn tool_health_brief(
             "SELECT ps.id, ps.scheduled_date, ps.workout_id, ps.status, ps.coach_rationale,
                     w.name AS workout_name, w.sport AS workout_sport, w.duration_s, w.predicted_tss
              FROM planned_sessions ps
-             INNER JOIN workouts w ON w.id = ps.workout_id
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
              WHERE ps.user_id = ? AND ps.scheduled_date >= ? AND ps.scheduled_date <= ?
              ORDER BY ps.scheduled_date ASC",
             &[
@@ -663,7 +652,7 @@ async fn tool_list_recent_rides(
         validate_sport_filter(sport)?;
     }
 
-    let today = athlete_local_today(rt, user_id).await?;
+    let today = athlete_local_today(rt, user_id).await;
     let since = shift_day(&today, -(days - 1)).unwrap_or_else(|| today.clone());
 
     let mut sql = "SELECT * FROM rides WHERE user_id = ? AND ride_day >= ?".to_owned();
@@ -701,7 +690,7 @@ async fn tool_list_activities(
     if let Some(ref sport) = sport {
         validate_sport_filter(sport)?;
     }
-    let today = athlete_local_today(rt, user_id).await?;
+    let today = athlete_local_today(rt, user_id).await;
 
     let start_date = arg_opt_str(args, "start_date")
         .unwrap_or_else(|| shift_day(&today, -(days - 1)).unwrap_or_else(|| today.clone()));
@@ -914,7 +903,7 @@ async fn tool_get_calendar(
             "SELECT ps.*, w.name AS workout_name, w.sport AS workout_sport, w.category AS workout_category,
                     w.duration_s AS workout_duration_s, w.predicted_tss AS workout_predicted_tss
              FROM planned_sessions ps
-             INNER JOIN workouts w ON w.id = ps.workout_id
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
              WHERE ps.user_id = ? AND ps.scheduled_date >= ? AND ps.scheduled_date <= ?
              ORDER BY ps.scheduled_date ASC",
             &[
@@ -1011,6 +1000,35 @@ async fn tool_get_workout(
     Ok(format_workout_row(&row))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Zwo,
+    Erg,
+    Mrc,
+    Fit,
+}
+
+impl ExportFormat {
+    fn parse(raw: &str) -> Result<Self, ToolError> {
+        match raw {
+            "zwo" => Ok(Self::Zwo),
+            "erg" => Ok(Self::Erg),
+            "mrc" => Ok(Self::Mrc),
+            "fit" => Ok(Self::Fit),
+            _ => Err(ToolError::invalid("format must be zwo, erg, mrc, or fit")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Zwo => "zwo",
+            Self::Erg => "erg",
+            Self::Mrc => "mrc",
+            Self::Fit => "fit",
+        }
+    }
+}
+
 async fn tool_export_workout(
     rt: &dyn Runtime,
     user_id: &str,
@@ -1018,11 +1036,9 @@ async fn tool_export_workout(
 ) -> Result<Value, ToolError> {
     let workout_id = arg_opt_str(args, "workout_id")
         .ok_or_else(|| ToolError::invalid("workout_id is required"))?;
-    let format =
+    let format_raw =
         arg_opt_str(args, "format").ok_or_else(|| ToolError::invalid("format is required"))?;
-    if !matches!(format.as_str(), "zwo" | "erg" | "mrc" | "fit") {
-        return Err(ToolError::invalid("format must be zwo, erg, mrc, or fit"));
-    }
+    let format = ExportFormat::parse(&format_raw)?;
     let row = rt
         .db_first(
             "SELECT * FROM workouts WHERE id = ? AND user_id = ? AND archived = 0",
@@ -1041,8 +1057,8 @@ async fn tool_export_workout(
         .unwrap_or(DEFAULT_FTP_WATTS)
         .clamp(50, 600) as u16;
 
-    match format.as_str() {
-        "zwo" => match &spec {
+    match format {
+        ExportFormat::Zwo => match &spec {
             AnyWorkoutSpec::Cycling(cycling) => {
                 let text = to_zwo_xml(cycling, ftp)?;
                 Ok(
@@ -1053,25 +1069,26 @@ async fn tool_export_workout(
                 "ZWO export is supported only for cycling workouts",
             )),
         },
-        "erg" | "mrc" => match &spec {
+        ExportFormat::Erg | ExportFormat::Mrc => match &spec {
             AnyWorkoutSpec::Cycling(cycling) => {
-                let text = if format == "mrc" {
+                let text = if format == ExportFormat::Mrc {
                     to_mrc_text(cycling, ftp)?
                 } else {
                     to_erg_text(cycling, ftp)?
                 };
                 Ok(json!({
                     "workout_id": workout_id,
-                    "format": format,
+                    "format": format.as_str(),
                     "content_type": "text/plain",
                     "text": text
                 }))
             }
             _ => Err(ToolError::invalid(format!(
-                "{format} export is supported only for cycling workouts"
+                "{} export is supported only for cycling workouts",
+                format.as_str()
             ))),
         },
-        "fit" => {
+        ExportFormat::Fit => {
             let threshold_pace = thresholds
                 .threshold_pace_s_per_km
                 .unwrap_or(DEFAULT_THRESHOLD_PACE_S_PER_KM);
@@ -1091,7 +1108,6 @@ async fn tool_export_workout(
                 "base64": base64
             }))
         }
-        _ => unreachable!("format validated above"),
     }
 }
 
@@ -1188,12 +1204,12 @@ async fn tool_aerobic_trends(
     }
     let days = arg_opt_i64(args, "days")?.unwrap_or(90).clamp(7, 365);
     let workout_id = arg_opt_str(args, "workout_id");
-    let today = athlete_local_today(rt, user_id).await?;
+    let today = athlete_local_today(rt, user_id).await;
     let since = shift_day(&today, -(days - 1)).unwrap_or_else(|| today.clone());
 
     let mut sql =
         "SELECT r.ride_uuid, r.name, r.sport, r.ride_day, r.workout_id, r.efficiency_factor,
-                r.pw_hr_decoupling, r.hrr_60s, r.avg_hr, r.np_watts,
+                r.pw_hr_decoupling, r.pa_hr_decoupling, r.hrr_60s, r.avg_hr, r.np_watts,
                 AVG(ri.hr_drift_bpm) AS interval_hr_drift
          FROM rides r
          LEFT JOIN ride_intervals ri ON ri.ride_uuid = r.ride_uuid AND ri.hr_drift_bpm IS NOT NULL
@@ -1212,11 +1228,13 @@ async fn tool_aerobic_trends(
         sql.push_str(" AND r.workout_id = ?");
         params.push(SqlVal::from(workout_id.as_str()));
     }
-    sql.push_str(" GROUP BY r.ride_uuid ORDER BY r.ride_day ASC, r.started_at ASC");
-    let rides = rt.db_all(&sql, &params).await?;
+    sql.push_str(" GROUP BY r.ride_uuid ORDER BY r.ride_day DESC, r.started_at DESC LIMIT 200");
+    let mut rides = rt.db_all(&sql, &params).await?;
+    rides.reverse();
     let mut points = Vec::with_capacity(rides.len());
     let mut ef_values = Vec::new();
     let mut decoupling_values = Vec::new();
+    let mut pa_decoupling_values = Vec::new();
     let mut hr_drift_values = Vec::new();
 
     for ride in &rides {
@@ -1226,11 +1244,15 @@ async fn tool_aerobic_trends(
         }
         let ef = row_opt_f64(ride, "efficiency_factor");
         let decoupling = row_opt_f64(ride, "pw_hr_decoupling");
+        let pa_decoupling = row_opt_f64(ride, "pa_hr_decoupling");
         if let Some(ef) = ef {
             ef_values.push(ef);
         }
         if let Some(decoupling) = decoupling {
             decoupling_values.push(decoupling);
+        }
+        if let Some(pa_decoupling) = pa_decoupling {
+            pa_decoupling_values.push(pa_decoupling);
         }
         points.push(json!({
             "ride_uuid": row_str(ride, "ride_uuid"),
@@ -1240,6 +1262,7 @@ async fn tool_aerobic_trends(
             "workout_id": row_opt_str(ride, "workout_id"),
             "efficiency_factor": ef,
             "pw_hr_decoupling": decoupling,
+            "pa_hr_decoupling": pa_decoupling,
             "hrr_60s": row_opt_i64(ride, "hrr_60s"),
             "avg_hr": row_opt_i64(ride, "avg_hr"),
             "np_watts": row_opt_i64(ride, "np_watts"),
@@ -1263,6 +1286,7 @@ async fn tool_aerobic_trends(
         "count": points.len(),
         "mean_efficiency_factor": mean(&ef_values, 2),
         "mean_pw_hr_decoupling": mean(&decoupling_values, 2),
+        "mean_pa_hr_decoupling": mean(&pa_decoupling_values, 2),
         "mean_interval_hr_drift_bpm": mean(&hr_drift_values, 1),
         "points": points,
     }))
@@ -1278,8 +1302,14 @@ async fn tool_history_summary(
     if let Some(ref sport) = sport_filter {
         validate_sport_filter(sport)?;
     }
-    let today = athlete_local_today(rt, user_id).await?;
+    let today = athlete_local_today(rt, user_id).await;
     let since_day = shift_day(&today, -(years * 365)).unwrap_or_else(|| "2000-01-01".to_owned());
+    let two_years_ago = shift_day(&today, -730).unwrap_or_else(|| since_day.clone());
+    let month_since_day = if two_years_ago > since_day {
+        two_years_ago
+    } else {
+        since_day.clone()
+    };
 
     let rollup_sql = |period_len: u8, with_pace: bool, tail: &str| {
         let pace = if with_pace {
@@ -1305,6 +1335,13 @@ async fn tool_history_summary(
     if let Some(ref sp) = sport_filter {
         rollup_params.push(SqlVal::from(sp.as_str()));
     }
+    let mut month_params = vec![
+        SqlVal::from(user_id),
+        SqlVal::from(month_since_day.as_str()),
+    ];
+    if let Some(ref sp) = sport_filter {
+        month_params.push(SqlVal::from(sp.as_str()));
+    }
 
     let year_rows = rt
         .db_all(
@@ -1314,8 +1351,8 @@ async fn tool_history_summary(
         .await?;
     let month_rows = rt
         .db_all(
-            &rollup_sql(7, false, "ORDER BY period DESC, sport DESC LIMIT 24"),
-            &rollup_params,
+            &rollup_sql(7, false, "ORDER BY period DESC, sport DESC LIMIT 160"),
+            &month_params,
         )
         .await?;
     let total_activities: i64 = year_rows.iter().map(|r| row_i64(r, "sessions")).sum();

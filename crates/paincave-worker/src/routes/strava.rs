@@ -40,15 +40,17 @@ async fn strava_status(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         Err(resp) => return resp,
     };
     let configured = is_strava_configured(rt);
-    let conn = rt
+    let conn = match rt
         .db_first(
             "SELECT external_athlete_id, scope, expires_at
              FROM provider_connections WHERE user_id = ? AND provider = 'strava'",
             &[SqlVal::from(auth.user_id)],
         )
         .await
-        .ok()
-        .flatten();
+    {
+        Ok(c) => c,
+        Err(e) => return AppResponse::error(500, e),
+    };
 
     match conn {
         Some(r) => AppResponse::json(
@@ -179,12 +181,29 @@ async fn strava_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
             req,
         );
     }
-    let Some((session_user, _)) = get_better_auth_session_user(rt, req).await.ok().flatten() else {
+    if let Some(scope) = req.query_param("scope")
+        && !scope
+            .split(',')
+            .any(|part| part.trim().eq_ignore_ascii_case("activity:write"))
+    {
         return with_cleared_strava_state_cookie(
-            AppResponse::error(401, "Unauthorized: sign in before connecting Strava"),
+            AppResponse::error(400, "Strava authorization requires activity:write scope"),
             rt,
             req,
         );
+    }
+    let session_user = match get_better_auth_session_user(rt, req).await {
+        Ok(Some((u, _))) => u,
+        Ok(None) => {
+            return with_cleared_strava_state_cookie(
+                AppResponse::error(401, "Unauthorized: sign in before connecting Strava"),
+                rt,
+                req,
+            );
+        }
+        Err(e) => {
+            return with_cleared_strava_state_cookie(AppResponse::error(500, e), rt, req);
+        }
     };
     if !is_strava_configured(rt) {
         return with_cleared_strava_state_cookie(
@@ -212,34 +231,44 @@ async fn strava_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
         );
     }
 
-    let Some(row) = rt
+    let row = match rt
         .db_first(
             "SELECT user_id, expires_at FROM oauth_states WHERE state_hash = ? AND provider = 'strava'",
             &[SqlVal::from(state_hash.as_str())],
         )
         .await
-        .ok()
-        .flatten()
-    else {
-        return with_cleared_strava_state_cookie(
-            AppResponse::error(400, "Invalid or already consumed OAuth state"),
-            rt,
-            req,
-        );
+    {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return with_cleared_strava_state_cookie(
+                AppResponse::error(400, "Invalid or already consumed OAuth state"),
+                rt,
+                req,
+            );
+        }
+        Err(e) => {
+            return with_cleared_strava_state_cookie(AppResponse::error(500, e), rt, req);
+        }
     };
 
-    let deleted = rt
+    match rt
         .db_run(
             "DELETE FROM oauth_states WHERE state_hash = ? AND provider = 'strava'",
             &[SqlVal::from(state_hash)],
         )
-        .await;
-    if !matches!(deleted, Ok(meta) if meta.changes == 1) {
-        return with_cleared_strava_state_cookie(
-            AppResponse::error(400, "Invalid or already consumed OAuth state"),
-            rt,
-            req,
-        );
+        .await
+    {
+        Ok(meta) if meta.changes == 1 => {}
+        Ok(_) => {
+            return with_cleared_strava_state_cookie(
+                AppResponse::error(400, "Invalid or already consumed OAuth state"),
+                rt,
+                req,
+            );
+        }
+        Err(e) => {
+            return with_cleared_strava_state_cookie(AppResponse::error(500, e), rt, req);
+        }
     }
 
     let expires_at = row_opt_i64(&row, "expires_at").unwrap_or(0);
@@ -262,7 +291,7 @@ async fn strava_callback(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
 
     let resp = match exchange_strava_code(rt, &user_id, &code).await {
         Ok(()) => AppResponse::redirect("/#settings"),
-        Err(e) => AppResponse::error(502, e),
+        Err(err) => err.into_response(),
     };
     with_cleared_strava_state_cookie(resp, rt, req)
 }
@@ -275,6 +304,6 @@ async fn strava_retry(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> Ap
     match upload_fit_to_strava(rt, &auth.user_id, ride_uuid).await {
         Ok(Some(res)) => AppResponse::json(200, &res),
         Ok(None) => AppResponse::error(404, "Ride not found"),
-        Err(e) => AppResponse::error(500, e),
+        Err(err) => err.into_response(),
     }
 }

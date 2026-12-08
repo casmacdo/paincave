@@ -7,6 +7,7 @@ use crate::runtime::{
     Runtime, SqlRow, SqlVal, now_iso_utc, parse_json_or, row_bool, row_i64, row_opt_f64,
     row_opt_i64, row_opt_str, row_str, shift_day, weekday_short_key,
 };
+use crate::services::ServiceError;
 use crate::services::pmc_store::{
     DEFAULT_FTP_WATTS, DEFAULT_THRESHOLD_PACE_S_PER_KM, get_effective_thresholds,
     list_active_training_blocks, week_bounds,
@@ -96,13 +97,14 @@ pub async fn prepare_and_validate_workout(
     rt: &dyn Runtime,
     user_id: &str,
     raw_spec: Value,
-) -> Result<PreparedWorkout, String> {
-    let mut spec: AnyWorkoutSpec =
-        serde_json::from_value(raw_spec).map_err(|e| format!("Invalid workout spec: {e}"))?;
-    spec.validate()?;
+) -> Result<PreparedWorkout, ServiceError> {
+    let mut spec: AnyWorkoutSpec = serde_json::from_value(raw_spec)
+        .map_err(|e| ServiceError::Validation(format!("Invalid workout spec: {e}")))?;
+    spec.validate().map_err(ServiceError::Validation)?;
 
     let thresholds = get_effective_thresholds(rt, user_id, None)
-        .await?
+        .await
+        .map_err(ServiceError::Internal)?
         .unwrap_or_default();
     let ftp_watts = thresholds
         .ftp_watts
@@ -116,7 +118,7 @@ pub async fn prepare_and_validate_workout(
         .and_then(|lthr| u16::try_from(lthr.clamp(60, 230)).ok());
     let hrmax_bpm = thresholds
         .hrmax_bpm
-        .and_then(|hrmax| u16::try_from(hrmax.clamp(60, 230)).ok());
+        .and_then(|hrmax| u16::try_from(hrmax.clamp(60, 240)).ok());
     let effective_lthr = lthr_bpm.or_else(|| {
         hrmax_bpm.map(|hrmax| paincave_core::physiology::js_round(f64::from(hrmax) * 0.88) as u16)
     });
@@ -135,10 +137,10 @@ pub async fn prepare_and_validate_workout(
         },
     );
     if !guardrail.valid {
-        return Err(format!(
+        return Err(ServiceError::Validation(format!(
             "Workout violates physiological guardrails: {}",
             guardrail.errors.join("; ")
-        ));
+        )));
     }
 
     let pred = &guardrail.predicted;
@@ -159,7 +161,8 @@ pub async fn prepare_and_validate_workout(
         predicted_distance_m: pred.distance_m.unwrap_or(0),
     };
 
-    let spec_json = serde_json::to_string(&spec).map_err(|e| format!("Serialize error: {e}"))?;
+    let spec_json = serde_json::to_string(&spec)
+        .map_err(|e| ServiceError::Internal(format!("Serialize error: {e}")))?;
     let sport = match spec.sport() {
         WorkoutSport::Cycling => "cycling",
         WorkoutSport::Running => "running",
@@ -183,10 +186,9 @@ pub async fn prepare_and_validate_workout(
 pub async fn create_workout_record(
     rt: &dyn Runtime,
     user_id: &str,
-    raw_spec: Value,
+    prepared: PreparedWorkout,
     created_by: &str,
-) -> Result<(Value, WorkoutPrediction, Vec<String>), String> {
-    let prepared = prepare_and_validate_workout(rt, user_id, raw_spec).await?;
+) -> Result<(Value, WorkoutPrediction, Vec<String>), ServiceError> {
     let id = paincave_core::crypto::generate_uuid_v4();
     let now = now_iso_utc(rt);
     let zones_json = serde_json::to_string(&prepared.prediction.zone_distribution)
@@ -218,8 +220,9 @@ pub async fn create_workout_record(
                 SqlVal::from(now),
             ],
         )
-        .await?
-        .ok_or_else(|| "Workout missing after insert".to_owned())?;
+        .await
+        .map_err(ServiceError::Internal)?
+        .ok_or_else(|| ServiceError::Internal("Workout missing after insert".to_owned()))?;
 
     Ok((
         format_workout_row(&row),
@@ -228,35 +231,25 @@ pub async fn create_workout_record(
     ))
 }
 
-/// Update an existing workout spec in D1 (incrementing `version`), or `None` if not owned/missing.
+/// Atomically update an existing non-archived workout spec in D1 (incrementing `version`),
+/// or return `Ok(None)` if not owned, missing, or archived.
 pub async fn update_workout_record(
     rt: &dyn Runtime,
     user_id: &str,
     workout_id: &str,
-    raw_spec: Value,
-) -> Result<Option<(Value, WorkoutPrediction, Vec<String>)>, String> {
-    let existing = rt
-        .db_first(
-            "SELECT id FROM workouts WHERE id = ? AND user_id = ? AND archived = 0",
-            &[SqlVal::from(workout_id), SqlVal::from(user_id)],
-        )
-        .await?;
-    if existing.is_none() {
-        return Ok(None);
-    }
-
-    let prepared = prepare_and_validate_workout(rt, user_id, raw_spec).await?;
+    prepared: PreparedWorkout,
+) -> Result<Option<(Value, WorkoutPrediction, Vec<String>)>, ServiceError> {
     let now = now_iso_utc(rt);
     let zones_json = serde_json::to_string(&prepared.prediction.zone_distribution)
         .unwrap_or_else(|_| "{}".to_owned());
 
-    let row = rt
+    let Some(row) = rt
         .db_first(
             "UPDATE workouts SET
            sport = ?, name = ?, description = ?, category = ?, spec_json = ?,
            duration_s = ?, predicted_np = ?, predicted_if = ?, predicted_tss = ?,
            zone_distribution_json = ?, version = version + 1, updated_at = ?
-         WHERE id = ? AND user_id = ?
+         WHERE id = ? AND user_id = ? AND archived = 0
          RETURNING *",
             &[
                 SqlVal::from(prepared.sport.as_str()),
@@ -274,8 +267,11 @@ pub async fn update_workout_record(
                 SqlVal::from(user_id),
             ],
         )
-        .await?
-        .ok_or_else(|| "Workout missing after update".to_owned())?;
+        .await
+        .map_err(ServiceError::Internal)?
+    else {
+        return Ok(None);
+    };
 
     Ok(Some((
         format_workout_row(&row),
@@ -387,7 +383,7 @@ pub async fn check_schedule_warnings_excluding(
         .and_then(|lthr| u16::try_from(lthr.clamp(60, 230)).ok());
     let hrmax_bpm = thresholds
         .hrmax_bpm
-        .and_then(|hrmax| u16::try_from(hrmax.clamp(60, 230)).ok());
+        .and_then(|hrmax| u16::try_from(hrmax.clamp(60, 240)).ok());
     let effective_lthr = lthr_bpm.or_else(|| {
         hrmax_bpm.map(|hrmax| paincave_core::physiology::js_round(f64::from(hrmax) * 0.88) as u16)
     });
@@ -407,7 +403,7 @@ pub async fn check_schedule_warnings_excluding(
             &format!(
                 "SELECT ps.scheduled_date, w.sport, w.name, w.spec_json, w.predicted_if
                  FROM planned_sessions ps
-                 INNER JOIN workouts w ON w.id = ps.workout_id
+                 INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
                  WHERE ps.user_id = ?
                    AND ps.status != 'skipped'
                    AND ps.scheduled_date IN (?, ?){excl_sql}"
@@ -532,7 +528,7 @@ pub async fn check_schedule_warnings_excluding(
                     &format!(
                         "SELECT w.spec_json
                          FROM planned_sessions ps
-                         INNER JOIN workouts w ON w.id = ps.workout_id
+                         INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
                          LEFT JOIN rides r ON r.ride_uuid = ps.completed_ride_uuid AND r.user_id = ps.user_id
                          WHERE ps.user_id = ? AND w.sport = 'running'
                            AND ps.scheduled_date >= ? AND ps.scheduled_date <= ?
@@ -561,7 +557,8 @@ pub async fn check_schedule_warnings_excluding(
             ];
             let done_excl = if let ScheduleExclusion::Session(id) = exclusion {
                 done_params.push(SqlVal::from(id));
-                " AND ride_uuid NOT IN (SELECT completed_ride_uuid FROM planned_sessions WHERE id = ? AND completed_ride_uuid IS NOT NULL)"
+                done_params.push(SqlVal::from(user_id));
+                " AND ride_uuid NOT IN (SELECT completed_ride_uuid FROM planned_sessions WHERE id = ? AND user_id = ? AND completed_ride_uuid IS NOT NULL)"
             } else {
                 ""
             };

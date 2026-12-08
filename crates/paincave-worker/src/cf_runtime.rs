@@ -1,8 +1,6 @@
 //! Cloudflare Workers (`wasm32-unknown-unknown`) `Runtime` implementation and entrypoint.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::pin::Pin;
 use std::rc::Rc;
 
 use async_trait::async_trait;
@@ -24,15 +22,12 @@ use crate::services::garmin_sync::sync_all_connected_garmin_users;
 use crate::services::strava_client::retry_pending_strava_uploads;
 use crate::{handle_request, is_dynamic_worker_path, max_body_bytes_for_path};
 
-enum CfContextHandle {
-    Fetch(Context),
-    Scheduled(ScheduleContext),
-}
+const MAX_HTTP_FETCH_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_R2_GET_BYTES: usize = 24 * 1024 * 1024;
 
 /// Cloudflare Workers binding wrapper implementing `Runtime`.
 pub struct CfRuntime {
     env: Env,
-    ctx: CfContextHandle,
 }
 
 impl CfRuntime {
@@ -50,6 +45,9 @@ impl CfRuntime {
 }
 
 async fn read_bounded_request_body(req: &mut Request, max_body: usize) -> Result<Vec<u8>, String> {
+    if req.inner().body().is_none() {
+        return Ok(Vec::new());
+    }
     let mut stream = req
         .stream()
         .map_err(|e| format!("Failed to read request body stream: {e}"))?;
@@ -70,11 +68,11 @@ async fn garbage_collect_expired_auth_rows(rt: &dyn Runtime) -> Result<(), Strin
     let now_iso = now_iso_utc(rt);
     rt.db_batch(vec![
         (
-            "DELETE FROM session WHERE expiresAt < ?".to_owned(),
+            "DELETE FROM session WHERE datetime(expiresAt) < datetime(?)".to_owned(),
             vec![SqlVal::from(now_iso.as_str())],
         ),
         (
-            "DELETE FROM verification WHERE expiresAt < ?".to_owned(),
+            "DELETE FROM verification WHERE datetime(expiresAt) < datetime(?)".to_owned(),
             vec![SqlVal::from(now_iso.as_str())],
         ),
         (
@@ -86,10 +84,8 @@ async fn garbage_collect_expired_auth_rows(rt: &dyn Runtime) -> Result<(), Strin
             vec![SqlVal::from(now_s)],
         ),
         (
-            "DELETE FROM mcp_oauth_tokens
-             WHERE refresh_expires_at < ? OR (revoked != 0 AND expires_at < ?)"
-                .to_owned(),
-            vec![SqlVal::from(old_s), SqlVal::from(old_s)],
+            "DELETE FROM mcp_oauth_tokens WHERE refresh_expires_at < ?".to_owned(),
+            vec![SqlVal::from(old_s)],
         ),
     ])
     .await
@@ -210,6 +206,11 @@ impl Runtime for CfRuntime {
         let Some(obj) = obj_opt else {
             return Ok(None);
         };
+        if obj.size() > MAX_R2_GET_BYTES as u64 {
+            return Err(format!(
+                "R2 object exceeds maximum size of {MAX_R2_GET_BYTES} bytes"
+            ));
+        }
         let Some(body) = obj.body() else {
             return Ok(Some(Vec::new()));
         };
@@ -217,6 +218,11 @@ impl Runtime for CfRuntime {
             .bytes()
             .await
             .map_err(|e| format!("R2 body read error: {e}"))?;
+        if bytes.len() > MAX_R2_GET_BYTES {
+            return Err(format!(
+                "R2 object exceeds maximum size of {MAX_R2_GET_BYTES} bytes"
+            ));
+        }
         Ok(Some(bytes))
     }
 
@@ -268,19 +274,37 @@ impl Runtime for CfRuntime {
             .map_err(|e| format!("Fetch error: {e}"))?;
         let status = resp.status_code();
         let resp_headers: Vec<(String, String)> = resp.headers().entries().collect();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Fetch body read error: {e}"))?;
+        if let Some(cl_val) = resp_headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+            && cl_val > MAX_HTTP_FETCH_BODY_BYTES
+        {
+            return Err(format!(
+                "Upstream response exceeds maximum size of {MAX_HTTP_FETCH_BODY_BYTES} bytes"
+            ));
+        }
+        let bytes = match resp.stream() {
+            Ok(mut stream) => {
+                let mut body = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = chunk.map_err(|e| format!("Fetch body chunk error: {e}"))?;
+                    if body.len().saturating_add(chunk.len()) > MAX_HTTP_FETCH_BODY_BYTES {
+                        return Err(format!(
+                            "Upstream response exceeds maximum size of {MAX_HTTP_FETCH_BODY_BYTES} bytes"
+                        ));
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                body
+            }
+            Err(_) => Vec::new(),
+        };
         Ok(HttpResponseOut {
             status,
             headers: resp_headers,
             body: bytes,
         })
-    }
-
-    async fn fetch_asset(&self, _req: &AppRequest) -> Result<AppResponse, String> {
-        Ok(AppResponse::error(404, "Not found"))
     }
 
     fn env_var(&self, name: &str) -> Option<String> {
@@ -293,13 +317,6 @@ impl Runtime for CfRuntime {
 
     fn now_utc(&self) -> DateTime<Utc> {
         Utc::now()
-    }
-
-    fn spawn_background(&self, fut: Pin<Box<dyn Future<Output = ()> + 'static>>) {
-        match &self.ctx {
-            CfContextHandle::Fetch(ctx) => ctx.wait_until(fut),
-            CfContextHandle::Scheduled(ctx) => ctx.wait_until(fut),
-        }
     }
 
     fn log_json(&self, level: &str, message: &str, fields: Value) {
@@ -331,20 +348,36 @@ fn app_response_to_worker(resp: AppResponse) -> worker::Result<Response> {
     Ok(out.with_status(resp.status).with_headers(headers))
 }
 
+fn finalize_early_response(
+    resp: AppResponse,
+    path: &str,
+    method: HttpMethod,
+    is_https: bool,
+) -> worker::Result<Response> {
+    let mut resp = crate::apply_security_headers(resp, path, method);
+    if is_https {
+        resp = resp.set_header(
+            "Strict-Transport-Security",
+            "max-age=31536000; includeSubDomains",
+        );
+    }
+    app_response_to_worker(resp)
+}
+
 #[event(fetch)]
-pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<Response> {
+pub async fn fetch(mut req: Request, env: Env, _ctx: Context) -> worker::Result<Response> {
     let path = req.path();
+    let is_https = req
+        .url()
+        .map(|url| url.to_string().starts_with("https://"))
+        .unwrap_or(false);
     if !is_dynamic_worker_path(&path) {
         if let Ok(assets) = env.assets("ASSETS") {
-            let is_https = req
-                .url()
-                .map(|url| url.to_string().starts_with("https://"))
-                .unwrap_or(false);
-            let mut asset_resp = assets.fetch_request(req).await?;
-            let hdrs = asset_resp.headers_mut();
+            let asset_resp = assets.fetch_request(req).await?;
+            let hdrs = asset_resp.headers().clone();
             let _ = hdrs.set("X-Content-Type-Options", "nosniff");
             let _ = hdrs.set("X-Frame-Options", "DENY");
-            let _ = hdrs.set("Referrer-Policy", "no-referrer");
+            let _ = hdrs.set("Referrer-Policy", "strict-origin-when-cross-origin");
             let _ = hdrs.set(
                 "Content-Security-Policy",
                 "default-src 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: blob: https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.openstreetmap.org; font-src 'self'; connect-src 'self' https://tile.openstreetmap.org https://*.tile.openstreetmap.org https://*.openstreetmap.org ws://127.0.0.1:* ws://localhost:* wss://127.0.0.1:* wss://localhost:*; worker-src 'self' blob:; child-src 'self' blob:",
@@ -355,7 +388,7 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
                     "max-age=31536000; includeSubDomains",
                 );
             }
-            return Ok(asset_resp);
+            return Ok(asset_resp.with_headers(hdrs));
         }
         return Response::error("Not Found", 404);
     }
@@ -364,61 +397,68 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
     let url = req.url()?.to_string();
     let headers: Vec<(String, String)> = req.headers().entries().collect();
     if method == HttpMethod::Other {
-        return app_response_to_worker(crate::apply_security_headers(
-            AppResponse::error(405, "Method not allowed"),
+        return finalize_early_response(
+            AppResponse::error(405, "Method not allowed")
+                .set_header("Allow", "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD"),
             &path,
             method,
-        ));
+            is_https,
+        );
     }
 
     let max_body = max_body_bytes_for_path(&path);
-    if !matches!(method, HttpMethod::Get | HttpMethod::Head)
+    let skip_body = matches!(
+        method,
+        HttpMethod::Get | HttpMethod::Head | HttpMethod::Options
+    );
+    if !skip_body
         && let Some(cl_val) = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
             .and_then(|(_, v)| v.trim().parse::<usize>().ok())
         && cl_val > max_body
     {
-        return app_response_to_worker(crate::apply_security_headers(
+        return finalize_early_response(
             AppResponse::error(413, "Payload too large"),
             &path,
             method,
-        ));
+            is_https,
+        );
     }
 
-    let body = if matches!(method, HttpMethod::Get | HttpMethod::Head) {
+    let body = if skip_body {
         Vec::new()
     } else {
         match read_bounded_request_body(&mut req, max_body).await {
             Ok(body) => body,
             Err(err) if err == "Payload too large" => {
-                return app_response_to_worker(crate::apply_security_headers(
+                return finalize_early_response(
                     AppResponse::error(413, "Payload too large"),
                     &path,
                     method,
-                ));
+                    is_https,
+                );
             }
             Err(err) => {
-                return app_response_to_worker(crate::apply_security_headers(
+                return finalize_early_response(
                     AppResponse::error(400, err),
                     &path,
                     method,
-                ));
+                    is_https,
+                );
             }
         }
     };
     if body.len() > max_body {
-        return app_response_to_worker(crate::apply_security_headers(
+        return finalize_early_response(
             AppResponse::error(413, "Payload too large"),
             &path,
             method,
-        ));
+            is_https,
+        );
     }
 
-    let rt: Rc<dyn Runtime> = Rc::new(CfRuntime {
-        env,
-        ctx: CfContextHandle::Fetch(ctx),
-    });
+    let rt: Rc<dyn Runtime> = Rc::new(CfRuntime { env });
     let app_req = AppRequest {
         method,
         url,
@@ -431,10 +471,7 @@ pub async fn fetch(mut req: Request, env: Env, ctx: Context) -> worker::Result<R
 
 #[event(scheduled)]
 pub async fn scheduled(_event: ScheduledEvent, env: Env, ctx: ScheduleContext) {
-    let rt: Rc<dyn Runtime> = Rc::new(CfRuntime {
-        env,
-        ctx: CfContextHandle::Scheduled(ctx.clone()),
-    });
+    let rt: Rc<dyn Runtime> = Rc::new(CfRuntime { env });
     let rt_run = Rc::clone(&rt);
     ctx.wait_until(async move {
         if let Err(err) = garbage_collect_expired_auth_rows(rt_run.as_ref()).await {

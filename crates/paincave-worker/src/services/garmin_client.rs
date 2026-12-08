@@ -20,7 +20,7 @@ use paincave_core::physiology::to_fixed_dp;
 
 pub const GARMIN_PERSONAL_API_BASE: &str = "https://personal.connectapi.garmin.com";
 
-/// Structured error so HTTP 429 rate limits propagate cleanly to routes and D1 status.
+/// Structured error so HTTP 429 rate limits and internal D1/crypto errors propagate cleanly.
 #[derive(Debug, Clone)]
 pub enum GarminClientError {
     RateLimited {
@@ -28,6 +28,7 @@ pub enum GarminClientError {
         retry_after_s: Option<u64>,
     },
     AuthFailed(String),
+    Internal(String),
     Other(String),
 }
 
@@ -37,6 +38,7 @@ impl GarminClientError {
         match self {
             Self::RateLimited { message, .. }
             | Self::AuthFailed(message)
+            | Self::Internal(message)
             | Self::Other(message) => message,
         }
     }
@@ -49,6 +51,35 @@ impl GarminClientError {
     /// True if Garmin rejected the cached JWT with HTTP 401 or 403.
     pub fn is_auth_failed(&self) -> bool {
         matches!(self, Self::AuthFailed(_))
+    }
+
+    /// True if the error originated from internal D1 or encryption failures.
+    pub fn is_internal(&self) -> bool {
+        matches!(self, Self::Internal(_))
+    }
+}
+
+fn sanitize_upstream_error(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() <= 500 {
+        trimmed.to_owned()
+    } else {
+        let truncated: String = trimmed.chars().take(500).collect();
+        format!("{truncated}...")
+    }
+}
+
+/// Sanitize a Garmin activity name (trim, fallback `"Garmin Activity"`, cap 200 chars).
+pub fn sanitize_garmin_activity_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "Garmin Activity".to_owned()
+    } else {
+        trimmed.chars().take(200).collect()
     }
 }
 
@@ -80,11 +111,11 @@ pub async fn connect_garmin_personal_key(
         ));
     }
     let encrypted = encrypt_provider_secret(rt, user_id, "garmin_personal", trimmed)
-        .map_err(GarminClientError::Other)?;
+        .map_err(GarminClientError::Internal)?;
 
     let (jwt, exp) = exchange_garmin_personal_token(rt, trimmed).await?;
     let encrypted_jwt = encrypt_provider_secret(rt, user_id, "garmin_personal", &jwt)
-        .map_err(GarminClientError::Other)?;
+        .map_err(GarminClientError::Internal)?;
     let now = now_iso_utc(rt);
     rt.db_run(
         "INSERT INTO provider_connections (
@@ -106,7 +137,7 @@ pub async fn connect_garmin_personal_key(
         ],
     )
     .await
-    .map_err(GarminClientError::Other)?;
+    .map_err(GarminClientError::Internal)?;
 
     Ok((jwt, exp))
 }
@@ -147,14 +178,14 @@ pub async fn exchange_garmin_personal_token(
         return Err(GarminClientError::AuthFailed(format!(
             "Garmin Personal API rejected key ({}): {}",
             resp.status,
-            resp.text()
+            sanitize_upstream_error(&resp.text())
         )));
     }
     if !resp.is_ok() {
         return Err(GarminClientError::Other(format!(
             "Garmin token exchange failed ({}): {}",
             resp.status,
-            resp.text()
+            sanitize_upstream_error(&resp.text())
         )));
     }
 
@@ -214,7 +245,7 @@ pub async fn get_valid_garmin_access_token(
             &[SqlVal::from(user_id)],
         )
         .await
-        .map_err(GarminClientError::Other)?
+        .map_err(GarminClientError::Internal)?
         .ok_or_else(|| {
             GarminClientError::AuthFailed("Garmin Personal API is not connected".to_owned())
         })?;
@@ -234,11 +265,11 @@ pub async fn get_valid_garmin_access_token(
         GarminClientError::AuthFailed("Garmin Personal API credentials missing".to_owned())
     })?;
     let raw_key = decrypt_provider_secret(rt, user_id, "garmin_personal", &encrypted)
-        .map_err(GarminClientError::Other)?;
+        .map_err(GarminClientError::Internal)?;
 
     let (fresh_tok, fresh_exp) = exchange_garmin_personal_token(rt, &raw_key).await?;
     let encrypted_jwt = encrypt_provider_secret(rt, user_id, "garmin_personal", &fresh_tok)
-        .map_err(GarminClientError::Other)?;
+        .map_err(GarminClientError::Internal)?;
     let now_iso = now_iso_utc(rt);
     rt.db_run(
         "UPDATE provider_connections
@@ -252,7 +283,7 @@ pub async fn get_valid_garmin_access_token(
         ],
     )
     .await
-    .map_err(GarminClientError::Other)?;
+    .map_err(GarminClientError::Internal)?;
 
     Ok(fresh_tok)
 }
@@ -270,7 +301,7 @@ pub async fn invalidate_and_refresh_garmin_access_token(
         &[SqlVal::from(now_iso.as_str()), SqlVal::from(user_id)],
     )
     .await
-    .map_err(GarminClientError::Other)?;
+    .map_err(GarminClientError::Internal)?;
 
     get_valid_garmin_access_token(rt, user_id).await
 }
@@ -312,8 +343,11 @@ async fn garmin_get_json(
         return Err(GarminClientError::Other(format!(
             "Garmin API error ({}): {}",
             resp.status,
-            resp.text()
+            sanitize_upstream_error(&resp.text())
         )));
+    }
+    if resp.status == 204 || resp.body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(Value::Null);
     }
     resp.json().map_err(GarminClientError::Other)
 }
@@ -351,11 +385,11 @@ pub async fn fetch_garmin_activities(
             Value::Number(n) => n.to_string(),
             _ => continue,
         };
-        let activity_name = item
-            .get("activityName")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Garmin Activity")
-            .to_owned();
+        let activity_name = sanitize_garmin_activity_name(
+            item.get("activityName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+        );
         let type_key = item
             .get("activityType")
             .and_then(|at| at.get("typeKey"))
@@ -364,19 +398,21 @@ pub async fn fetch_garmin_activities(
             .to_owned();
         let start_time_gmt = item
             .get("startTimeGMT")
-            .or_else(|| item.get("startTimeLocal"))
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_owned();
-        let duration_s = item.get("duration").and_then(val_as_f64).unwrap_or(0.0);
-        let distance_m = item.get("distance").and_then(val_as_f64);
-        let elevation_gain_m = item.get("elevationGain").and_then(val_as_f64);
-        let avg_hr = item.get("averageHR").and_then(val_as_u16);
-        let max_hr = item.get("maxHR").and_then(val_as_u16);
+        let duration_s = item
+            .get("duration")
+            .and_then(val_as_nonneg_f64)
+            .unwrap_or(0.0);
+        let distance_m = item.get("distance").and_then(val_as_nonneg_f64);
+        let elevation_gain_m = item.get("elevationGain").and_then(val_as_nonneg_f64);
+        let avg_hr = item.get("averageHR").and_then(val_as_pos_u16);
+        let max_hr = item.get("maxHR").and_then(val_as_pos_u16);
         let avg_cadence = item
             .get("averageRunningCadenceInStepsPerMinute")
             .or_else(|| item.get("averageBikingCadenceInRevPerMinute"))
-            .and_then(val_as_u16);
+            .and_then(val_as_pos_u16);
 
         out.push(GarminActivitySummary {
             activity_id,
@@ -439,7 +475,7 @@ pub async fn download_garmin_activity_fit(
         return Err(GarminClientError::Other(format!(
             "Garmin FIT download failed ({}): {}",
             resp.status,
-            resp.text()
+            sanitize_upstream_error(&resp.text())
         )));
     }
     unwrap_fit_zip_bytes_checked(&resp.body)
@@ -492,31 +528,31 @@ pub async fn fetch_garmin_daily_biometrics(
         let rhr = row
             .get("restingHeartRate")
             .or_else(|| row.get("heartRate").and_then(|hr| hr.get("restingValue")))
-            .and_then(val_as_i64);
+            .and_then(val_as_pos_i64);
         let steps = row
             .get("totalSteps")
             .or_else(|| row.get("movement").and_then(|m| m.get("steps")))
-            .and_then(val_as_i64);
+            .and_then(val_as_nonneg_i64);
         let stress = row
             .get("averageStressLevel")
             .or_else(|| row.get("stress").and_then(|s| s.get("avgLevel")))
-            .and_then(val_as_i64);
+            .and_then(val_as_nonneg_i64);
         let bb_high = row
             .get("bodyBatteryHighestValue")
             .or_else(|| row.get("bodyBattery").and_then(|b| b.get("maxValue")))
-            .and_then(val_as_i64);
+            .and_then(val_as_nonneg_i64);
         let bb_low = row
             .get("bodyBatteryLowestValue")
             .or_else(|| row.get("bodyBattery").and_then(|b| b.get("minValue")))
-            .and_then(val_as_i64);
+            .and_then(val_as_nonneg_i64);
         let bb_charged = row
             .get("bodyBatteryChargedValue")
             .or_else(|| row.get("bodyBattery").and_then(|b| b.get("chargedValue")))
-            .and_then(val_as_i64);
+            .and_then(val_as_nonneg_i64);
         let spo2 = row
             .get("averageSpo2")
             .or_else(|| row.get("spo2").and_then(|s| s.get("avgValue")))
-            .and_then(val_as_f64);
+            .and_then(val_as_pos_f64);
 
         let entry = get_day(&mut by_day, &day);
         if rhr.is_some() {
@@ -561,10 +597,7 @@ pub async fn fetch_garmin_daily_biometrics(
             let Some(day) = extract_day(item.get("calendarDate")) else {
                 continue;
             };
-            let rmssd = item
-                .get("lastNightAvg")
-                .or_else(|| item.get("weeklyAvg"))
-                .and_then(val_as_f64);
+            let rmssd = item.get("lastNightAvg").and_then(val_as_pos_f64);
             let status = item
                 .get("status")
                 .and_then(|v| v.as_str())
@@ -601,17 +634,17 @@ pub async fn fetch_garmin_daily_biometrics(
             let Some(day) = extract_day(s.get("calendarDate")) else {
                 continue;
             };
-            let total_s = s.get("sleepTimeSeconds").and_then(val_as_i64);
-            let deep_s = s.get("deepSleepSeconds").and_then(val_as_i64);
-            let rem_s = s.get("remSleepSeconds").and_then(val_as_i64);
-            let light_s = s.get("lightSleepSeconds").and_then(val_as_i64);
-            let awake_s = s.get("awakeSleepSeconds").and_then(val_as_i64);
+            let total_s = s.get("sleepTimeSeconds").and_then(val_as_nonneg_i64);
+            let deep_s = s.get("deepSleepSeconds").and_then(val_as_nonneg_i64);
+            let rem_s = s.get("remSleepSeconds").and_then(val_as_nonneg_i64);
+            let light_s = s.get("lightSleepSeconds").and_then(val_as_nonneg_i64);
+            let awake_s = s.get("awakeSleepSeconds").and_then(val_as_nonneg_i64);
             let score = s
                 .get("sleepScores")
                 .and_then(|sc| sc.get("overall"))
                 .and_then(|o| o.get("value"))
                 .or_else(|| s.get("sleepScore"))
-                .and_then(val_as_i64);
+                .and_then(val_as_nonneg_i64);
             let entry = get_day(&mut by_day, &day);
             if total_s.is_some() {
                 entry.sleep_duration_s = total_s;
@@ -653,13 +686,15 @@ pub async fn fetch_garmin_daily_biometrics(
                 let Some(day) = extract_day(b.get("date").or_else(|| b.get("calendarDate"))) else {
                     continue;
                 };
-                let charged = b.get("charged").and_then(val_as_i64);
+                let charged = b.get("charged").and_then(val_as_nonneg_i64);
                 let mut high: Option<i64> = None;
                 let mut low: Option<i64> = None;
                 if let Some(arr) = b.get("bodyBatteryValuesArray").and_then(|v| v.as_array()) {
                     for pair in arr {
-                        if let Some(lvl) =
-                            pair.as_array().and_then(|p| p.get(1)).and_then(val_as_i64)
+                        if let Some(lvl) = pair
+                            .as_array()
+                            .and_then(|p| p.get(1))
+                            .and_then(val_as_nonneg_i64)
                         {
                             high = Some(high.map_or(lvl, |m| m.max(lvl)));
                             low = Some(low.map_or(lvl, |m| m.min(lvl)));
@@ -764,6 +799,14 @@ fn val_as_f64(v: &Value) -> Option<f64> {
     v.as_f64().filter(|f| f.is_finite())
 }
 
+fn val_as_nonneg_f64(v: &Value) -> Option<f64> {
+    val_as_f64(v).filter(|&f| f >= 0.0)
+}
+
+fn val_as_pos_f64(v: &Value) -> Option<f64> {
+    val_as_f64(v).filter(|&f| f > 0.0)
+}
+
 fn val_as_i64(v: &Value) -> Option<i64> {
     v.as_i64().or_else(|| {
         v.as_f64()
@@ -772,6 +815,14 @@ fn val_as_i64(v: &Value) -> Option<i64> {
     })
 }
 
-fn val_as_u16(v: &Value) -> Option<u16> {
-    val_as_i64(v).and_then(|i| u16::try_from(i.max(0)).ok())
+fn val_as_nonneg_i64(v: &Value) -> Option<i64> {
+    val_as_i64(v).filter(|&i| i >= 0)
+}
+
+fn val_as_pos_i64(v: &Value) -> Option<i64> {
+    val_as_i64(v).filter(|&i| i > 0)
+}
+
+fn val_as_pos_u16(v: &Value) -> Option<u16> {
+    val_as_pos_i64(v).and_then(|i| u16::try_from(i).ok())
 }

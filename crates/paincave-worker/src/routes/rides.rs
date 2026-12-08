@@ -1,16 +1,14 @@
 //! `/api/rides/*` routes: multipart/JSON ingestion, listing, detail, R2 FIT download, and FIT timeseries.
 
-use std::rc::Rc;
-
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::auth::{require_bridge_or_ui_auth, require_ui_auth};
 use crate::multipart::parse_multipart;
 use crate::runtime::{
-    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, now_iso_utc, pct_decode, row_f64,
+    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, escape_like, now_iso_utc, pct_decode,
     row_i64, row_opt_f64, row_opt_i64, row_str,
 };
 use crate::services::rides_service::{
@@ -20,10 +18,20 @@ use crate::services::strava_client::upload_fit_to_strava;
 use paincave_core::fit::{downsample_records, parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::protocol::RideUploadSummary;
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct PatchRideBody {
     name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     rpe: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     feel: Option<Option<i64>>,
     notes: Option<String>,
     #[serde(default)]
@@ -36,42 +44,31 @@ struct JsonUploadWrapper {
     fit_base64: Option<String>,
 }
 
-fn escape_like(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if matches!(ch, '\\' | '%' | '_') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-/// Dispatch all `/api/rides/*` routes (takes `Rc<dyn Runtime>` to queue background Strava uploads).
-pub async fn handle_ride_routes(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
+/// Dispatch all `/api/rides/*` routes.
+pub async fn handle_ride_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
     let path = req.path();
     match (req.method, path.as_str()) {
         (HttpMethod::Post, "/api/rides") => upload_ride(rt, req).await,
-        (HttpMethod::Get, "/api/rides") => list_rides(rt.as_ref(), req).await,
+        (HttpMethod::Get, "/api/rides") => list_rides(rt, req).await,
         (HttpMethod::Get, p) if p.ends_with("/timeseries") => {
             let uuid = p
                 .strip_prefix("/api/rides/")
                 .and_then(|s| s.strip_suffix("/timeseries"))
                 .unwrap_or("");
-            ride_timeseries(rt.as_ref(), req, &pct_decode(uuid)).await
+            ride_timeseries(rt, req, &pct_decode(uuid)).await
         }
         (HttpMethod::Get, p) if p.ends_with("/fit") => {
             let uuid = p
                 .strip_prefix("/api/rides/")
                 .and_then(|s| s.strip_suffix("/fit"))
                 .unwrap_or("");
-            download_fit(rt.as_ref(), req, &pct_decode(uuid)).await
+            download_fit(rt, req, &pct_decode(uuid)).await
         }
         (HttpMethod::Get, p)
             if p.starts_with("/api/rides/") && !p["/api/rides/".len()..].contains('/') =>
         {
             let uuid = &p["/api/rides/".len()..];
-            get_ride_detail(rt.as_ref(), req, &pct_decode(uuid)).await
+            get_ride_detail(rt, req, &pct_decode(uuid)).await
         }
         (HttpMethod::Patch, p)
             if p.starts_with("/api/rides/") && !p["/api/rides/".len()..].contains('/') =>
@@ -83,14 +80,14 @@ pub async fn handle_ride_routes(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppRes
             if p.starts_with("/api/rides/") && !p["/api/rides/".len()..].contains('/') =>
         {
             let uuid = &p["/api/rides/".len()..];
-            remove_ride(rt.as_ref(), req, &pct_decode(uuid)).await
+            remove_ride(rt, req, &pct_decode(uuid)).await
         }
         _ => AppResponse::error(404, "Not found"),
     }
 }
 
-async fn upload_ride(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
-    let auth = match require_bridge_or_ui_auth(rt.as_ref(), req).await {
+async fn upload_ride(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
+    let auth = match require_bridge_or_ui_auth(rt, req).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -134,7 +131,7 @@ async fn upload_ride(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
     };
 
     let mut res = match ingest_ride(
-        rt.as_ref(),
+        rt,
         &summary,
         IngestRideOptions {
             user_id: auth.user_id.clone(),
@@ -148,36 +145,45 @@ async fn upload_ride(rt: Rc<dyn Runtime>, req: &AppRequest) -> AppResponse {
     .await
     {
         Ok(r) => r,
-        Err(e) => {
-            let status = if e.contains("another account") {
-                409
-            } else {
-                400
-            };
-            return AppResponse::error(status, e);
-        }
+        Err(e) => return e.into_response(),
     };
 
     if res.strava_upload_status == "pending" {
         match summary.upload_strava {
             Some(true) if res.fit_bytes > 0 => {
-                match upload_fit_to_strava(rt.as_ref(), &auth.user_id, &res.ride_uuid).await {
+                match upload_fit_to_strava(rt, &auth.user_id, &res.ride_uuid).await {
                     Ok(Some(outcome)) => {
                         res.strava_upload_status = outcome.status;
                     }
                     Ok(None) => {}
                     Err(err) => {
+                        let log_msg: String = err.detail().chars().take(500).collect();
+                        let pub_msg: String = err.public_message().chars().take(500).collect();
                         rt.log_json(
                             "warn",
                             "Immediate Strava upload after ride ingest failed",
-                            json!({ "ride_uuid": res.ride_uuid, "error": err }),
+                            json!({ "ride_uuid": res.ride_uuid, "error": log_msg }),
                         );
+                        let now = now_iso_utc(rt);
+                        let _ = rt
+                            .db_run(
+                                "UPDATE rides
+                                 SET strava_upload_status = 'failed', strava_error = ?, updated_at = ?
+                                 WHERE ride_uuid = ? AND user_id = ? AND strava_upload_status != 'uploaded'",
+                                &[
+                                    SqlVal::from(pub_msg),
+                                    SqlVal::from(now),
+                                    SqlVal::from(res.ride_uuid.as_str()),
+                                    SqlVal::from(auth.user_id.as_str()),
+                                ],
+                            )
+                            .await;
                         res.strava_upload_status = "failed".to_owned();
                     }
                 }
             }
             Some(false) => {
-                let now = now_iso_utc(rt.as_ref());
+                let now = now_iso_utc(rt);
                 if rt
                     .db_run(
                         "UPDATE rides SET strava_upload_status = 'skipped', updated_at = ?
@@ -365,8 +371,8 @@ async fn get_ride_detail(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) ->
     )
 }
 
-async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> AppResponse {
-    let auth = match require_ui_auth(rt.as_ref(), req).await {
+async fn patch_ride(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> AppResponse {
+    let auth = match require_ui_auth(rt, req).await {
         Ok(a) => a,
         Err(resp) => return resp,
     };
@@ -425,7 +431,7 @@ async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> A
         }
         None => row_str(&existing, "notes"),
     };
-    let now = now_iso_utc(rt.as_ref());
+    let now = now_iso_utc(rt);
 
     if let Err(e) = rt
         .db_run(
@@ -448,12 +454,12 @@ async fn patch_ride(rt: Rc<dyn Runtime>, req: &AppRequest, ride_uuid: &str) -> A
 
     if body.upload_strava
         && row_str(&existing, "strava_upload_status") != "uploaded"
-        && let Err(err) = upload_fit_to_strava(rt.as_ref(), &auth.user_id, ride_uuid).await
+        && let Err(err) = upload_fit_to_strava(rt, &auth.user_id, ride_uuid).await
     {
         rt.log_json(
             "warn",
             "Strava upload requested after RPE save failed",
-            json!({ "ride_uuid": ride_uuid, "error": err }),
+            json!({ "ride_uuid": ride_uuid, "error": err.detail() }),
         );
     }
 
@@ -584,9 +590,4 @@ async fn download_fit(rt: &dyn Runtime, req: &AppRequest, ride_uuid: &str) -> Ap
         "Content-Disposition",
         format!("attachment; filename=\"{ride_uuid}.fit\""),
     )
-}
-
-#[allow(dead_code)]
-fn _unused_row_f64(r: &crate::runtime::SqlRow, k: &str) -> f64 {
-    row_f64(r, k)
 }

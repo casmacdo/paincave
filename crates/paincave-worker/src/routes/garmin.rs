@@ -84,7 +84,13 @@ async fn garmin_connect(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> Ap
         Err(e) => return AppResponse::error(400, e),
     };
     if let Err(err) = connect_garmin_personal_key(rt, user_id, &body.api_key).await {
-        let status = if err.is_rate_limited() { 429 } else { 400 };
+        let status = if err.is_internal() {
+            500
+        } else if err.is_rate_limited() {
+            429
+        } else {
+            400
+        };
         return AppResponse::error(status, err.message());
     }
     match garmin_status_payload(rt, user_id).await {
@@ -125,7 +131,7 @@ async fn garmin_sync(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppRe
     .await
     {
         Ok(r) => r,
-        Err(e) => return AppResponse::error(400, e),
+        Err(err) => return err.into_response(),
     };
 
     let status = if res.ok {

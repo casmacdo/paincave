@@ -5,23 +5,11 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::runtime::{
-    Runtime, SqlRow, SqlVal, iso_week_bounds, local_day, row_f64, row_i64, row_opt_f64,
-    row_opt_i64, row_opt_str, row_str, shift_day, today_utc_day,
+    Runtime, SqlRow, SqlVal, iso_week_bounds, row_f64, row_i64, row_opt_f64, row_opt_i64,
+    row_opt_str, row_str, shift_day,
 };
+use crate::services::pmc_store::athlete_local_today;
 use paincave_core::physiology::{estimate_critical_power, to_fixed_dp};
-
-async fn athlete_local_today(rt: &dyn Runtime, user_id: &str) -> String {
-    match rt
-        .db_first(
-            "SELECT timezone FROM athlete_profile WHERE user_id = ?",
-            &[SqlVal::from(user_id)],
-        )
-        .await
-    {
-        Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
-        _ => today_utc_day(rt),
-    }
-}
 use paincave_core::protocol::MmpPoint;
 
 /// Compute the full `/api/fitness/overview` and MCP `get_fitness_overview` payload.
@@ -183,60 +171,83 @@ async fn fetch_mmp_curves(
     day_90: &str,
     today: &str,
 ) -> Result<(Vec<MmpPoint>, Vec<MmpPoint>), String> {
-    async fn fetch_window(
-        rt: &dyn Runtime,
-        user_id: &str,
-        start_day: &str,
-        end_day: &str,
-    ) -> Result<Vec<MmpPoint>, String> {
-        let rows = rt
-            .db_all(
-                "WITH ranked AS (
-                   SELECT rp.duration_s,
-                          rp.watts,
-                          COALESCE(
-                            rp.w_per_kg,
-                            CASE
-                              WHEN r.weight_kg_snapshot IS NOT NULL
-                                   AND r.weight_kg_snapshot > 0
-                              THEN rp.watts / r.weight_kg_snapshot
-                              ELSE NULL
-                            END
-                          ) AS w_per_kg,
-                          ROW_NUMBER() OVER (
-                            PARTITION BY rp.duration_s
-                            ORDER BY rp.watts DESC, r.ride_day DESC, rp.ride_uuid DESC
-                          ) AS peak_rank
-                   FROM ride_peaks rp
-                   INNER JOIN rides r ON r.ride_uuid = rp.ride_uuid
-                   WHERE r.user_id = ?
-                     AND r.ride_day >= ?
-                     AND r.ride_day <= ?
-                 )
-                 SELECT duration_s, watts, w_per_kg
-                 FROM ranked
-                 WHERE peak_rank = 1 AND watts > 0
-                 ORDER BY duration_s ASC",
-                &[
-                    SqlVal::from(user_id),
-                    SqlVal::from(start_day),
-                    SqlVal::from(end_day),
-                ],
-            )
-            .await?;
+    let rows = rt
+        .db_all(
+            "WITH peaks_90 AS (
+               SELECT rp.duration_s,
+                      rp.watts,
+                      COALESCE(
+                        rp.w_per_kg,
+                        CASE
+                          WHEN r.weight_kg_snapshot IS NOT NULL
+                               AND r.weight_kg_snapshot > 0
+                          THEN rp.watts / r.weight_kg_snapshot
+                          ELSE NULL
+                        END
+                      ) AS w_per_kg,
+                      r.ride_day,
+                      rp.ride_uuid
+               FROM ride_peaks rp
+               INNER JOIN rides r ON r.ride_uuid = rp.ride_uuid
+               WHERE r.user_id = ?
+                 AND r.ride_day >= ?
+                 AND r.ride_day <= ?
+                 AND rp.watts > 0
+             ),
+             ranked_42 AS (
+               SELECT '42d' AS bucket,
+                      duration_s,
+                      watts,
+                      w_per_kg,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY duration_s
+                        ORDER BY watts DESC, ride_day DESC, ride_uuid DESC
+                      ) AS peak_rank
+               FROM peaks_90
+               WHERE ride_day >= ?
+             ),
+             ranked_90 AS (
+               SELECT '90d' AS bucket,
+                      duration_s,
+                      watts,
+                      w_per_kg,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY duration_s
+                        ORDER BY watts DESC, ride_day DESC, ride_uuid DESC
+                      ) AS peak_rank
+               FROM peaks_90
+             )
+             SELECT bucket, duration_s, watts, w_per_kg
+             FROM ranked_42
+             WHERE peak_rank = 1
+             UNION ALL
+             SELECT bucket, duration_s, watts, w_per_kg
+             FROM ranked_90
+             WHERE peak_rank = 1
+             ORDER BY bucket ASC, duration_s ASC",
+            &[
+                SqlVal::from(user_id),
+                SqlVal::from(day_90),
+                SqlVal::from(today),
+                SqlVal::from(day_42),
+            ],
+        )
+        .await?;
 
-        Ok(rows
-            .iter()
-            .map(|r| MmpPoint {
-                duration_s: row_i64(r, "duration_s").max(0) as u32,
-                watts: row_i64(r, "watts").clamp(0, u16::MAX as i64) as u16,
-                w_per_kg: row_opt_f64(r, "w_per_kg").map(|v| to_fixed_dp(v, 2)),
-            })
-            .collect())
+    let mut mmp_42 = Vec::new();
+    let mut mmp_90 = Vec::new();
+    for r in &rows {
+        let point = MmpPoint {
+            duration_s: row_i64(r, "duration_s").max(0) as u32,
+            watts: row_i64(r, "watts").clamp(0, u16::MAX as i64) as u16,
+            w_per_kg: row_opt_f64(r, "w_per_kg").map(|v| to_fixed_dp(v, 2)),
+        };
+        if row_str(r, "bucket") == "42d" {
+            mmp_42.push(point);
+        } else {
+            mmp_90.push(point);
+        }
     }
-
-    let mmp_42 = fetch_window(rt, user_id, day_42, today).await?;
-    let mmp_90 = fetch_window(rt, user_id, day_90, today).await?;
     Ok((mmp_42, mmp_90))
 }
 
@@ -326,11 +337,17 @@ pub async fn compute_biometrics_baseline(rt: &dyn Runtime, user_id: &str) -> Res
 }
 
 fn compute_biometrics_baseline_from_slice(raw_rows: &[SqlRow], today: &str) -> Value {
+    let since_60d = shift_day(today, -59).unwrap_or_else(|| today.to_owned());
     let since_7d = shift_day(today, -6).unwrap_or_else(|| today.to_owned());
 
     let valid_rows: Vec<&SqlRow> = raw_rows
         .iter()
-        .filter(|r| has_any_biometric_value(r))
+        .filter(|r| {
+            let day = row_str(r, "day");
+            day.as_str() >= since_60d.as_str()
+                && day.as_str() <= today
+                && has_any_biometric_value(r)
+        })
         .collect();
 
     let latest = valid_rows.first().map(|r| format_biometrics_row(r));
@@ -483,10 +500,6 @@ pub async fn get_biometrics_history(
     if let Some(obj) = summary.as_object_mut() {
         obj.insert(
             "rows_returned".to_owned(),
-            serde_json::Value::from(biometrics.len()),
-        );
-        obj.insert(
-            "biometrics_days_available".to_owned(),
             serde_json::Value::from(biometrics.len()),
         );
     }

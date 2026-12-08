@@ -10,12 +10,11 @@ use crate::runtime::{AppRequest, AppResponse, HttpMethod, Runtime};
 
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
-const MAX_MCP_BATCH_SIZE: usize = 20;
+const MAX_MCP_BATCH_SIZE: usize = 10;
 
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     jsonrpc: Option<String>,
-    id: Option<Value>,
     method: String,
     params: Option<Value>,
 }
@@ -79,33 +78,55 @@ pub async fn handle_mcp_request(rt: &dyn Runtime, req: &AppRequest) -> AppRespon
                 )
             }
         }
-        _ => AppResponse::error(405, "Method not allowed; use POST /mcp"),
+        _ => AppResponse::error(405, "Method not allowed; use POST /mcp")
+            .set_header("Allow", "POST, DELETE"),
     }
 }
 
 async fn handle_single_rpc(rt: &dyn Runtime, user_id: &str, raw: &Value) -> Option<Value> {
+    let raw_obj = match raw.as_object() {
+        Some(obj) => obj,
+        None => return Some(rpc_error(Value::Null, -32600, "Invalid Request")),
+    };
+    let has_id = raw_obj.contains_key("id");
+    let raw_id = raw_obj.get("id").cloned();
+
     let req: JsonRpcRequest = match serde_json::from_value(raw.clone()) {
         Ok(r) => r,
         Err(_) => {
-            return Some(rpc_error(
-                raw.get("id").cloned().unwrap_or(Value::Null),
-                -32600,
-                "Invalid Request",
-            ));
+            let err_id = raw_id
+                .filter(|v| v.is_string() || v.is_number())
+                .unwrap_or(Value::Null);
+            return Some(rpc_error(err_id, -32600, "Invalid Request"));
         }
     };
     if req.jsonrpc.as_deref() != Some("2.0") {
+        let err_id = raw_id
+            .filter(|v| v.is_string() || v.is_number())
+            .unwrap_or(Value::Null);
         return Some(rpc_error(
-            req.id.unwrap_or(Value::Null),
+            err_id,
             -32600,
             "Invalid Request: jsonrpc must be '2.0'",
         ));
     }
 
-    if req.method.starts_with("notifications/") || req.id.is_none() {
+    if !has_id {
         return None;
     }
-    let id = req.id.unwrap_or(Value::Null);
+    let id = match raw_id {
+        Some(v) if v.is_string() || v.is_number() => v,
+        _ => {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "Invalid Request: id must be a string or number",
+            ));
+        }
+    };
+    if req.method.starts_with("notifications/") {
+        return None;
+    }
 
     match req.method.as_str() {
         "initialize" => {
@@ -169,11 +190,17 @@ async fn handle_single_rpc(rt: &dyn Runtime, user_id: &str, raw: &Value) -> Opti
             let Some(tool_name) = params.get("name").and_then(|v| v.as_str()) else {
                 return Some(rpc_error(id, -32602, "tools/call requires params.name"));
             };
-            let args: Map<String, Value> = params
-                .get("arguments")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
+            let args: Map<String, Value> = match params.get("arguments") {
+                None | Some(Value::Null) => Map::new(),
+                Some(Value::Object(map)) => map.clone(),
+                Some(_) => {
+                    return Some(rpc_error(
+                        id,
+                        -32602,
+                        "tools/call params.arguments must be an object",
+                    ));
+                }
+            };
 
             let outcome = if let Some(res) = dispatch_read_tool(rt, user_id, tool_name, &args).await
             {

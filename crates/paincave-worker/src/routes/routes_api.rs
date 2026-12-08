@@ -13,8 +13,8 @@ use crate::services::pmc_store::get_or_create_profile;
 use paincave_core::fit::{parse_fit_records, unwrap_fit_zip_bytes_checked};
 use paincave_core::protocol::RoutePoint;
 use paincave_core::routes::{
-    AnalyzedRoute, BuiltInRoutePreset, analyze_route_points, built_in_route_presets,
-    extract_route_from_samples, get_built_in_route_preset, parse_gpx_route, trim_route_points,
+    AnalyzedRoute, BuiltInRoutePreset, built_in_route_presets, extract_route_from_samples,
+    get_built_in_route_preset, parse_gpx_route, trim_route_points,
 };
 
 #[derive(Debug, Deserialize)]
@@ -33,7 +33,7 @@ struct UpdateRouteBody {
     set_default: Option<bool>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct DuplicateRouteBody {
     name: Option<String>,
     loop_route: Option<bool>,
@@ -175,6 +175,62 @@ async fn resolve_default_route_id(
     Ok(String::new())
 }
 
+async fn resolve_default_route_id_fast(rt: &dyn Runtime, user_id: &str) -> Result<String, String> {
+    get_or_create_profile(rt, user_id).await?;
+    let prof = rt
+        .db_first(
+            "SELECT default_route_id FROM athlete_profile WHERE user_id = ?",
+            &[SqlVal::from(user_id)],
+        )
+        .await?;
+    if let Some(configured) = prof
+        .as_ref()
+        .and_then(|row| row_opt_str(row, "default_route_id"))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        if get_built_in_route_preset(&configured).is_some() {
+            return Ok(configured);
+        }
+        let exists = rt
+            .db_first(
+                "SELECT id FROM routes WHERE id = ? AND user_id = ?",
+                &[SqlVal::from(configured.as_str()), SqlVal::from(user_id)],
+            )
+            .await?
+            .is_some();
+        if exists {
+            return Ok(configured);
+        }
+    }
+
+    if let Some(montreal) = rt
+        .db_first(
+            "SELECT id FROM routes
+             WHERE user_id = ? AND LOWER(TRIM(name)) = 'montreal pro tour'
+             ORDER BY created_at DESC LIMIT 1",
+            &[SqlVal::from(user_id)],
+        )
+        .await?
+    {
+        return Ok(row_str(&montreal, "id"));
+    }
+
+    if let Some(custom) = rt
+        .db_first(
+            "SELECT id FROM routes
+             WHERE user_id = ? AND distance_m >= 5000.0
+             ORDER BY created_at DESC LIMIT 1",
+            &[SqlVal::from(user_id)],
+        )
+        .await?
+    {
+        return Ok(row_str(&custom, "id"));
+    }
+
+    Ok(String::new())
+}
+
 async fn load_user_route_rows(rt: &dyn Runtime, user_id: &str) -> Result<Vec<SqlRow>, String> {
     rt.db_all(
         "SELECT * FROM routes WHERE user_id = ? ORDER BY created_at DESC",
@@ -205,11 +261,7 @@ async fn list_routes(rt: &dyn Runtime, user_id: &str) -> AppResponse {
 }
 
 async fn get_default_route(rt: &dyn Runtime, user_id: &str) -> AppResponse {
-    let rows = match load_user_route_rows(rt, user_id).await {
-        Ok(r) => r,
-        Err(e) => return AppResponse::error(500, e),
-    };
-    let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+    let default_id = match resolve_default_route_id_fast(rt, user_id).await {
         Ok(id) => id,
         Err(e) => return AppResponse::error(500, e),
     };
@@ -220,11 +272,7 @@ async fn get_default_route(rt: &dyn Runtime, user_id: &str) -> AppResponse {
 }
 
 async fn get_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResponse {
-    let rows = match load_user_route_rows(rt, user_id).await {
-        Ok(r) => r,
-        Err(e) => return AppResponse::error(500, e),
-    };
-    let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+    let default_id = match resolve_default_route_id_fast(rt, user_id).await {
         Ok(id) => id,
         Err(e) => return AppResponse::error(500, e),
     };
@@ -268,8 +316,18 @@ async fn get_route_with_default(
         Ok(_) => return AppResponse::error(404, "Route geometry missing from storage"),
         Err(e) => return AppResponse::error(500, e),
     };
-    let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({ "points": [] }));
-    let points = parsed.get("points").cloned().unwrap_or_else(|| json!([]));
+    let parsed: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            return AppResponse::error(500, format!("Corrupt route geometry in storage: {e}"));
+        }
+    };
+    let Some(points) = parsed.get("points").filter(|v| v.is_array()).cloned() else {
+        return AppResponse::error(
+            500,
+            "Corrupt route geometry in storage: missing points array",
+        );
+    };
 
     AppResponse::json(
         200,
@@ -280,13 +338,64 @@ async fn get_route_with_default(
     )
 }
 
+struct LoadedRouteForEdit {
+    is_preset: bool,
+    row_opt: Option<SqlRow>,
+    points: Vec<RoutePoint>,
+    name: String,
+    loop_route: bool,
+    distance_m: f64,
+    total_ascent_m: f64,
+    total_descent_m: f64,
+    max_grade_pct: f64,
+}
+
+fn build_analyzed_from_existing(loaded: &LoadedRouteForEdit, name: &str) -> AnalyzedRoute {
+    let mut min_ele = f64::INFINITY;
+    let mut max_ele = f64::NEG_INFINITY;
+    for pt in &loaded.points {
+        if pt.elevation_m < min_ele {
+            min_ele = pt.elevation_m;
+        }
+        if pt.elevation_m > max_ele {
+            max_ele = pt.elevation_m;
+        }
+    }
+    if !min_ele.is_finite() {
+        min_ele = 0.0;
+    }
+    if !max_ele.is_finite() {
+        max_ele = 0.0;
+    }
+    AnalyzedRoute {
+        name: name.to_owned(),
+        points: loaded.points.clone(),
+        distance_m: loaded.distance_m,
+        total_ascent_m: loaded.total_ascent_m,
+        total_descent_m: loaded.total_descent_m,
+        max_grade_pct: loaded.max_grade_pct,
+        min_elevation_m: min_ele,
+        max_elevation_m: max_ele,
+    }
+}
+
 async fn load_route_points_for_edit(
     rt: &dyn Runtime,
     user_id: &str,
     id: &str,
-) -> Result<(bool, Option<SqlRow>, Vec<RoutePoint>, String, bool), AppResponse> {
+) -> Result<LoadedRouteForEdit, AppResponse> {
     if let Some(preset) = get_built_in_route_preset(id) {
-        return Ok((true, None, preset.points, preset.name, preset.loop_route));
+        return Ok(LoadedRouteForEdit {
+            is_preset: true,
+            row_opt: None,
+            points: preset.points,
+            name: preset.name,
+            loop_route: preset.loop_route,
+            distance_m: preset.distance_m,
+            total_ascent_m: preset.total_ascent_m,
+            total_descent_m: preset.total_descent_m,
+            max_grade_pct: preset.max_grade_pct,
+        });
     }
 
     let row = match rt
@@ -318,17 +427,35 @@ async fn load_route_points_for_edit(
         }
         Err(e) => return Err(AppResponse::error(500, e)),
     };
-    let parsed: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| json!({ "points": [] }));
-    let points: Vec<RoutePoint> = parsed
-        .get("points")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let parsed: Value = serde_json::from_slice(&raw)
+        .map_err(|e| AppResponse::error(500, format!("Corrupt route geometry in storage: {e}")))?;
+    let points_val = parsed.get("points").ok_or_else(|| {
+        AppResponse::error(
+            500,
+            "Corrupt route geometry in storage: missing points array",
+        )
+    })?;
+    let points: Vec<RoutePoint> = serde_json::from_value(points_val.clone())
+        .map_err(|e| AppResponse::error(500, format!("Corrupt route geometry in storage: {e}")))?;
     let name = row_str(&row, "name");
     let loop_route = row
         .get("loop_route")
         .map(|_| row_i64(&row, "loop_route") != 0)
         .unwrap_or(true);
-    Ok((false, Some(row), points, name, loop_route))
+    let distance_m = row_f64(&row, "distance_m");
+    let total_ascent_m = row_f64(&row, "total_ascent_m");
+    let max_grade_pct = row_f64(&row, "max_grade_pct");
+    Ok(LoadedRouteForEdit {
+        is_preset: false,
+        row_opt: Some(row),
+        points,
+        name,
+        loop_route,
+        distance_m,
+        total_ascent_m,
+        total_descent_m: 0.0,
+        max_grade_pct,
+    })
 }
 
 async fn persist_user_route(
@@ -412,16 +539,22 @@ async fn duplicate_route(
     id: &str,
     req: &AppRequest,
 ) -> AppResponse {
-    let body: DuplicateRouteBody = match req.json() {
-        Ok(b) => b,
-        Err(e) => return AppResponse::error(400, e),
+    let body: DuplicateRouteBody = if req.body.iter().all(|b| b.is_ascii_whitespace()) {
+        DuplicateRouteBody::default()
+    } else {
+        match req.json() {
+            Ok(b) => b,
+            Err(e) => return AppResponse::error(400, e),
+        }
     };
 
-    let (_is_preset, row_opt, points, cur_name, cur_loop) =
-        match load_route_points_for_edit(rt, user_id, id).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let loaded = match load_route_points_for_edit(rt, user_id, id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if loaded.points.len() < 2 {
+        return AppResponse::error(400, "Route copy requires at least 2 points");
+    }
 
     let copy_name = body
         .name
@@ -429,13 +562,16 @@ async fn duplicate_route(
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(|name| name.chars().take(140).collect::<String>())
-        .unwrap_or_else(|| format!("{cur_name} (Copy)").chars().take(140).collect());
-    let copy_loop = body.loop_route.unwrap_or(cur_loop);
-    let analyzed = match analyze_route_points(&points, &copy_name, 900) {
-        Ok(analyzed) => analyzed,
-        Err(e) => return AppResponse::error(400, e),
-    };
-    let source = row_opt
+        .unwrap_or_else(|| {
+            format!("{} (Copy)", loaded.name)
+                .chars()
+                .take(140)
+                .collect()
+        });
+    let copy_loop = body.loop_route.unwrap_or(loaded.loop_route);
+    let analyzed = build_analyzed_from_existing(&loaded, &copy_name);
+    let source = loaded
+        .row_opt
         .as_ref()
         .map(|row| row_str(row, "source"))
         .unwrap_or_else(|| "gpx".to_owned());
@@ -459,10 +595,15 @@ async fn duplicate_route(
         if let Err(e) = get_or_create_profile(rt, user_id).await {
             return AppResponse::error(500, e);
         }
+        let now = now_iso_utc(rt);
         if let Err(e) = rt
             .db_run(
-                "UPDATE athlete_profile SET default_route_id = ? WHERE user_id = ?",
-                &[SqlVal::from(new_id.as_str()), SqlVal::from(user_id)],
+                "UPDATE athlete_profile SET default_route_id = ?, updated_at = ? WHERE user_id = ?",
+                &[
+                    SqlVal::from(new_id.as_str()),
+                    SqlVal::from(now),
+                    SqlVal::from(user_id),
+                ],
             )
             .await
         {
@@ -470,11 +611,7 @@ async fn duplicate_route(
         }
     }
 
-    let rows = match load_user_route_rows(rt, user_id).await {
-        Ok(rows) => rows,
-        Err(e) => return AppResponse::error(500, e),
-    };
-    let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+    let default_id = match resolve_default_route_id_fast(rt, user_id).await {
         Ok(id) => id,
         Err(e) => return AppResponse::error(500, e),
     };
@@ -499,14 +636,13 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
         Err(e) => return AppResponse::error(400, e),
     };
 
-    let (is_preset, row_opt, points, cur_name, cur_loop) =
-        match load_route_points_for_edit(rt, user_id, id).await {
-            Ok(v) => v,
-            Err(resp) => return resp,
-        };
+    let loaded = match load_route_points_for_edit(rt, user_id, id).await {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
 
     let save_as_copy = body.save_as_copy.unwrap_or(false);
-    if is_preset && !save_as_copy {
+    if loaded.is_preset && !save_as_copy {
         return AppResponse::error(
             400,
             "Built-in presets cannot be edited in place; save as a copy instead",
@@ -521,28 +657,31 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
         .map(|s| s.chars().take(140).collect::<String>())
         .unwrap_or_else(|| {
             if save_as_copy {
-                format!("{cur_name} (Edit)").chars().take(140).collect()
+                format!("{} (Edit)", loaded.name)
+                    .chars()
+                    .take(140)
+                    .collect()
             } else {
-                cur_name.clone()
+                loaded.name.clone()
             }
         });
-    let next_loop = body.loop_route.unwrap_or(cur_loop);
+    let next_loop = body.loop_route.unwrap_or(loaded.loop_route);
     let wants_trim = body.trim_start_idx.is_some() || body.trim_end_idx.is_some();
 
     let analyzed_opt = if wants_trim {
         let start_idx = body.trim_start_idx.unwrap_or(0);
         let end_idx = body
             .trim_end_idx
-            .unwrap_or_else(|| points.len().saturating_sub(1));
-        match trim_route_points(&points, start_idx, end_idx, &next_name) {
+            .unwrap_or_else(|| loaded.points.len().saturating_sub(1));
+        match trim_route_points(&loaded.points, start_idx, end_idx, &next_name) {
             Ok(a) => Some(a),
             Err(e) => return AppResponse::error(400, e),
         }
     } else if save_as_copy {
-        match analyze_route_points(&points, &next_name, 900) {
-            Ok(a) => Some(a),
-            Err(e) => return AppResponse::error(400, e),
+        if loaded.points.len() < 2 {
+            return AppResponse::error(400, "Route copy requires at least 2 points");
         }
+        Some(build_analyzed_from_existing(&loaded, &next_name))
     } else {
         None
     };
@@ -551,7 +690,8 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
         let Some(ref analyzed) = analyzed_opt else {
             return AppResponse::error(400, "Route copy requires valid points");
         };
-        let source = row_opt
+        let source = loaded
+            .row_opt
             .as_ref()
             .map(|r| row_str(r, "source"))
             .unwrap_or_else(|| "gpx".to_owned());
@@ -579,21 +719,22 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
             if let Err(e) = get_or_create_profile(rt, user_id).await {
                 return AppResponse::error(500, e);
             }
+            let now = now_iso_utc(rt);
             if let Err(e) = rt
                 .db_run(
-                    "UPDATE athlete_profile SET default_route_id = ? WHERE user_id = ?",
-                    &[SqlVal::from(new_id.as_str()), SqlVal::from(user_id)],
+                    "UPDATE athlete_profile SET default_route_id = ?, updated_at = ? WHERE user_id = ?",
+                    &[
+                        SqlVal::from(new_id.as_str()),
+                        SqlVal::from(now),
+                        SqlVal::from(user_id),
+                    ],
                 )
                 .await
             {
                 return AppResponse::error(500, e);
             }
         }
-        let rows = match load_user_route_rows(rt, user_id).await {
-            Ok(rows) => rows,
-            Err(e) => return AppResponse::error(500, e),
-        };
-        let default_id = match resolve_default_route_id(rt, user_id, &rows).await {
+        let default_id = match resolve_default_route_id_fast(rt, user_id).await {
             Ok(id) => id,
             Err(e) => return AppResponse::error(500, e),
         };
@@ -614,19 +755,21 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
         return AppResponse::json(201, &json!({ "route": route_val, "points": points_val }));
     }
 
-    let Some(row) = row_opt else {
+    let Some(row) = loaded.row_opt else {
         return AppResponse::error(404, "Route not found");
     };
-    let r2_key = row_str(&row, "r2_route_key");
+    let old_r2_key = row_str(&row, "r2_route_key");
 
     if let Some(ref analyzed) = analyzed_opt {
+        let rev_uuid = paincave_core::crypto::generate_uuid_v4();
+        let new_r2_key = format!("users/{user_id}/routes/{id}-{rev_uuid}.json");
         let payload_bytes = match serde_json::to_vec(&json!({ "points": analyzed.points })) {
             Ok(b) => b,
             Err(e) => return AppResponse::error(500, e.to_string()),
         };
         if let Err(e) = rt
             .r2_put(
-                &r2_key,
+                &new_r2_key,
                 payload_bytes,
                 R2PutMeta {
                     content_type: Some("application/json".to_owned()),
@@ -640,10 +783,10 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
         {
             return AppResponse::error(500, e);
         }
-        if let Err(e) = rt
+        match rt
             .db_run(
                 "UPDATE routes
-                 SET name = ?, loop_route = ?, distance_m = ?, total_ascent_m = ?, max_grade_pct = ?, point_count = ?
+                 SET name = ?, loop_route = ?, distance_m = ?, total_ascent_m = ?, max_grade_pct = ?, point_count = ?, r2_route_key = ?
                  WHERE id = ? AND user_id = ?",
                 &[
                     SqlVal::from(next_name.as_str()),
@@ -652,13 +795,33 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
                     SqlVal::from(analyzed.total_ascent_m),
                     SqlVal::from(analyzed.max_grade_pct),
                     SqlVal::from(analyzed.points.len()),
+                    SqlVal::from(new_r2_key.as_str()),
                     SqlVal::from(id),
                     SqlVal::from(user_id),
                 ],
             )
             .await
         {
-            return AppResponse::error(500, e);
+            Ok(meta) if meta.changes == 1 => {
+                if !old_r2_key.trim().is_empty()
+                    && old_r2_key != new_r2_key
+                    && let Err(del_err) = rt.r2_delete(&old_r2_key).await
+                {
+                    rt.log_json(
+                        "warn",
+                        "Failed to delete previous route geometry object after in-place trim",
+                        json!({ "route_id": id, "old_r2_key": old_r2_key, "error": del_err }),
+                    );
+                }
+            }
+            Ok(_) => {
+                let _ = rt.r2_delete(&new_r2_key).await;
+                return AppResponse::error(404, "Route not found");
+            }
+            Err(e) => {
+                let _ = rt.r2_delete(&new_r2_key).await;
+                return AppResponse::error(500, e);
+            }
         }
     } else if let Err(e) = rt
         .db_run(
@@ -679,10 +842,11 @@ async fn update_route(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReques
         if let Err(e) = get_or_create_profile(rt, user_id).await {
             return AppResponse::error(500, e);
         }
+        let now = now_iso_utc(rt);
         if let Err(e) = rt
             .db_run(
-                "UPDATE athlete_profile SET default_route_id = ? WHERE user_id = ?",
-                &[SqlVal::from(id), SqlVal::from(user_id)],
+                "UPDATE athlete_profile SET default_route_id = ?, updated_at = ? WHERE user_id = ?",
+                &[SqlVal::from(id), SqlVal::from(now), SqlVal::from(user_id)],
             )
             .await
         {
@@ -716,10 +880,11 @@ async fn set_default_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResp
         return AppResponse::error(404, "Route not found");
     }
 
+    let now = now_iso_utc(rt);
     if let Err(e) = rt
         .db_run(
-            "UPDATE athlete_profile SET default_route_id = ? WHERE user_id = ?",
-            &[SqlVal::from(id), SqlVal::from(user_id)],
+            "UPDATE athlete_profile SET default_route_id = ?, updated_at = ? WHERE user_id = ?",
+            &[SqlVal::from(id), SqlVal::from(now), SqlVal::from(user_id)],
         )
         .await
     {
@@ -731,7 +896,7 @@ async fn set_default_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResp
 
 async fn import_gpx_route(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppResponse {
     let ct = req.header("Content-Type").unwrap_or("");
-    let (name_override, gpx_xml): (Option<String>, String) =
+    let (raw_name_override, gpx_xml): (Option<String>, String) =
         if ct.to_ascii_lowercase().contains("multipart/form-data") {
             let parts = match parse_multipart(ct, &req.body) {
                 Ok(p) => p,
@@ -759,10 +924,12 @@ async fn import_gpx_route(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
             (body.name, body.gpx_xml)
         };
 
-    let fallback_name = name_override
+    let name_override = raw_name_override
         .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Imported Route");
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(140).collect::<String>());
+    let fallback_name = name_override.as_deref().unwrap_or("Imported Route");
     let analyzed = match parse_gpx_route(&gpx_xml, fallback_name) {
         Ok(a) => a,
         Err(e) => return AppResponse::error(400, e),
@@ -850,23 +1017,23 @@ async fn delete_route(rt: &dyn Runtime, user_id: &str, id: &str) -> AppResponse 
     };
 
     let r2_key = row_str(&row, "r2_route_key");
-    match rt
-        .db_run(
-            "DELETE FROM routes WHERE id = ? AND user_id = ?",
-            &[SqlVal::from(id), SqlVal::from(user_id)],
-        )
-        .await
-    {
-        Ok(meta) if meta.changes > 0 => {}
-        Ok(_) => return AppResponse::error(404, "Route not found"),
-        Err(e) => return AppResponse::error(500, e),
-    }
-
+    let now = now_iso_utc(rt);
     if let Err(e) = rt
-        .db_run(
-            "UPDATE athlete_profile SET default_route_id = NULL WHERE user_id = ? AND default_route_id = ?",
-            &[SqlVal::from(user_id), SqlVal::from(id)],
-        )
+        .db_batch(vec![
+            (
+                "DELETE FROM routes WHERE id = ? AND user_id = ?".to_owned(),
+                vec![SqlVal::from(id), SqlVal::from(user_id)],
+            ),
+            (
+                "UPDATE athlete_profile SET default_route_id = NULL, updated_at = ? WHERE user_id = ? AND default_route_id = ?"
+                    .to_owned(),
+                vec![
+                    SqlVal::from(now),
+                    SqlVal::from(user_id),
+                    SqlVal::from(id),
+                ],
+            ),
+        ])
         .await
     {
         return AppResponse::error(500, e);

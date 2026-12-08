@@ -7,6 +7,7 @@ use crate::runtime::{
     R2PutMeta, Runtime, SqlRow, SqlVal, is_valid_day, now_iso_utc, parse_json_or, row_bool,
     row_f64, row_i64, row_opt_f64, row_opt_i64, row_opt_str, row_str,
 };
+use crate::services::ServiceError;
 use crate::services::pmc_store::recompute_pmc_from_day;
 use paincave_core::protocol::RideUploadSummary;
 
@@ -18,6 +19,7 @@ pub struct IngestRideOptions {
     pub user_id: String,
     pub fit_bytes: Option<Vec<u8>>,
     pub skip_pmc_recompute: bool,
+    pub has_strava_override: Option<bool>,
     pub sport: Option<String>,
     pub sub_sport: Option<String>,
     pub external_provider: Option<String>,
@@ -296,7 +298,7 @@ fn infer_tss_source(
     "duration_fallback"
 }
 
-const TSS_SOURCES: [&str; 4] = ["power", "pace", "hr", "duration_fallback"];
+const TSS_SOURCES: [&str; 5] = ["power", "pace", "hr", "duration_fallback", "manual"];
 
 fn ride_result_from_row(row: &SqlRow) -> IngestRideResult {
     IngestRideResult {
@@ -314,17 +316,20 @@ async fn find_existing_ride(
     user_id: &str,
     summary: &RideUploadSummary,
     opts: &IngestRideOptions,
-) -> Result<Option<IngestRideResult>, String> {
+) -> Result<Option<IngestRideResult>, ServiceError> {
     if let Some(existing) = rt
         .db_first(
             "SELECT ride_uuid, user_id, r2_fit_key, fit_bytes, strava_upload_status
              FROM rides WHERE ride_uuid = ?",
             &[SqlVal::from(summary.ride_uuid.as_str())],
         )
-        .await?
+        .await
+        .map_err(ServiceError::Internal)?
     {
         if row_str(&existing, "user_id") != user_id {
-            return Err("Ride UUID belongs to another account".to_owned());
+            return Err(ServiceError::Conflict(
+                "Ride UUID belongs to another account".to_owned(),
+            ));
         }
         return Ok(Some(ride_result_from_row(&existing)));
     }
@@ -343,7 +348,8 @@ async fn find_existing_ride(
                 SqlVal::from(ext_id),
             ],
         )
-        .await?
+        .await
+        .map_err(ServiceError::Internal)?
     {
         return Ok(Some(ride_result_from_row(&dup)));
     }
@@ -455,12 +461,13 @@ fn child_row_statements(
 }
 
 /// Re-insert missing child rows for a previously ingested ride whose first attempt was interrupted.
+/// Returns `true` if any repair statements were executed.
 async fn repair_child_rows(
     rt: &dyn Runtime,
     user_id: &str,
     summary: &RideUploadSummary,
     laps: &[ActivityLapInput],
-) -> Result<(), String> {
+) -> Result<bool, ServiceError> {
     let Some(counts) = rt
         .db_first(
             "SELECT
@@ -473,20 +480,23 @@ async fn repair_child_rows(
                 SqlVal::from(user_id),
             ],
         )
-        .await?
+        .await
+        .map_err(ServiceError::Internal)?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let complete = row_i64(&counts, "n_intervals") >= summary.intervals.len() as i64
         && row_i64(&counts, "n_peaks") >= summary.peaks.len() as i64
         && row_i64(&counts, "n_laps") >= laps.len() as i64;
     if complete {
-        return Ok(());
+        return Ok(false);
     }
     for chunk in child_row_statements(user_id, summary, laps).chunks(D1_MAX_STATEMENTS_PER_BATCH) {
-        rt.db_batch(chunk.to_vec()).await?;
+        rt.db_batch(chunk.to_vec())
+            .await
+            .map_err(ServiceError::Internal)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Idempotently ingest a completed cycling/running/multi-sport activity into D1 + R2 and recompute PMC.
@@ -494,11 +504,11 @@ pub async fn ingest_ride(
     rt: &dyn Runtime,
     summary: &RideUploadSummary,
     opts: IngestRideOptions,
-) -> Result<IngestRideResult, String> {
+) -> Result<IngestRideResult, ServiceError> {
     ingest_ride_with_tss_source(rt, summary, opts, None).await
 }
 
-/// Like `ingest_ride`, but records an explicit TSS provenance (`power`/`pace`/`hr`/`duration_fallback`)
+/// Like `ingest_ride`, but records an explicit TSS provenance (`power`/`pace`/`hr`/`duration_fallback`/`manual`)
 /// computed by the caller instead of inferring it from the summary.
 ///
 /// The parent ride row and its child rows are written in one D1 batch (atomic for up to 100
@@ -508,26 +518,54 @@ pub async fn ingest_ride_with_tss_source(
     summary: &RideUploadSummary,
     opts: IngestRideOptions,
     explicit_tss_source: Option<&str>,
-) -> Result<IngestRideResult, String> {
-    summary.validate()?;
+) -> Result<IngestRideResult, ServiceError> {
+    summary.validate().map_err(ServiceError::Validation)?;
     let user_id = opts.user_id.as_str();
 
     // 1/2. Idempotency by ride_uuid (with cross-user guard) and by external identity
     if let Some(existing) = find_existing_ride(rt, user_id, summary, &opts).await? {
         if existing.ride_uuid == summary.ride_uuid {
-            repair_child_rows(rt, user_id, summary, &opts.laps).await?;
+            let repaired = repair_child_rows(rt, user_id, summary, &opts.laps).await?;
+            if repaired {
+                if let Some(ps_id) = summary
+                    .planned_session_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    let now = now_iso_utc(rt);
+                    let _ = rt
+                        .db_run(
+                            "UPDATE planned_sessions
+                             SET status = 'completed', completed_ride_uuid = ?, updated_at = ?
+                             WHERE id = ? AND user_id = ?",
+                            &[
+                                SqlVal::from(summary.ride_uuid.as_str()),
+                                SqlVal::from(now),
+                                SqlVal::from(ps_id),
+                                SqlVal::from(user_id),
+                            ],
+                        )
+                        .await;
+                }
+                if !opts.skip_pmc_recompute {
+                    recompute_pmc_from_day(rt, user_id, &summary.ride_day)
+                        .await
+                        .map_err(ServiceError::Internal)?;
+                }
+            }
         }
         return Ok(existing);
     }
 
-    // 3. Sanitize optional foreign keys so deleted/missing workouts or sessions do not fail FK constraints
+    // 3. Sanitize optional foreign keys and check Strava connection BEFORE touching R2
     let valid_workout_id = match summary.workout_id.as_deref() {
         Some(wid) if !wid.is_empty() => rt
             .db_first(
                 "SELECT id FROM workouts WHERE id = ? AND user_id = ?",
                 &[SqlVal::from(wid), SqlVal::from(user_id)],
             )
-            .await?
+            .await
+            .map_err(ServiceError::Internal)?
             .map(|_| wid.to_owned()),
         _ => None,
     };
@@ -538,9 +576,22 @@ pub async fn ingest_ride_with_tss_source(
                 "SELECT id FROM planned_sessions WHERE id = ? AND user_id = ?",
                 &[SqlVal::from(psid), SqlVal::from(user_id)],
             )
-            .await?
+            .await
+            .map_err(ServiceError::Internal)?
             .map(|_| psid.to_owned()),
         _ => None,
+    };
+
+    let has_strava = match opts.has_strava_override {
+        Some(val) => val,
+        None => rt
+            .db_first(
+                "SELECT user_id FROM provider_connections WHERE user_id = ? AND provider = 'strava'",
+                &[SqlVal::from(user_id)],
+            )
+            .await
+            .map_err(ServiceError::Internal)?
+            .is_some(),
     };
 
     // 4. Upload FIT bytes to R2 if supplied
@@ -568,17 +619,11 @@ pub async fn ingest_ride_with_tss_source(
                 ],
             },
         )
-        .await?;
+        .await
+        .map_err(ServiceError::Internal)?;
     }
 
     // 5. Determine initial Strava outbound upload status
-    let has_strava = rt
-        .db_first(
-            "SELECT user_id FROM provider_connections WHERE user_id = ? AND provider = 'strava'",
-            &[SqlVal::from(user_id)],
-        )
-        .await?
-        .is_some();
     let strava_status = if !has_strava {
         "not_connected"
     } else if fit_len > 0 && summary.source.as_str() == "indoor_bridge" {
@@ -720,20 +765,31 @@ pub async fn ingest_ride_with_tss_source(
                 )])
                 .await;
         }
-        // A concurrent request may have won a unique-constraint race; treat that as idempotent.
+        // A concurrent request may have won a unique-constraint race; treat same-user as idempotent,
+        // but propagate cross-account conflicts as 409.
         let winner = find_existing_ride(rt, user_id, summary, &opts).await;
         let keep_r2 = matches!(&winner, Ok(Some(w)) if w.r2_fit_key == r2_fit_key);
-        if fit_len > 0 && !keep_r2 {
-            let _ = rt.r2_delete(&r2_fit_key).await;
+        if fit_len > 0
+            && !keep_r2
+            && let Err(del_err) = rt.r2_delete(&r2_fit_key).await
+        {
+            rt.log_json(
+                "warn",
+                "Failed to clean up orphaned R2 FIT object after ingest error",
+                json!({ "r2_fit_key": r2_fit_key, "error": del_err }),
+            );
         }
         return match winner {
             Ok(Some(existing)) => Ok(existing),
-            _ => Err(err),
+            Err(ServiceError::Conflict(msg)) => Err(ServiceError::Conflict(msg)),
+            _ => Err(ServiceError::Internal(err)),
         };
     }
 
     if !opts.skip_pmc_recompute {
-        recompute_pmc_from_day(rt, user_id, &summary.ride_day).await?;
+        recompute_pmc_from_day(rt, user_id, &summary.ride_day)
+            .await
+            .map_err(ServiceError::Internal)?;
     }
 
     Ok(IngestRideResult {
@@ -781,8 +837,15 @@ pub async fn delete_ride(rt: &dyn Runtime, user_id: &str, ride_uuid: &str) -> Re
     ])
     .await?;
 
-    if fit_bytes > 0 && !r2_fit_key.is_empty() {
-        let _ = rt.r2_delete(&r2_fit_key).await;
+    if fit_bytes > 0
+        && !r2_fit_key.is_empty()
+        && let Err(err) = rt.r2_delete(&r2_fit_key).await
+    {
+        rt.log_json(
+            "warn",
+            "Failed to delete R2 FIT object during ride removal",
+            json!({ "ride_uuid": ride_uuid, "r2_fit_key": r2_fit_key, "error": err }),
+        );
     }
 
     recompute_pmc_from_day(rt, user_id, &ride_day).await?;
@@ -888,9 +951,27 @@ pub async fn upsert_daily_biometrics_batch(
                    stress_avg, steps, spo2_avg, weight_kg, cycle_phase, raw_json, source, updated_at
                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                  ON CONFLICT(user_id, day) DO UPDATE SET
-                   hrv_rmssd_ms = COALESCE(excluded.hrv_rmssd_ms, daily_biometrics.hrv_rmssd_ms),
-                   hrv_status = COALESCE(excluded.hrv_status, daily_biometrics.hrv_status),
-                   resting_hr_bpm = COALESCE(excluded.resting_hr_bpm, daily_biometrics.resting_hr_bpm),
+                   hrv_rmssd_ms = CASE
+                     WHEN daily_biometrics.source = 'polar_h10'
+                          AND excluded.source = 'garmin_personal'
+                          AND daily_biometrics.hrv_rmssd_ms IS NOT NULL
+                     THEN daily_biometrics.hrv_rmssd_ms
+                     ELSE COALESCE(excluded.hrv_rmssd_ms, daily_biometrics.hrv_rmssd_ms)
+                   END,
+                   hrv_status = CASE
+                     WHEN daily_biometrics.source = 'polar_h10'
+                          AND excluded.source = 'garmin_personal'
+                          AND daily_biometrics.hrv_rmssd_ms IS NOT NULL
+                     THEN daily_biometrics.hrv_status
+                     ELSE COALESCE(excluded.hrv_status, daily_biometrics.hrv_status)
+                   END,
+                   resting_hr_bpm = CASE
+                     WHEN daily_biometrics.source = 'polar_h10'
+                          AND excluded.source = 'garmin_personal'
+                          AND daily_biometrics.resting_hr_bpm IS NOT NULL
+                     THEN daily_biometrics.resting_hr_bpm
+                     ELSE COALESCE(excluded.resting_hr_bpm, daily_biometrics.resting_hr_bpm)
+                   END,
                    sleep_duration_s = COALESCE(excluded.sleep_duration_s, daily_biometrics.sleep_duration_s),
                    sleep_deep_s = COALESCE(excluded.sleep_deep_s, daily_biometrics.sleep_deep_s),
                    sleep_rem_s = COALESCE(excluded.sleep_rem_s, daily_biometrics.sleep_rem_s),
@@ -906,7 +987,13 @@ pub async fn upsert_daily_biometrics_batch(
                    weight_kg = COALESCE(excluded.weight_kg, daily_biometrics.weight_kg),
                    cycle_phase = COALESCE(excluded.cycle_phase, daily_biometrics.cycle_phase),
                    raw_json = CASE WHEN excluded.raw_json != '{}' THEN excluded.raw_json ELSE daily_biometrics.raw_json END,
-                   source = CASE WHEN ? = 1 THEN excluded.source ELSE daily_biometrics.source END,
+                   source = CASE
+                     WHEN daily_biometrics.source = 'polar_h10'
+                          AND excluded.source = 'garmin_personal'
+                     THEN daily_biometrics.source
+                     WHEN ? = 1 THEN excluded.source
+                     ELSE daily_biometrics.source
+                   END,
                    updated_at = excluded.updated_at"
                     .to_owned(),
                 vec![

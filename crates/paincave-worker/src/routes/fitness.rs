@@ -3,11 +3,9 @@
 use serde::Deserialize;
 
 use crate::auth::require_ui_auth;
-use crate::runtime::{
-    AppRequest, AppResponse, HttpMethod, Runtime, SqlVal, is_valid_day, local_day, row_str,
-    today_utc_day,
-};
+use crate::runtime::{AppRequest, AppResponse, HttpMethod, Runtime, is_valid_day};
 use crate::services::fitness_service::{get_biometrics_history, get_fitness_overview};
+use crate::services::pmc_store::athlete_local_today;
 use crate::services::rides_service::{BiometricsUpsertRow, upsert_daily_biometrics_batch};
 
 #[derive(Debug, Deserialize)]
@@ -57,25 +55,16 @@ pub async fn handle_fitness_routes(rt: &dyn Runtime, req: &AppRequest) -> AppRes
                 );
             }
             if let Some(hr) = body.average_hr_bpm
-                && !(25..=255).contains(&hr)
+                && !(35..=110).contains(&hr)
             {
-                return AppResponse::error(400, "average_hr_bpm must be within 25..=255");
+                return AppResponse::error(400, "average_hr_bpm must be within 35..=110");
             }
             let day = match body.day.as_deref() {
                 Some(day) if is_valid_day(day) => day.to_owned(),
                 Some(_) => {
                     return AppResponse::error(400, "day must use YYYY-MM-DD");
                 }
-                None => match rt
-                    .db_first(
-                        "SELECT timezone FROM athlete_profile WHERE user_id = ?",
-                        &[SqlVal::from(auth.user_id.as_str())],
-                    )
-                    .await
-                {
-                    Ok(Some(row)) => local_day(rt, row_str(&row, "timezone").as_str()),
-                    _ => today_utc_day(rt),
-                },
+                None => athlete_local_today(rt, &auth.user_id).await,
             };
             let raw_json = serde_json::json!({
                 "sensor": "polar_h10",

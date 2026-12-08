@@ -333,7 +333,13 @@ rt.db_run(
 }
 
 async fn create_run(rt: &dyn Runtime, user_id: &str, spec: serde_json::Value) -> (String, SqlRow) {
-    let (json_row, _, _) = must(create_workout_record(rt, user_id, spec, "user").await);
+    let prepared = must(
+        paincave_worker::services::workouts_service::prepare_and_validate_workout(
+            rt, user_id, spec,
+        )
+        .await,
+    );
+    let (json_row, _, _) = must(create_workout_record(rt, user_id, prepared, "user").await);
     let id = json_row["id"].as_str().unwrap_or("").to_owned();
     let row = match must(
         rt.db_first(

@@ -27,6 +27,26 @@ struct PatchSessionBody {
 }
 
 const MAX_CALENDAR_SPAN_DAYS: i64 = 366;
+const MAX_COACH_RATIONALE_CHARS: usize = 1000;
+
+fn format_planned_session_row(r: &crate::runtime::SqlRow) -> Value {
+    json!({
+        "id": row_str(r, "id"),
+        "user_id": row_str(r, "user_id"),
+        "scheduled_date": row_str(r, "scheduled_date"),
+        "workout_id": row_str(r, "workout_id"),
+        "status": row_str(r, "status"),
+        "coach_rationale": row_str(r, "coach_rationale"),
+        "completed_ride_uuid": row_opt_str(r, "completed_ride_uuid"),
+        "created_at": row_str(r, "created_at"),
+        "updated_at": row_str(r, "updated_at"),
+        "workout_name": row_str(r, "workout_name"),
+        "workout_sport": row_str(r, "workout_sport"),
+        "workout_category": row_str(r, "workout_category"),
+        "workout_duration_s": row_i64(r, "workout_duration_s"),
+        "workout_predicted_tss": row_opt_f64(r, "workout_predicted_tss"),
+    })
+}
 
 /// Dispatch all `/api/calendar/*` routes.
 pub async fn handle_calendar_routes(rt: &dyn Runtime, req: &AppRequest) -> AppResponse {
@@ -80,7 +100,7 @@ async fn get_calendar(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
             "SELECT ps.*, w.name AS workout_name, w.sport AS workout_sport, w.category AS workout_category,
                     w.duration_s AS workout_duration_s, w.predicted_tss AS workout_predicted_tss
              FROM planned_sessions ps
-             INNER JOIN workouts w ON w.id = ps.workout_id
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
              WHERE ps.user_id = ? AND ps.scheduled_date >= ? AND ps.scheduled_date <= ?
              ORDER BY ps.scheduled_date ASC, ps.created_at ASC",
             &[
@@ -92,25 +112,8 @@ async fn get_calendar(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> AppR
         .await
     {
         Ok(rows) => rows
-            .into_iter()
-            .map(|r| {
-                json!({
-                    "id": row_str(&r, "id"),
-                    "user_id": row_str(&r, "user_id"),
-                    "scheduled_date": row_str(&r, "scheduled_date"),
-                    "workout_id": row_str(&r, "workout_id"),
-                    "status": row_str(&r, "status"),
-                    "coach_rationale": row_str(&r, "coach_rationale"),
-                    "completed_ride_uuid": row_opt_str(&r, "completed_ride_uuid"),
-                    "created_at": row_str(&r, "created_at"),
-                    "updated_at": row_str(&r, "updated_at"),
-                    "workout_name": row_str(&r, "workout_name"),
-                    "workout_sport": row_str(&r, "workout_sport"),
-                    "workout_category": row_str(&r, "workout_category"),
-                    "workout_duration_s": row_i64(&r, "workout_duration_s"),
-                    "workout_predicted_tss": row_opt_f64(&r, "workout_predicted_tss"),
-                })
-            })
+            .iter()
+            .map(format_planned_session_row)
             .collect::<Vec<Value>>(),
         Err(e) => return AppResponse::error(500, e),
     };
@@ -142,6 +145,13 @@ async fn schedule_session(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
     };
     if !is_valid_day(&body.scheduled_date) {
         return AppResponse::error(400, "scheduled_date must be YYYY-MM-DD");
+    }
+    let rationale = body.coach_rationale.as_deref().unwrap_or("");
+    if rationale.chars().count() > MAX_COACH_RATIONALE_CHARS {
+        return AppResponse::error(
+            400,
+            format!("coach_rationale must be at most {MAX_COACH_RATIONALE_CHARS} characters"),
+        );
     }
 
     let workout = match rt
@@ -203,7 +213,6 @@ async fn schedule_session(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
 
     let id = paincave_core::crypto::generate_uuid_v4();
     let now = now_iso_utc(rt);
-    let rationale = body.coach_rationale.as_deref().unwrap_or("");
     let insert_sql = "INSERT INTO planned_sessions (
                id, user_id, scheduled_date, workout_id, status, coach_rationale, created_at, updated_at
              ) VALUES (?, ?, ?, ?, 'planned', ?, ?, ?)";
@@ -238,15 +247,19 @@ async fn schedule_session(rt: &dyn Runtime, user_id: &str, req: &AppRequest) -> 
 
     match rt
         .db_first(
-            "SELECT ps.*, w.name AS workout_name, w.sport AS workout_sport
+            "SELECT ps.*, w.name AS workout_name, w.sport AS workout_sport, w.category AS workout_category,
+                    w.duration_s AS workout_duration_s, w.predicted_tss AS workout_predicted_tss
              FROM planned_sessions ps
-             INNER JOIN workouts w ON w.id = ps.workout_id
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
              WHERE ps.id = ? AND ps.user_id = ?",
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await
     {
-        Ok(Some(row)) => AppResponse::json(201, &json!({ "session": row, "warnings": warnings })),
+        Ok(Some(row)) => AppResponse::json(
+            201,
+            &json!({ "session": format_planned_session_row(&row), "warnings": warnings }),
+        ),
         _ => AppResponse::error(500, "Session missing after insert"),
     }
 }
@@ -289,6 +302,12 @@ async fn patch_session(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReque
     let rationale = body
         .coach_rationale
         .unwrap_or_else(|| row_str(&existing, "coach_rationale"));
+    if rationale.chars().count() > MAX_COACH_RATIONALE_CHARS {
+        return AppResponse::error(
+            400,
+            format!("coach_rationale must be at most {MAX_COACH_RATIONALE_CHARS} characters"),
+        );
+    }
     let now = now_iso_utc(rt);
     let mut warnings = Vec::<String>::new();
     if status == "planned"
@@ -320,13 +339,21 @@ async fn patch_session(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReque
         }
     }
 
+    let clear_completed_link = status != "completed";
     if let Err(e) = rt
         .db_run(
-            "UPDATE planned_sessions SET scheduled_date = ?, status = ?, coach_rationale = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            "UPDATE planned_sessions
+             SET scheduled_date = ?,
+                 status = ?,
+                 coach_rationale = ?,
+                 completed_ride_uuid = CASE WHEN ? = 1 THEN NULL ELSE completed_ride_uuid END,
+                 updated_at = ?
+             WHERE id = ? AND user_id = ?",
             &[
                 SqlVal::from(scheduled_date),
                 SqlVal::from(status),
                 SqlVal::from(rationale),
+                SqlVal::from(clear_completed_link),
                 SqlVal::from(now),
                 SqlVal::from(id),
                 SqlVal::from(user_id),
@@ -339,12 +366,19 @@ async fn patch_session(rt: &dyn Runtime, user_id: &str, id: &str, req: &AppReque
 
     match rt
         .db_first(
-            "SELECT * FROM planned_sessions WHERE id = ? AND user_id = ?",
+            "SELECT ps.*, w.name AS workout_name, w.sport AS workout_sport, w.category AS workout_category,
+                    w.duration_s AS workout_duration_s, w.predicted_tss AS workout_predicted_tss
+             FROM planned_sessions ps
+             INNER JOIN workouts w ON w.id = ps.workout_id AND w.user_id = ps.user_id
+             WHERE ps.id = ? AND ps.user_id = ?",
             &[SqlVal::from(id), SqlVal::from(user_id)],
         )
         .await
     {
-        Ok(Some(row)) => AppResponse::json(200, &json!({ "session": row, "warnings": warnings })),
+        Ok(Some(row)) => AppResponse::json(
+            200,
+            &json!({ "session": format_planned_session_row(&row), "warnings": warnings }),
+        ),
         Ok(None) => AppResponse::error(404, "Planned session not found"),
         Err(e) => AppResponse::error(500, e),
     }

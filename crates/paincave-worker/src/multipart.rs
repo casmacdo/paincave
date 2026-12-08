@@ -6,6 +6,7 @@
 
 const MAX_MULTIPART_PARTS: usize = 32;
 const MAX_PART_HEADER_BYTES: usize = 16 * 1024;
+const MAX_BOUNDARY_LEN: usize = 70;
 
 /// A decoded field or file part from a `multipart/form-data` request body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,21 +21,33 @@ pub struct MultipartPart {
     pub data: Vec<u8>,
 }
 
+fn is_valid_boundary(boundary: &str) -> bool {
+    let len = boundary.len();
+    if len == 0 || len > MAX_BOUNDARY_LEN {
+        return false;
+    }
+    if boundary.starts_with(' ') || boundary.ends_with(' ') {
+        return false;
+    }
+    boundary.bytes().all(|b| (0x20..=0x7e).contains(&b))
+}
+
 /// Extract the `boundary=...` parameter from a `Content-Type: multipart/form-data` header.
 pub fn extract_boundary(content_type: &str) -> Option<String> {
     let lower = content_type.to_ascii_lowercase();
     if !lower.contains("multipart/form-data") {
         return None;
     }
-    for segment in content_type.split(';') {
+    for segment in split_header_params(content_type) {
         let trimmed = segment.trim();
         if let Some((key, raw_val)) = trimmed.split_once('=')
             && key.trim().eq_ignore_ascii_case("boundary")
         {
-            let unquoted = raw_val.trim().trim_matches('"').trim();
-            if !unquoted.is_empty() {
+            let unquoted = raw_val.trim().trim_matches('"');
+            if is_valid_boundary(unquoted) {
                 return Some(unquoted.to_owned());
             }
+            return None;
         }
     }
     None
@@ -42,17 +55,20 @@ pub fn extract_boundary(content_type: &str) -> Option<String> {
 
 /// Parse a `multipart/form-data` body given the request's `Content-Type` header.
 pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<MultipartPart>, String> {
-    let boundary =
-        extract_boundary(content_type).ok_or_else(|| "Missing multipart boundary".to_owned())?;
+    let boundary = extract_boundary(content_type)
+        .ok_or_else(|| "Missing or invalid multipart boundary".to_owned())?;
     let delimiter = format!("--{boundary}").into_bytes();
+    let lps = build_kmp_lps(&delimiter);
     let mut parts = Vec::new();
 
-    let mut pos = find_subsequence(body, &delimiter)
+    let mut pos = kmp_find(body, &delimiter, &lps)
         .ok_or_else(|| "Invalid multipart body: boundary not found".to_owned())?;
     pos += delimiter.len();
 
+    let mut saw_closing_delim = false;
     while pos < body.len() {
         if body[pos..].starts_with(b"--") {
+            saw_closing_delim = true;
             break;
         }
         if parts.len() >= MAX_MULTIPART_PARTS {
@@ -68,16 +84,20 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<MultipartP
             return Err("Malformed multipart boundary line ending".to_owned());
         }
 
-        let (header_end, sep_len) = find_header_end(&body[pos..])
-            .ok_or_else(|| "Malformed multipart part: missing header terminator".to_owned())?;
+        let header_search_end = (pos + MAX_PART_HEADER_BYTES + 4).min(body.len());
+        let (header_end, sep_len) =
+            find_header_end(&body[pos..header_search_end]).ok_or_else(|| {
+                "Malformed multipart part: missing header terminator or headers exceed size limit"
+                    .to_owned()
+            })?;
         if header_end > MAX_PART_HEADER_BYTES {
             return Err("Malformed multipart part: headers exceed size limit".to_owned());
         }
-        let header_bytes = &body[pos..pos + header_bytes_len(header_end)];
+        let header_bytes = &body[pos..pos + header_end];
         let header_text = String::from_utf8_lossy(header_bytes);
         pos += header_end + sep_len;
 
-        let next_delim = find_next_boundary(&body[pos..], &delimiter)
+        let next_delim = find_next_boundary(&body[pos..], &delimiter, &lps)
             .ok_or_else(|| "Malformed multipart part: missing closing boundary".to_owned())?;
         let data = trim_trailing_line_break(&body[pos..pos + next_delim.content_end]).to_vec();
         pos += next_delim.next_after_delim;
@@ -91,11 +111,11 @@ pub fn parse_multipart(content_type: &str, body: &[u8]) -> Result<Vec<MultipartP
         });
     }
 
-    Ok(parts)
-}
+    if !saw_closing_delim {
+        return Err("Malformed multipart body: missing closing delimiter".to_owned());
+    }
 
-fn header_bytes_len(n: usize) -> usize {
-    n
+    Ok(parts)
 }
 
 struct NextBoundary {
@@ -117,16 +137,50 @@ fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn build_kmp_lps(needle: &[u8]) -> Vec<usize> {
+    let mut lps = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    let mut i = 1usize;
+    while i < needle.len() {
+        if needle[i] == needle[len] {
+            len += 1;
+            lps[i] = len;
+            i += 1;
+        } else if len != 0 {
+            len = lps[len - 1];
+        } else {
+            lps[i] = 0;
+            i += 1;
+        }
+    }
+    lps
+}
+
+fn kmp_find(haystack: &[u8], needle: &[u8], lps: &[usize]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < haystack.len() {
+        if haystack[i] == needle[j] {
+            i += 1;
+            j += 1;
+            if j == needle.len() {
+                return Some(i - j);
+            }
+        } else if j != 0 {
+            j = lps[j - 1];
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
-fn find_next_boundary(rest: &[u8], delimiter: &[u8]) -> Option<NextBoundary> {
+fn find_next_boundary(rest: &[u8], delimiter: &[u8], lps: &[usize]) -> Option<NextBoundary> {
     let mut search_from = 0;
-    while let Some(rel) = find_subsequence(&rest[search_from..], delimiter) {
+    while let Some(rel) = kmp_find(&rest[search_from..], delimiter, lps) {
         let idx = search_from + rel;
         let at_line_start =
             idx == 0 || rest[..idx].ends_with(b"\r\n") || rest[..idx].ends_with(b"\n");
@@ -144,6 +198,53 @@ fn find_next_boundary(rest: &[u8], delimiter: &[u8]) -> Option<NextBoundary> {
         search_from = idx + 1;
     }
     None
+}
+
+fn split_header_params(input: &str) -> Vec<&str> {
+    let mut params = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_quotes {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+        } else if ch == ';' && !in_quotes {
+            params.push(&input[start..idx]);
+            start = idx + 1;
+        }
+    }
+    params.push(&input[start..]);
+    params
+}
+
+fn unquote_param_value(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut escaped = false;
+        for ch in inner.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 fn trim_trailing_line_break(bytes: &[u8]) -> &[u8] {
@@ -171,11 +272,11 @@ fn parse_part_headers(
         let hdr_name_lc = hdr_name.trim().to_ascii_lowercase();
         let hdr_val = hdr_val.trim();
         if hdr_name_lc == "content-disposition" {
-            for param in hdr_val.split(';') {
+            for param in split_header_params(hdr_val) {
                 let p = param.trim();
                 if let Some((k, v)) = p.split_once('=') {
                     let k_lc = k.trim().to_ascii_lowercase();
-                    let v_clean = v.trim().trim_matches('"').to_owned();
+                    let v_clean = unquote_param_value(v);
                     if k_lc == "name" {
                         name = Some(v_clean);
                     } else if k_lc == "filename" {
@@ -188,8 +289,9 @@ fn parse_part_headers(
         }
     }
 
-    let field_name =
-        name.ok_or_else(|| "Multipart part missing Content-Disposition name".to_owned())?;
+    let field_name = name
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "Multipart part missing Content-Disposition name".to_owned())?;
     Ok((field_name, filename, content_type))
 }
 
