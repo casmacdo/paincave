@@ -6,6 +6,8 @@ node_modules/
 dist/
 build/
 target/
+test-results/
+playwright-report/
 *.tsbuildinfo
 __pycache__/
 *.pyc

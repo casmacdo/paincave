@@ -78,7 +78,7 @@ export async function extractRouteFromRide(
   rideUuid: string,
 ): Promise<{ route: { id: string; name: string } }> {
   return apiPost(
-    `/api/rides/${encodeURIComponent(rideUuid)}/extract-route`,
+    `/api/routes/from-ride/${encodeURIComponent(rideUuid)}`,
   );
 }
 
