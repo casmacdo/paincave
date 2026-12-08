@@ -190,16 +190,18 @@ function parseWranglerJson(output: string): JsonRow[] {
       const parsed: unknown = JSON.parse(text.slice(index));
       if (Array.isArray(parsed)) {
         const flattened: JsonRow[] = [];
+        let sawResultSet = false;
         for (const item of parsed) {
           if (!isRecord(item)) continue;
           const results = item.results;
           if (Array.isArray(results)) {
+            sawResultSet = true;
             for (const row of results) {
               if (isRecord(row)) flattened.push(row);
             }
           }
         }
-        if (flattened.length > 0 || parsed.length === 0) return flattened;
+        if (sawResultSet || parsed.length === 0) return flattened;
         continue;
       }
       if (isRecord(parsed)) {
