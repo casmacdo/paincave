@@ -5,6 +5,8 @@ import type { CalendarWeekRange } from "./calendarGrid";
 
 export interface CalendarToolbarProps {
   range: CalendarWeekRange;
+  weeksCount?: 1 | 4;
+  onWeeksCountChange?: (count: 1 | 4) => void;
   onPrevious: () => void;
   onToday: () => void;
   onNext: () => void;
@@ -12,46 +14,68 @@ export interface CalendarToolbarProps {
 
 export function CalendarToolbar({
   range,
+  weeksCount = 4,
+  onWeeksCountChange,
   onPrevious,
   onToday,
   onNext,
 }: CalendarToolbarProps) {
   const { t } = useTranslation();
-  const language =
-    i18next.resolvedLanguage?.startsWith("en") ? "en" : "fr-CA";
+  const language = i18next.resolvedLanguage?.startsWith("en") ? "en" : "fr-CA";
 
   return (
     <section className="mb-4 flex flex-wrap items-center justify-between gap-3">
-      <div className="flex gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
+          className="btn-secondary min-h-9 px-3 text-sm"
           onClick={onPrevious}
         >
-          {t("calendar.navigation.previous")}
+          ← {t("calendar.navigation.previous")}
         </button>
         <button
           type="button"
-          className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
+          className="btn-secondary min-h-9 px-3 text-sm"
           onClick={onToday}
         >
           {t("calendar.navigation.today")}
         </button>
         <button
           type="button"
-          className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
+          className="btn-secondary min-h-9 px-3 text-sm"
           onClick={onNext}
         >
-          {t("calendar.navigation.next")}
+          {t("calendar.navigation.next")} →
         </button>
       </div>
-      <p className="text-sm text-[var(--pc-muted)]">
-        {t("calendar.navigation.range", {
-          start: range.start,
-          end: range.end,
-          lng: language,
-        })}
-      </p>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <p className="text-sm font-medium text-[var(--pc-muted)]">
+          {t("calendar.navigation.range", {
+            start: range.start,
+            end: range.end,
+            lng: language,
+          })}
+        </p>
+        {onWeeksCountChange ? (
+          <div className="pc-segmented" role="group" aria-label={t("calendar.navigation.view_mode")}>
+            <button
+              type="button"
+              className={weeksCount === 1 ? "active" : ""}
+              onClick={() => onWeeksCountChange(1)}
+            >
+              {t("calendar.navigation.one_week")}
+            </button>
+            <button
+              type="button"
+              className={weeksCount === 4 ? "active" : ""}
+              onClick={() => onWeeksCountChange(4)}
+            >
+              {t("calendar.navigation.four_weeks")}
+            </button>
+          </div>
+        ) : null}
+      </div>
     </section>
   );
 }

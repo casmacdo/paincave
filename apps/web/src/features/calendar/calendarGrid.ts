@@ -75,6 +75,31 @@ export function getCalendarWeekRange(
   };
 }
 
+export function getMultiWeekDates(
+  anchor: Date | string = new Date(),
+  weekCount = 4,
+): string[][] {
+  const start = startOfLocalWeek(anchor);
+  return Array.from({ length: weekCount }, (_, weekIdx) =>
+    Array.from({ length: 7 }, (_, dayIdx) =>
+      toLocalIso(addLocalDays(start, weekIdx * 7 + dayIdx)),
+    ),
+  );
+}
+
+export function getCalendarMultiWeekRange(
+  anchor: Date | string = new Date(),
+  weekCount = 4,
+): CalendarWeekRange {
+  const weeks = getMultiWeekDates(anchor, weekCount);
+  const firstWeek = weeks[0];
+  const lastWeek = weeks[weeks.length - 1];
+  return {
+    start: firstWeek?.[0] ?? toLocalIso(new Date()),
+    end: lastWeek?.[6] ?? toLocalIso(new Date()),
+  };
+}
+
 export function addIsoDays(iso: string, count: number): string {
   const date = parseLocalIso(iso);
   if (!date) return iso;

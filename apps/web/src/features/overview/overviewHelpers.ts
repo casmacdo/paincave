@@ -1,5 +1,6 @@
 import type {
   ActivityRecord,
+  BiometricsDay,
   ComingUpSession,
   PmcSummary,
   ReadinessSummary,
@@ -37,11 +38,31 @@ function pmcFromRecord(record: Record<string, unknown>): PmcSummary {
   };
 }
 
+function biometricsDayFromRecord(
+  record: Record<string, unknown>,
+): BiometricsDay | null {
+  const day = optionalString(record, "day");
+  if (!day) return null;
+  return {
+    day,
+    hrv_rmssd_ms: optionalNumber(record, "hrv_rmssd_ms"),
+    resting_hr: optionalNumber(record, "resting_hr"),
+    sleep_hours: optionalNumber(record, "sleep_hours"),
+    sleep_score: optionalNumber(record, "sleep_score"),
+    body_battery_high: optionalNumber(record, "body_battery_high"),
+    body_battery_low: optionalNumber(record, "body_battery_low"),
+    stress_avg: optionalNumber(record, "stress_avg"),
+    notes: optionalString(record, "notes"),
+  };
+}
+
 function readinessFromRecord(
   record: Record<string, unknown>,
 ): ReadinessSummary {
   return {
-    latest: record.latest ?? null,
+    latest: isRecord(record.latest)
+      ? biometricsDayFromRecord(record.latest)
+      : null,
     biometrics_days_available: optionalNumber(
       record,
       "biometrics_days_available",
@@ -108,6 +129,18 @@ export function normalizeReadiness(
     return readinessFromRecord(value.summary);
   }
   return readinessFromRecord(value);
+}
+
+export function normalizeBiometricsDays(value: unknown): BiometricsDay[] {
+  if (!isRecord(value) || !Array.isArray(value.biometrics)) return [];
+  const rows: BiometricsDay[] = [];
+  for (const item of value.biometrics) {
+    if (isRecord(item)) {
+      const parsed = biometricsDayFromRecord(item);
+      if (parsed) rows.push(parsed);
+    }
+  }
+  return rows.sort((a, b) => a.day.localeCompare(b.day));
 }
 
 export function normalizeThreshold(

@@ -80,7 +80,19 @@
       "all_categories": "All categories",
       "recent": "Most recent",
       "name": "Name",
-      "duration": "Duration"
+      "duration": "Duration",
+      "intensity": "Intensity",
+      "all_durations": "All durations",
+      "duration_short": "≤ 45 min",
+      "duration_medium": "45 – 75 min",
+      "duration_long": "> 75 min",
+      "all_intensities": "All intensities",
+      "intensity_easy": "Easy (Z1–Z2)",
+      "intensity_moderate": "Moderate (Tempo / Sweet Spot)",
+      "intensity_hard": "Hard (Threshold / VO2 / Sprint)",
+      "count": "{{count}} workouts",
+      "count_filtered": "{{shown}} of {{total}} workouts",
+      "reset": "Reset filters"
     },
     "sports": {
       "all": "All",
@@ -119,7 +131,12 @@
       "archive": "Archive",
       "edit": "Edit",
       "save": "Save changes",
+      "save_copy": "Save as copy",
       "cancel": "Cancel",
+      "schedule": "Schedule",
+      "confirm_schedule": "Confirm date",
+      "inspect": "Inspect",
+      "hide_steps": "Hide steps",
       "export_fit": "Download FIT",
       "export_zwo": "Download ZWO",
       "export_erg": "Download ERG",
@@ -199,7 +216,8 @@
       "label": "Label",
       "apply": "Apply",
       "close": "Close",
-      "free_ride": "Free Ride"
+      "free_ride": "Free Ride",
+      "steps_list": "Workout steps"
     },
     "validation": {
       "name_required": "A workout name is required.",
@@ -388,16 +406,36 @@
     }
   },
   "calendar": {
+    "completed": "Completed",
+    "planned": "Planned",
     "navigation": {
       "previous": "Previous week",
       "today": "Today",
       "next": "Next week",
-      "range": "{{start}} to {{end}}"
+      "range": "{{start}} to {{end}}",
+      "view_mode": "Calendar view",
+      "one_week": "1 wk",
+      "four_weeks": "4 wks"
+    },
+    "week_summary": {
+      "completed": "Completed: {{count}} ({{tss}} TSS)",
+      "planned": "Planned: {{count}} ({{tss}} TSS)"
     },
     "dock": {
-      "title": "Calendar dock",
+      "title": "Workout library",
       "no_workouts": "No workouts available",
-      "load_trainer": "Load on Trainer"
+      "load_trainer": "Load on Trainer",
+      "tab_library": "Library",
+      "expand": "Show",
+      "collapse": "Collapse"
+    },
+    "sheet": {
+      "rationale": "Coach rationale",
+      "reschedule_date": "Move to another date",
+      "move": "Move",
+      "skip": "Mark skipped",
+      "unskip": "Restore planned",
+      "confirm_delete": "Confirm delete"
     },
     "day": {
       "empty": "No sessions",
@@ -414,6 +452,7 @@
       "moved": "Session moved.",
       "copied": "Session copied.",
       "swapped": "Sessions swapped.",
+      "updated": "Session updated.",
       "deleted": "Session deleted.",
       "load_failed": "The calendar could not be loaded.",
       "workouts_failed": "The workouts could not be loaded.",
@@ -422,12 +461,34 @@
     }
   },
   "overview": {
+    "hero": {
+      "title": "Current session",
+      "today_session": "Today's session",
+      "next_session": "Next session",
+      "open_day": "Open day",
+      "no_session_title": "No session scheduled",
+      "no_session_body": "Start a free ride on the trainer or pick a workout from your library.",
+      "train_now": "Train now",
+      "browse_workouts": "Browse workouts"
+    },
+    "actions": {
+      "take_hrv": "Take HRV",
+      "hrv_hint_value": "7d avg: {{hrv}} ms · Polar H10",
+      "hrv_hint_empty": "Morning reading with your Polar H10.",
+      "open_calendar": "Open calendar",
+      "calendar_hint_count": "{{count}} sessions planned this week",
+      "calendar_hint_empty": "Plan your upcoming sessions."
+    },
     "readiness": {
       "title": "Readiness",
       "hrv": "HRV RMSSD",
       "resting_hr": "Resting HR",
       "sleep": "Sleep",
-      "body_battery": "Body Battery"
+      "body_battery": "Body Battery",
+      "hrv_trend_label": "14-day HRV trend",
+      "hrv_14d_hint": "Last 14 days HRV · Hover to inspect",
+      "baseline_short": "baseline",
+      "empty_hint": "No recent HRV readings."
     },
     "pmc": {
       "title": "Training load",
@@ -444,12 +505,18 @@
     "recent": {
       "title": "Recent activities",
       "empty": "No recent activities.",
-      "activity": "Activity"
+      "activity": "Activity",
+      "view_all": "View all"
     },
     "coming_up": {
-      "title": "Coming up",
+      "title": "This week",
       "empty": "No upcoming sessions.",
-      "session": "Session"
+      "session": "Session",
+      "week_strip": "Week overview",
+      "load_trainer": "Trainer"
+    },
+    "footer": {
+      "destinations": "More destinations"
     },
     "units": {
       "kilometers": "km"

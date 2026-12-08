@@ -1,7 +1,13 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useOptionalSharedBridge } from "../../bridge/BridgeContext";
+import { ActivityDetailModal } from "../../components/ActivityDetailModal";
+import { SafeLink } from "../../components/SafeLink";
+import { useAthlete } from "../../context/AthleteContext";
+import { apiClient } from "../../lib/api";
 import { localTodayIso } from "../../lib/dates";
+import i18next from "../../lib/i18n";
 import { addIsoDays } from "../calendar/calendarGrid";
 import {
   getComingUpSessions,
@@ -10,6 +16,7 @@ import {
   getRecentActivities,
   getThresholdOverview,
   type ActivityRecord,
+  type BiometricsDay,
   type ComingUpSession,
   type FitnessOverview,
   type PmcSummary,
@@ -20,6 +27,7 @@ import {
 } from "./overviewApi";
 import {
   comingUpSessions,
+  normalizeBiometricsDays,
   normalizePmc,
   normalizeReadiness,
   normalizeThreshold,
@@ -85,6 +93,24 @@ export interface OverviewPageProps {
   onLoadAll?: () => Promise<OverviewLoadBundle>;
 }
 
+function formatTodayKicker(): string {
+  const today = localTodayIso();
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(today);
+  if (!parts) return today;
+  const date = new Date(
+    Number(parts[1]),
+    Number(parts[2]) - 1,
+    Number(parts[3]),
+    12,
+  );
+  const locale = i18next.resolvedLanguage?.startsWith("en") ? "en" : "fr-CA";
+  return new Intl.DateTimeFormat(locale, {
+    weekday: "long",
+    month: "long",
+    day: "numeric",
+  }).format(date);
+}
+
 export function OverviewPage({
   initialFitness,
   initialOverview,
@@ -125,6 +151,9 @@ export function OverviewPage({
   onLoadAll,
 }: OverviewPageProps) {
   const { t } = useTranslation();
+  const bridge = useOptionalSharedBridge();
+  const athlete = useAthlete();
+
   const fitnessInitial =
     initialFitness ??
     initialOverview ??
@@ -155,6 +184,7 @@ export function OverviewPage({
     initialSessions ??
     calendarSessions;
   const thresholdsInitial = initialThresholds ?? thresholds;
+
   const [pmc, setPmc] = useState<PmcSummary | null>(
     normalizePmc(fitnessInitial),
   );
@@ -162,6 +192,9 @@ export function OverviewPage({
     useState<ReadinessSummary | null>(
       normalizeReadiness(readinessInitial),
     );
+  const [biometricsDays, setBiometricsDays] = useState<BiometricsDay[]>(
+    normalizeBiometricsDays(readinessInitial),
+  );
   const [activitiesState, setActivitiesState] =
     useState<ActivityRecord[]>(activitiesInitial ? [...activitiesInitial] : []);
   const [comingUpState, setComingUpState] =
@@ -170,8 +203,23 @@ export function OverviewPage({
     useState<ThresholdRecord | null>(
       normalizeThreshold(thresholdsInitial),
     );
+  const [selectedRideUuid, setSelectedRideUuid] = useState<string | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
 
   const bundleLoader = onLoad ?? onLoadAll;
+
+  const reloadRecent = useCallback(() => {
+    if (activitiesInitial !== undefined || bundleLoader) return;
+    const loader = onLoadActivities ?? onLoadRecentActivities;
+    void (loader ? loader(5) : getRecentActivities(5))
+      .then((value) => setActivitiesState([...value]))
+      .catch(() => undefined);
+  }, [
+    activitiesInitial,
+    bundleLoader,
+    onLoadActivities,
+    onLoadRecentActivities,
+  ]);
 
   useEffect(() => {
     if (!bundleLoader) return;
@@ -184,6 +232,7 @@ export function OverviewPage({
         const readinessValue = bundle.readiness ?? bundle.biometrics;
         if (readinessValue !== undefined) {
           setReadinessState(normalizeReadiness(readinessValue));
+          setBiometricsDays(normalizeBiometricsDays(readinessValue));
         }
         const activityValue =
           bundle.activities ?? bundle.recentActivities;
@@ -223,9 +272,12 @@ export function OverviewPage({
     if (readinessInitial !== undefined || bundleLoader) return;
     let mounted = true;
     const loader = onLoadReadiness ?? onLoadBiometrics;
-    void (loader ? loader(7) : getReadinessOverview(7))
+    void (loader ? loader(30) : getReadinessOverview(30))
       .then((value) => {
-        if (mounted) setReadinessState(normalizeReadiness(value));
+        if (mounted) {
+          setReadinessState(normalizeReadiness(value));
+          setBiometricsDays(normalizeBiometricsDays(value));
+        }
       })
       .catch(() => undefined);
     return () => {
@@ -294,26 +346,128 @@ export function OverviewPage({
     };
   }, [thresholdsInitial, bundleLoader, onLoadThresholds]);
 
+  const effectiveThreshold: ThresholdRecord | null = threshold ??
+    (athlete.latestThreshold
+      ? {
+          ftp_watts: athlete.latestThreshold.ftp_watts,
+          lthr_bpm: athlete.latestThreshold.lthr_bpm,
+          hrmax_bpm: athlete.latestThreshold.hrmax_bpm,
+        }
+      : null);
+
+  const handleLaunchWorkout = (session: ComingUpSession) => {
+    if (!session.workout_id || !bridge) return;
+    void bridge.launchWorkoutOnTrainer(session.workout_id, {
+      plannedSessionId: session.id,
+      workoutName: session.workout_name ?? undefined,
+    });
+  };
+
+  const handleSignOut = async () => {
+    setSigningOut(true);
+    try {
+      await apiClient.logout();
+      window.location.reload();
+    } catch {
+      setSigningOut(false);
+    }
+  };
+
   return (
     <main className="destination" data-testid="overview-page">
-      <header className="destination-header">
-        <p className="eyebrow">{t("app.name")}</p>
-        <h1>{t("pages.overview.title")}</h1>
-        <p>{t("pages.overview.subtitle")}</p>
+      <header className="mb-5 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <p className="text-xs font-medium capitalize text-[var(--pc-muted)]">
+            {formatTodayKicker()}
+          </p>
+          <h1 className="mt-0.5 text-2xl font-semibold tracking-tight text-[var(--pc-text)]">
+            {t("pages.overview.title")}
+          </h1>
+        </div>
+        <p className="text-sm text-[var(--pc-muted)]">
+          {t("pages.overview.subtitle")}
+        </p>
       </header>
+
       <OverviewCards
         pmc={pmc}
         readiness={readinessState}
+        biometrics={biometricsDays}
         activities={activitiesState}
         comingUp={comingUpSessions(comingUpState)}
-        threshold={threshold}
+        threshold={effectiveThreshold}
+        units={athlete.units}
+        indoorTrainerEnabled={athlete.indoorTrainerEnabled}
+        onOpenActivity={(rideUuid) => setSelectedRideUuid(rideUuid)}
+        onLaunchWorkout={bridge ? handleLaunchWorkout : undefined}
       />
+
+      {/* Discreet Trunk Footer (Style Guide §3: Settings & Account near Overview surface) */}
+      <footer
+        className="mt-6 flex flex-wrap items-center justify-between gap-3 border-t border-[var(--pc-border)] pt-4 text-xs text-[var(--pc-muted)]"
+        data-testid="overview-footer"
+      >
+        <nav className="flex flex-wrap items-center gap-4" aria-label={t("overview.footer.destinations")}>
+          <SafeLink
+            to="/workouts"
+            className="text-[var(--pc-text-secondary)] no-underline hover:text-[var(--pc-text)] hover:underline"
+          >
+            {t("nav.workouts")}
+          </SafeLink>
+          {athlete.indoorTrainerEnabled ? (
+            <SafeLink
+              to="/trainer/routes"
+              className="text-[var(--pc-text-secondary)] no-underline hover:text-[var(--pc-text)] hover:underline"
+            >
+              {t("nav.routes")}
+            </SafeLink>
+          ) : null}
+          <SafeLink
+            to="/trends"
+            className="text-[var(--pc-text-secondary)] no-underline hover:text-[var(--pc-text)] hover:underline"
+          >
+            {t("nav.trends")}
+          </SafeLink>
+          <SafeLink
+            to="/settings"
+            className="text-[var(--pc-text-secondary)] no-underline hover:text-[var(--pc-text)] hover:underline"
+            data-testid="overview-settings-link"
+          >
+            {t("nav.settings")}
+          </SafeLink>
+        </nav>
+
+        <button
+          type="button"
+          className="text-xs font-medium text-[var(--pc-muted)] hover:text-[var(--pc-rust)]"
+          onClick={() => void handleSignOut()}
+          disabled={signingOut}
+          data-testid="overview-sign-out"
+        >
+          {t("auth.sign_out")}
+        </button>
+      </footer>
+
+      {selectedRideUuid ? (
+        <ActivityDetailModal
+          rideUuid={selectedRideUuid}
+          open={true}
+          units={athlete.units}
+          onClose={() => setSelectedRideUuid(null)}
+          onChanged={() => reloadRecent()}
+          onDeleted={() => {
+            setSelectedRideUuid(null);
+            reloadRecent();
+          }}
+        />
+      ) : null}
     </main>
   );
 }
 
 export {
   comingUpSessions,
+  normalizeBiometricsDays,
   normalizePmc,
   normalizeReadiness,
   normalizeThreshold,

@@ -80,7 +80,19 @@
       "all_categories": "Toutes les catégories",
       "recent": "Plus récentes",
       "name": "Nom",
-      "duration": "Durée"
+      "duration": "Durée",
+      "intensity": "Intensité",
+      "all_durations": "Toutes les durées",
+      "duration_short": "≤ 45 min",
+      "duration_medium": "45 – 75 min",
+      "duration_long": "> 75 min",
+      "all_intensities": "Toutes les intensités",
+      "intensity_easy": "Facile (Z1–Z2)",
+      "intensity_moderate": "Modérée (Tempo / Seuil doux)",
+      "intensity_hard": "Intense (Seuil / VO2 / Sprint)",
+      "count": "{{count}} séances",
+      "count_filtered": "{{shown}} sur {{total}} séances",
+      "reset": "Réinitialiser"
     },
     "sports": {
       "all": "Tous",
@@ -119,7 +131,12 @@
       "archive": "Archiver",
       "edit": "Modifier",
       "save": "Enregistrer les modifications",
+      "save_copy": "Enregistrer comme copie",
       "cancel": "Annuler",
+      "schedule": "Planifier",
+      "confirm_schedule": "Confirmer la date",
+      "inspect": "Inspecter",
+      "hide_steps": "Masquer les étapes",
       "export_fit": "Télécharger FIT",
       "export_zwo": "Télécharger ZWO",
       "export_erg": "Télécharger ERG",
@@ -199,7 +216,8 @@
       "label": "Étiquette",
       "apply": "Appliquer",
       "close": "Fermer",
-      "free_ride": "Rouler librement"
+      "free_ride": "Rouler librement",
+      "steps_list": "Étapes de la séance"
     },
     "validation": {
       "name_required": "Le nom de la séance est requis.",
@@ -388,16 +406,36 @@
     }
   },
   "calendar": {
+    "completed": "Terminée",
+    "planned": "Planifiée",
     "navigation": {
       "previous": "Semaine précédente",
       "today": "Aujourd'hui",
       "next": "Semaine suivante",
-      "range": "{{start}} au {{end}}"
+      "range": "{{start}} au {{end}}",
+      "view_mode": "Affichage du calendrier",
+      "one_week": "1 sem.",
+      "four_weeks": "4 sem."
+    },
+    "week_summary": {
+      "completed": "Terminées : {{count}} ({{tss}} TSS)",
+      "planned": "Planifiées : {{count}} ({{tss}} TSS)"
     },
     "dock": {
-      "title": "Dock du calendrier",
+      "title": "Bibliothèque de séances",
       "no_workouts": "Aucune séance disponible",
-      "load_trainer": "Charger sur l'entraîneur"
+      "load_trainer": "Charger sur l'entraîneur",
+      "tab_library": "Bibliothèque",
+      "expand": "Afficher",
+      "collapse": "Réduire"
+    },
+    "sheet": {
+      "rationale": "Note de l'entraîneur",
+      "reschedule_date": "Déplacer à une autre date",
+      "move": "Déplacer",
+      "skip": "Marquer sautée",
+      "unskip": "Remettre planifiée",
+      "confirm_delete": "Confirmer la suppression"
     },
     "day": {
       "empty": "Aucune séance",
@@ -414,6 +452,7 @@
       "moved": "Séance déplacée.",
       "copied": "Séance copiée.",
       "swapped": "Séances échangées.",
+      "updated": "Séance mise à jour.",
       "deleted": "Séance supprimée.",
       "load_failed": "Impossible de charger le calendrier.",
       "workouts_failed": "Impossible de charger les séances.",
@@ -422,12 +461,34 @@
     }
   },
   "overview": {
+    "hero": {
+      "title": "Séance en cours",
+      "today_session": "Séance du jour",
+      "next_session": "Prochaine séance",
+      "open_day": "Journée libre",
+      "no_session_title": "Aucune séance planifiée",
+      "no_session_body": "Lancez une sortie libre sur l'entraîneur ou choisissez une séance dans votre bibliothèque.",
+      "train_now": "S'entraîner maintenant",
+      "browse_workouts": "Voir les séances"
+    },
+    "actions": {
+      "take_hrv": "Prendre la VFC",
+      "hrv_hint_value": "Moyenne 7 j : {{hrv}} ms · Polar H10",
+      "hrv_hint_empty": "Mesure matinale avec votre Polar H10.",
+      "open_calendar": "Ouvrir le calendrier",
+      "calendar_hint_count": "{{count}} séances prévues cette semaine",
+      "calendar_hint_empty": "Planifiez vos prochaines séances."
+    },
     "readiness": {
       "title": "État de préparation",
       "hrv": "HRV RMSSD",
       "resting_hr": "FC au repos",
       "sleep": "Sommeil",
-      "body_battery": "Batterie corporelle"
+      "body_battery": "Batterie corporelle",
+      "hrv_trend_label": "Tendance VFC sur 14 jours",
+      "hrv_14d_hint": "VFC des 14 derniers jours · Survolez pour inspecter",
+      "baseline_short": "base",
+      "empty_hint": "Aucune mesure de VFC récente."
     },
     "pmc": {
       "title": "Charge d'entraînement",
@@ -444,12 +505,18 @@
     "recent": {
       "title": "Activités récentes",
       "empty": "Aucune activité récente.",
-      "activity": "Activité"
+      "activity": "Activité",
+      "view_all": "Tout voir"
     },
     "coming_up": {
-      "title": "À venir",
+      "title": "Cette semaine",
       "empty": "Aucune séance à venir.",
-      "session": "Séance"
+      "session": "Séance",
+      "week_strip": "Aperçu de la semaine",
+      "load_trainer": "Entraîneur"
+    },
+    "footer": {
+      "destinations": "Autres destinations"
     },
     "units": {
       "kilometers": "km"

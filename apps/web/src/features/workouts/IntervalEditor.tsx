@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import {
@@ -90,17 +90,17 @@ export function IntervalEditor({
 }: IntervalEditorProps) {
   const { t } = useTranslation();
   const resolvedPath = path ?? { topIndex: 0 };
+  const pathKey = intervalPathKey(resolvedPath);
   const resolvedStep = spec
     ? getIntervalAtomicStep(spec, resolvedPath)
     : step ?? null;
   const initialDraft = useMemo(
     () =>
-      resolvedStep
-        ? draftFromAtomicStep(resolvedStep, ftpWatts)
-        : null,
+      resolvedStep ? draftFromAtomicStep(resolvedStep, ftpWatts) : null,
     [ftpWatts, resolvedStep],
   );
-  const [fields, setFields] = useState<IntervalEditorFields>(
+
+  const [fields, setFields] = useState<IntervalEditorFields>(() =>
     initialDraft
       ? toFields(initialDraft)
       : toFields({
@@ -117,14 +117,20 @@ export function IntervalEditor({
         }),
   );
   const [errorKey, setErrorKey] = useState<ValidationKey | null>(null);
+  const lastPathKeyRef = useRef(pathKey);
 
+  // Sync local draft ONLY when selecting a different step path (never on keystroke re-renders).
   useEffect(() => {
-    if (initialDraft) setFields(toFields(initialDraft));
-  }, [initialDraft, intervalPathKey(resolvedPath)]);
+    if (lastPathKeyRef.current !== pathKey) {
+      lastPathKeyRef.current = pathKey;
+      if (initialDraft) {
+        setFields(toFields(initialDraft));
+        setErrorKey(null);
+      }
+    }
+  }, [pathKey, initialDraft]);
 
-  const applyFields = (
-    nextFields: IntervalEditorFields,
-  ): boolean => {
+  const applyFields = (nextFields: IntervalEditorFields): boolean => {
     const draft = toDraft(nextFields);
     onDraftChange?.(draft);
     if (spec) {
@@ -184,22 +190,20 @@ export function IntervalEditor({
     );
   }
 
-  const pathKey = intervalPathKey(resolvedPath);
   return (
     <aside
-      key={pathKey}
       className="rounded-2xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-4"
       data-testid="interval-editor"
       data-step-key={pathKey}
     >
-      <div className="mb-4 flex items-center justify-between gap-3">
-        <h3 className="text-base font-semibold">
+      <div className="mb-3 flex items-center justify-between gap-3">
+        <h3 className="text-sm font-semibold text-[var(--pc-text)]">
           {t("workouts.editor.title")}
         </h3>
         {onClose ? (
           <button
             type="button"
-            className="min-h-10 rounded-xl border border-[var(--pc-border)] px-3"
+            className="btn-secondary min-h-9 px-3 text-xs"
             onClick={onClose}
           >
             {t("workouts.editor.close")}
@@ -208,19 +212,16 @@ export function IntervalEditor({
       </div>
       <div className="grid gap-3 md:grid-cols-2">
         <label className="grid gap-1 text-sm">
-          <span className="text-[var(--pc-muted)]">
+          <span className="text-xs text-[var(--pc-muted)]">
             {t("workouts.editor.duration")}
           </span>
           <input
-            key={`duration-${pathKey}`}
             type="number"
             min={5}
             max={14400}
             value={fields.duration}
-            onChange={(event) =>
-              updateField("duration", event.target.value)
-            }
-            className="min-h-11 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
+            onChange={(event) => updateField("duration", event.target.value)}
+            className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
           />
         </label>
         <IntervalTargetFields
@@ -230,7 +231,7 @@ export function IntervalEditor({
           onChange={updateField}
         />
         <label className="grid gap-1 text-sm">
-          <span className="text-[var(--pc-muted)]">
+          <span className="text-xs text-[var(--pc-muted)]">
             {t("workouts.editor.cadence")}
           </span>
           <input
@@ -238,23 +239,19 @@ export function IntervalEditor({
             min={40}
             max={140}
             value={fields.cadence}
-            onChange={(event) =>
-              updateField("cadence", event.target.value)
-            }
-            className="min-h-11 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
+            onChange={(event) => updateField("cadence", event.target.value)}
+            className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
           />
         </label>
         <label className="grid gap-1 text-sm md:col-span-2">
-          <span className="text-[var(--pc-muted)]">
+          <span className="text-xs text-[var(--pc-muted)]">
             {t("workouts.editor.label")}
           </span>
           <input
             type="text"
             value={fields.label}
-            onChange={(event) =>
-              updateField("label", event.target.value)
-            }
-            className="min-h-11 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
+            onChange={(event) => updateField("label", event.target.value)}
+            className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3"
           />
         </label>
       </div>
@@ -265,7 +262,7 @@ export function IntervalEditor({
       ) : null}
       <button
         type="button"
-        className="mt-4 min-h-11 rounded-xl bg-[var(--pc-green)] px-4 text-white"
+        className="btn-primary mt-4 min-h-10"
         onClick={() => applyFields(fields)}
       >
         {t("workouts.editor.apply")}

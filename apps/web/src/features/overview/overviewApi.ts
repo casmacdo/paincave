@@ -20,8 +20,20 @@ export interface FitnessOverview {
   cp_estimate_42d?: unknown;
 }
 
+export interface BiometricsDay {
+  day: string;
+  hrv_rmssd_ms?: number | null;
+  resting_hr?: number | null;
+  sleep_hours?: number | null;
+  sleep_score?: number | null;
+  body_battery_high?: number | null;
+  body_battery_low?: number | null;
+  stress_avg?: number | null;
+  notes?: string | null;
+}
+
 export interface ReadinessSummary {
-  latest?: unknown | null;
+  latest?: BiometricsDay | null;
   biometrics_days_available?: number | null;
   hrv_7d_n?: number | null;
   hrv_baseline_n?: number | null;
@@ -41,7 +53,7 @@ export interface ReadinessSummary {
 
 export interface ReadinessData {
   summary?: ReadinessSummary | null;
-  biometrics?: unknown[];
+  biometrics?: BiometricsDay[];
   days?: number | null;
 }
 
@@ -104,7 +116,7 @@ export async function getFitnessOverview(
 }
 
 export async function getReadinessOverview(
-  days = 7,
+  days = 30,
 ): Promise<ReadinessData> {
   return apiFetch<ReadinessData>(
     `/api/fitness/biometrics?days=${encodeURIComponent(String(days))}`,

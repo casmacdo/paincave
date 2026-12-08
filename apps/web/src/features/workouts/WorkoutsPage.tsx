@@ -1,10 +1,18 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { useOptionalSharedBridge } from "../../bridge/BridgeContext";
+import { PageHeader } from "../../components/PageHeader";
+import { useAthlete } from "../../context/AthleteContext";
 import i18next from "../../lib/i18n";
+import { scheduleCalendarSession } from "../calendar/calendarApi";
 import { QuickWorkoutBuilder } from "./QuickWorkoutBuilder";
 import { WorkoutCard } from "./WorkoutCard";
-import { WorkoutFilterBar } from "./WorkoutFilterBar";
+import {
+  WorkoutFilterBar,
+  type DurationFilter,
+  type IntensityFilter,
+} from "./WorkoutFilterBar";
 import {
   archiveWorkout,
   createWorkout,
@@ -55,26 +63,63 @@ function language(): "fr-CA" | "en" {
   return i18next.resolvedLanguage?.startsWith("en") ? "en" : "fr-CA";
 }
 
+function matchesDuration(durationS: number, filter: DurationFilter): boolean {
+  if (filter === "all") return true;
+  const mins = durationS / 60;
+  if (filter === "short") return mins <= 45;
+  if (filter === "medium") return mins > 45 && mins <= 75;
+  return mins > 75;
+}
+
+function matchesIntensity(
+  category: string,
+  filter: IntensityFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "easy") {
+    return category === "recovery" || category === "endurance" || category === "easy";
+  }
+  if (filter === "moderate") {
+    return category === "tempo" || category === "sweet_spot" || category === "full_body";
+  }
+  return (
+    category === "threshold" ||
+    category === "vo2max" ||
+    category === "anaerobic" ||
+    category === "sprint" ||
+    category === "test" ||
+    category === "intervals"
+  );
+}
+
 export function WorkoutsPage({
   initialWorkouts,
   onLoad,
   onCreate,
   onUpdate,
   onArchive,
-  ftpWatts = 250,
+  ftpWatts,
 }: WorkoutsPageProps) {
   const { t } = useTranslation();
+  const bridge = useOptionalSharedBridge();
+  const athlete = useAthlete();
+  const resolvedFtp = ftpWatts ?? athlete.ftpWatts;
+
   const [workouts, setWorkouts] = useState<WorkoutRecord[]>(
     initialWorkouts ?? [],
   );
   const [query, setQuery] = useState("");
   const [sportFilter, setSportFilter] = useState("all");
   const [categoryFilter, setCategoryFilter] = useState("all");
+  const [durationFilter, setDurationFilter] = useState<DurationFilter>("all");
+  const [intensityFilter, setIntensityFilter] =
+    useState<IntensityFilter>("all");
   const [sortBy, setSortBy] = useState("recent");
   const [builderOpen, setBuilderOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [editingSpec, setEditingSpec] =
-    useState<CyclingWorkoutSpec | null>(null);
+  const [editingSpec, setEditingSpec] = useState<CyclingWorkoutSpec | null>(
+    null,
+  );
   const [editingName, setEditingName] = useState("");
   const [editingDescription, setEditingDescription] = useState("");
   const [editingCategory, setEditingCategory] =
@@ -112,9 +157,7 @@ export function WorkoutsPage({
   const update = onUpdate ?? updateWorkout;
   const remove = onArchive ?? archiveWorkout;
 
-  const createFromTemplate = async (
-    spec: QuickWorkoutSpec,
-  ): Promise<void> => {
+  const createFromTemplate = async (spec: QuickWorkoutSpec): Promise<void> => {
     setErrorKey(null);
     try {
       const created = await create(spec);
@@ -148,18 +191,14 @@ export function WorkoutsPage({
       );
       setStatusKey("workouts.status.duplicated");
     } catch {
-      setWorkouts((current) =>
-        current.filter((item) => item.id !== tempId),
-      );
+      setWorkouts((current) => current.filter((item) => item.id !== tempId));
       setErrorKey("workouts.status.duplicate_failed");
     }
   };
 
   const archive = async (record: WorkoutRecord) => {
     const index = workouts.findIndex((item) => item.id === record.id);
-    setWorkouts((current) =>
-      current.filter((item) => item.id !== record.id),
-    );
+    setWorkouts((current) => current.filter((item) => item.id !== record.id));
     setErrorKey(null);
     try {
       await remove(record.id);
@@ -186,11 +225,14 @@ export function WorkoutsPage({
     setEditingCategory(record.category as CyclingCategory);
   };
 
-  const saveEdit = async () => {
+  const saveEdit = async (asCopy = false) => {
     if (!editingId || !editingSpec) return;
+    const targetName = asCopy
+      ? t("workouts.status.copy_name", { name: editingName })
+      : editingName;
     const nextSpec: CyclingWorkoutSpec = {
       ...editingSpec,
-      name: editingName,
+      name: targetName,
       description: editingDescription,
       category: editingCategory,
     };
@@ -199,6 +241,20 @@ export function WorkoutsPage({
       setErrorKey(validation[0] ?? "workouts.validation.import_format");
       return;
     }
+    setErrorKey(null);
+    if (asCopy) {
+      try {
+        const created = await create(nextSpec);
+        setWorkouts((current) => [created, ...current]);
+        setStatusKey("workouts.status.duplicated");
+        setEditingId(null);
+        setEditingSpec(null);
+      } catch {
+        setErrorKey("workouts.status.save_failed");
+      }
+      return;
+    }
+
     const previous = workouts.find((item) => item.id === editingId);
     if (!previous) return;
     setWorkouts((current) =>
@@ -214,7 +270,6 @@ export function WorkoutsPage({
           : item,
       ),
     );
-    setErrorKey(null);
     try {
       const updated = await update(editingId, nextSpec);
       setWorkouts((current) =>
@@ -231,6 +286,22 @@ export function WorkoutsPage({
     }
   };
 
+  const handleSchedule = async (
+    record: WorkoutRecord,
+    scheduledDate: string,
+  ) => {
+    setErrorKey(null);
+    try {
+      await scheduleCalendarSession({
+        workout_id: record.id,
+        scheduled_date: scheduledDate,
+      });
+      setStatusKey("calendar.status.scheduled");
+    } catch {
+      setErrorKey("calendar.status.update_failed");
+    }
+  };
+
   const importFile = async (file: File) => {
     setErrorKey(null);
     setStatusKey(null);
@@ -238,7 +309,7 @@ export function WorkoutsPage({
       const spec = parseWorkoutImport(
         file.name,
         await file.text(),
-        ftpWatts,
+        resolvedFtp,
         language(),
       );
       const created = await create(spec);
@@ -269,15 +340,23 @@ export function WorkoutsPage({
     }
   };
 
+  const resetFilters = () => {
+    setQuery("");
+    setSportFilter("all");
+    setCategoryFilter("all");
+    setDurationFilter("all");
+    setIntensityFilter("all");
+  };
+
   const filtered = workouts
     .filter((record) =>
       sportFilter === "all" ? true : record.sport === sportFilter,
     )
     .filter((record) =>
-      categoryFilter === "all"
-        ? true
-        : record.category === categoryFilter,
+      categoryFilter === "all" ? true : record.category === categoryFilter,
     )
+    .filter((record) => matchesDuration(record.duration_s, durationFilter))
+    .filter((record) => matchesIntensity(record.category, intensityFilter))
     .filter((record) => {
       const needle = query.trim().toLowerCase();
       return (
@@ -297,53 +376,66 @@ export function WorkoutsPage({
 
   return (
     <main className="destination" data-testid="workouts-page">
-      <header className="destination-header">
-        <p className="eyebrow">{t("app.name")}</p>
-        <h1>{t("pages.workouts.title")}</h1>
-        <p>{t("pages.workouts.subtitle")}</p>
-      </header>
-      <div className="mb-4 flex flex-wrap gap-2">
-        <button
-          type="button"
-          onClick={() => setBuilderOpen((open) => !open)}
-          aria-expanded={builderOpen}
-          className="min-h-11 rounded-xl bg-[var(--pc-green)] px-4 text-white"
-        >
-          {t("workouts.actions.quick_templates")}
-        </button>
-        <label className="min-h-11 cursor-pointer rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-4 py-[10px]">
-          {t("workouts.import")}
-          <input
-            type="file"
-            accept=".zwo,.erg,.mrc"
-            className="sr-only"
-            data-testid="workout-import-input"
-            onChange={(event) => {
-              const file = event.target.files?.[0];
-              event.target.value = "";
-              if (file) void importFile(file);
-            }}
-          />
-        </label>
-      </div>
+      <PageHeader
+        title={t("pages.workouts.title")}
+        subtitle={t("pages.workouts.subtitle")}
+        actions={
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setBuilderOpen((open) => !open)}
+              aria-expanded={builderOpen}
+              className="btn-primary min-h-9 px-3 text-sm"
+            >
+              {t("workouts.actions.quick_templates")}
+            </button>
+            <label className="btn-secondary inline-flex min-h-9 cursor-pointer items-center px-3 text-sm">
+              {t("workouts.import")}
+              <input
+                type="file"
+                accept=".zwo,.erg,.mrc"
+                className="sr-only"
+                data-testid="workout-import-input"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = "";
+                  if (file) void importFile(file);
+                }}
+              />
+            </label>
+          </div>
+        }
+      />
+
       {builderOpen ? (
-        <QuickWorkoutBuilder
-          onCreate={createFromTemplate}
-          ftpWatts={ftpWatts}
-        />
+        <div className="mb-4">
+          <QuickWorkoutBuilder
+            onCreate={createFromTemplate}
+            ftpWatts={resolvedFtp}
+          />
+        </div>
       ) : null}
+
       <WorkoutFilterBar
         query={query}
         sport={sportFilter}
         category={categoryFilter}
+        duration={durationFilter}
+        intensity={intensityFilter}
         sort={sortBy}
+        resultCount={filtered.length}
+        totalCount={workouts.length}
         onQueryChange={setQuery}
         onSportChange={setSportFilter}
         onCategoryChange={setCategoryFilter}
+        onDurationChange={setDurationFilter}
+        onIntensityChange={setIntensityFilter}
         onSortChange={setSortBy}
+        onReset={resetFilters}
       />
+
       {statusKey ? (
-        <p className="mb-3 text-sm text-[var(--pc-green)]" role="status">
+        <p className="mb-3 text-sm text-[var(--pc-accent)]" role="status">
           {t(statusKey)}
         </p>
       ) : null}
@@ -352,12 +444,11 @@ export function WorkoutsPage({
           {t(errorKey)}
         </p>
       ) : null}
+
       {loading ? (
-        <p className="text-sm text-[var(--pc-muted)]">
-          {t("common.loading")}
-        </p>
+        <p className="text-sm text-[var(--pc-muted)]">{t("common.loading")}</p>
       ) : filtered.length === 0 ? (
-        <p className="rounded-2xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-4 text-sm text-[var(--pc-muted)]">
+        <p className="pc-card text-sm text-[var(--pc-muted)]">
           {t("workouts.status.no_workouts")}
         </p>
       ) : (
@@ -366,24 +457,33 @@ export function WorkoutsPage({
             <WorkoutCard
               key={record.id}
               record={record}
-              cyclingSpec={
-                isCyclingWorkoutSpec(record.spec) ? record.spec : null
-              }
+              cyclingSpec={isCyclingWorkoutSpec(record.spec) ? record.spec : null}
               editing={editingId === record.id}
               editingSpec={editingId === record.id ? editingSpec : null}
               editingName={editingName}
               editingDescription={editingDescription}
               editingCategory={editingCategory}
-              ftpWatts={ftpWatts}
+              ftpWatts={resolvedFtp}
               onOpenEditor={openEditor}
               onDuplicate={(item) => void duplicate(item)}
               onArchive={(item) => void archive(item)}
               onExport={(item, format) => void exportWorkout(item, format)}
+              onLoadTrainer={
+                bridge
+                  ? (item) => {
+                      void bridge.launchWorkoutOnTrainer(item.id, {
+                        workoutName: item.name,
+                      });
+                    }
+                  : undefined
+              }
+              onSchedule={handleSchedule}
               onEditingNameChange={setEditingName}
               onEditingDescriptionChange={setEditingDescription}
               onEditingCategoryChange={setEditingCategory}
               onEditingSpecChange={setEditingSpec}
-              onSave={() => void saveEdit()}
+              onSave={() => void saveEdit(false)}
+              onSaveAsCopy={() => void saveEdit(true)}
               onCancel={() => {
                 setEditingId(null);
                 setEditingSpec(null);

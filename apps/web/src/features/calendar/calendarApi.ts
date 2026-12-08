@@ -28,9 +28,22 @@ export interface CalendarSession {
   updated_at?: string | null;
 }
 
+export interface CalendarCompletedRide {
+  ride_uuid: string;
+  name?: string | null;
+  sport?: string | null;
+  ride_day: string;
+  duration_s?: number | null;
+  distance_m?: number | null;
+  tss?: number | null;
+  avg_power?: number | null;
+  np_watts?: number | null;
+  avg_hr?: number | null;
+}
+
 export interface CalendarResponse {
   planned_sessions: CalendarSession[];
-  completed_rides?: unknown[];
+  completed_rides?: CalendarCompletedRide[];
 }
 
 export interface ScheduleSessionPayload {
