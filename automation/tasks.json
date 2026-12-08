@@ -960,11 +960,13 @@
       "milestone": "R1",
       "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
       "title": "Implement Analytics uPlot charts, Activity Detail modal, and Measurements (Polar H10)",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R1-01"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "notes": "Implemented Analytics uPlot PMC/MMP/HRV/timeseries charts, ActivityDetailModal metric and imperial editing with explicit RPE/Feel null clears, and guarded Polar H10 measurements with day null; typecheck, 50 Vitest tests, task verification, and ./scripts/verify.sh pass",
+      "updated_at": "2026-12-08T16:52:21.101Z",
       "acceptance_criteria": [
         "uPlot PMC, 42d/90d union MMP, HRV, and ride timeseries charts handle HR-only rides and stale bucket guards",
         "ActivityDetailModal supports metric/imperial units and clearing RPE/Feel to null",

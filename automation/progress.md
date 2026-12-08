@@ -124,3 +124,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 16:27 UTC — R1-04 (`in_progress` -> `done`)
 - Implemented localized Calendar week grid/Dock, native move/copy/two-step swap with refresh on partial failures, and the localized Overview readiness/PMC/recent/Coming Up dashboard.
+
+## 2026-12-08 16:52 UTC — R1-05 (`in_progress` -> `done`)
+- Implemented Analytics uPlot PMC/MMP/HRV/timeseries charts, ActivityDetailModal metric and imperial editing with explicit RPE/Feel null clears, and guarded Polar H10 measurements with day null; typecheck, 50 Vitest tests, task verification, and ./scripts/verify.sh pass
