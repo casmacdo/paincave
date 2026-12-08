@@ -22,7 +22,7 @@ export default defineConfig({
     }),
   ],
   test: {
-    testTimeout: 20_000,
+    testTimeout: 30_000,
     isolate: true,
     fileParallelism: false,
     maxWorkers: 1,

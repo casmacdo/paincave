@@ -50,7 +50,7 @@ export async function handleLocalPreview(
       image: null,
     };
     await env.DIRECTORY_DB.prepare(
-      "INSERT INTO user (id, name, email, emailVerified, image, createdAt, updatedAt) " +
+      "INSERT OR IGNORE INTO user (id, name, email, emailVerified, image, createdAt, updatedAt) " +
         "VALUES (?, ?, ?, 1, NULL, ?, ?)",
     )
       .bind(
@@ -61,6 +61,12 @@ export async function handleLocalPreview(
         new Date().toISOString(),
       )
       .run();
+    const existing = await env.DIRECTORY_DB.prepare(
+      "SELECT id, name, email, image FROM user ORDER BY createdAt ASC, id ASC LIMIT 1",
+    ).first<LocalPreviewUserRow>();
+    if (existing) {
+      user = existing;
+    }
   } else if (
     allowed.length > 0 &&
     !allowed.includes(user.email.trim().toLowerCase())

@@ -142,7 +142,7 @@ describe("Core REST parity", () => {
       }),
     );
     expect(note.status).toBe(201);
-  }, 15_000);
+  });
 
   it("creates, updates, schedules, and completes a workout", async () => {
     const cookie = await login();

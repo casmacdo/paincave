@@ -63,7 +63,7 @@ describe("Remote MCP server", () => {
     expect(names).toContain("schedule_batch");
     expect(names).toContain("save_memory_note");
     await client.close();
-  }, 15_000);
+  });
 
   it("dry-runs duplicate batch dates and rolls back invalid batches", async () => {
     const created = await callTool("create_workout", {

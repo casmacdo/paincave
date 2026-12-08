@@ -157,3 +157,9 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 21:45 UTC — R3-02 (`blocked` -> `done`)
 - Implemented RouteImageryManifest and Mapillary/Panoramax imagery indexer; removed deprecated minWorkers from apps/worker/vitest.config.ts
+
+## 2026-12-08 21:57 UTC — R3-03 (`in_progress` -> `blocked`)
+- Repository verify.sh is blocked by reproducible apps/worker failures outside R3-03 scope: rest_core login returns 500/times out and mcp_core schedule_batch returns no result; R3-03 task verification passes.
+
+## 2026-12-08 22:14 UTC — R3-03 (`blocked` -> `done`)
+- Implemented VirtualRideStage, StreetViewPlayer, MapLibre3DFollow, and FramePrefetcher; fixed MCP structuredContent plain-object normalization, worker cold-boot test timeouts, and local-preview insert race

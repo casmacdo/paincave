@@ -240,8 +240,10 @@ export async function dispatchWriteTool(
       return updateWorkout(env, userId, args);
     case "schedule_workout":
       return scheduleWorkout(env, userId, args);
-    case "schedule_batch":
-      return stub.scheduleBatch(args);
+    case "schedule_batch": {
+      const batchResult: unknown = await stub.scheduleBatch(args);
+      return isRecord(batchResult) ? { ...batchResult } : {};
+    }
     case "move_or_cancel_session":
       return moveOrCancel(env, userId, args);
     case "upsert_training_block":

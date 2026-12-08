@@ -116,10 +116,21 @@ export async function handleMcpRequest(
           content: [{ type: "text", text: `Unknown MCP tool: ${name}` }],
         };
       }
+      const text = toolText(structured);
+      let plainStructured: Record<string, unknown>;
+      try {
+        const parsed: unknown = JSON.parse(text);
+        plainStructured =
+          typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : {};
+      } catch {
+        plainStructured = {};
+      }
       return {
         isError: false,
-        content: [{ type: "text", text: toolText(structured) }],
-        structuredContent: structured,
+        content: [{ type: "text", text }],
+        structuredContent: plainStructured,
       };
     } catch (error) {
       return {

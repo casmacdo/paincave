@@ -42,7 +42,7 @@ describe("Garmin integration", () => {
     await expect(response.json()).resolves.toMatchObject({
       connected: false,
     });
-  }, 15_000);
+  });
 
   it("preserves Polar H10 HRV and RHR against Garmin overwrites", async () => {
     const stub = env.USER_VAULT.get(
@@ -67,5 +67,5 @@ describe("Garmin integration", () => {
       resting_hr_bpm: 48,
       source: "polar_h10",
     });
-  }, 15_000);
+  });
 });

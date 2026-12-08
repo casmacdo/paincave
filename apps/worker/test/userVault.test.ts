@@ -16,7 +16,7 @@ describe("UserVaultDO in workerd", () => {
     const second = await stub.exportAll();
     expect(first.schema_version).toBe(1);
     expect(second).toEqual(first);
-  }, 15_000);
+  });
 
   it("keeps two users physically isolated across personal domains", async () => {
     const stubA = env.USER_VAULT.get(

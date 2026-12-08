@@ -1213,11 +1213,13 @@
       "milestone": "R3",
       "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
       "title": "Implement VirtualRideStage renderer with frame prefetching and MapLibre 3D terrain fallback",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R3-02"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run build",
+      "notes": "Implemented VirtualRideStage, StreetViewPlayer, MapLibre3DFollow, and FramePrefetcher; fixed MCP structuredContent plain-object normalization, worker cold-boot test timeouts, and local-preview insert race",
+      "updated_at": "2026-12-08T22:14:17.186Z",
       "acceptance_criteria": [
         "Prefetches 5-10 frames ahead and releases stale frames to cap RAM",
         "Smooth forward zoom + crossfade synced to distance_m and speed_kph with 360 yaw alignment",
