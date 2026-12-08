@@ -449,8 +449,40 @@ pub fn validate_workout_guardrails(spec: &WorkoutSpec, ftp_watts: u16) -> Guardr
         }
     };
     let mut total_duration: u32 = 0;
+    let mut contiguous_gt_150_s: u32 = 0;
+    let mut contiguous_gt_110_s: u32 = 0;
+    let mut max_contiguous_gt_150_s: u32 = 0;
+    let mut max_contiguous_gt_110_s: u32 = 0;
+    let safe_ftp_f = f64::from(safe_ftp);
     for s in &flattened {
         total_duration = total_duration.saturating_add(s.duration_s);
+        let max_frac = match (s.watts_start, s.watts_end) {
+            (Some(a), Some(b)) => f64::from(a.max(b)) / safe_ftp_f,
+            (Some(a), None) | (None, Some(a)) => f64::from(a) / safe_ftp_f,
+            (None, None) => 0.0,
+        };
+        if max_frac > 1.5 {
+            contiguous_gt_150_s = contiguous_gt_150_s.saturating_add(s.duration_s);
+            max_contiguous_gt_150_s = max_contiguous_gt_150_s.max(contiguous_gt_150_s);
+        } else {
+            contiguous_gt_150_s = 0;
+        }
+        if max_frac > 1.1 {
+            contiguous_gt_110_s = contiguous_gt_110_s.saturating_add(s.duration_s);
+            max_contiguous_gt_110_s = max_contiguous_gt_110_s.max(contiguous_gt_110_s);
+        } else {
+            contiguous_gt_110_s = 0;
+        }
+    }
+    if max_contiguous_gt_150_s > 120 {
+        errors.push(format!(
+            "Contiguous sustained effort >150% FTP ({max_contiguous_gt_150_s}s) exceeds 120s safety cap"
+        ));
+    }
+    if max_contiguous_gt_110_s > 1200 {
+        errors.push(format!(
+            "Contiguous sustained effort >110% FTP ({max_contiguous_gt_110_s}s) exceeds 1200s (20m) safety cap"
+        ));
     }
 
     if total_duration < MIN_TOTAL_DURATION_S {
@@ -519,14 +551,25 @@ pub fn validate_run_workout_guardrails(
         .threshold_pace_s_per_km
         .filter(|&p| p.is_finite() && (150.0..=720.0).contains(&p))
         .unwrap_or(DEFAULT_THRESHOLD_PACE_S_PER_KM);
-    let effective_lthr = ctx.lthr_bpm.filter(|&lthr| lthr > 0).or_else(|| {
-        ctx.hrmax_bpm
-            .filter(|&hrmax| hrmax > 0)
-            .map(|hrmax| js_round(f64::from(hrmax) * 0.88) as u16)
-    });
+    let effective_lthr = crate::physiology::effective_lthr_bpm(ctx.lthr_bpm, ctx.hrmax_bpm);
 
     if let Err(e) = flatten_run_workout_with_lthr(spec, threshold_pace, effective_lthr) {
         errors.push(e);
+        return RunGuardrailResult {
+            valid: false,
+            errors,
+            warnings,
+            predicted: crate::workout::run_schema::RunWorkoutLoadPrediction {
+                duration_s: 0,
+                distance_m: 0,
+                np_watts: None,
+                intensity_factor: 0.0,
+                tss: 0.0,
+                avg_pace_s_per_km: threshold_pace * 1.15,
+                is_quality_session: false,
+                zone_seconds: Default::default(),
+            },
+        };
     }
     let predicted = predict_run_workout_load_with_lthr(spec, threshold_pace, effective_lthr);
 
@@ -563,10 +606,14 @@ pub fn validate_run_workout_guardrails(
     }
 
     let session_km = f64::from(predicted.distance_m) / 1000.0;
-    if let Some(recent_km) = ctx.recent_weekly_km.filter(|&k| k > 5.0) {
-        let projected_week_km = ctx.planned_week_km_before_this.unwrap_or(0.0) + session_km;
+    if let Some(recent_km) = ctx.recent_weekly_km.filter(|&k| k.is_finite() && k > 5.0) {
+        let planned_before = ctx
+            .planned_week_km_before_this
+            .filter(|&p| p.is_finite() && p >= 0.0)
+            .unwrap_or(0.0);
+        let projected_week_km = planned_before + session_km;
         let pct_jump = ((projected_week_km - recent_km) / recent_km) * 100.0;
-        if pct_jump > 15.0 {
+        if pct_jump.is_finite() && pct_jump > 15.0 {
             warnings.push(format!(
                 "Weekly running volume would jump +{:.0}% ({projected_week_km:.1} km vs {recent_km:.1} km 4-week avg, >15% guideline)",
                 to_fixed_dp(pct_jump, 0)

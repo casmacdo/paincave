@@ -60,7 +60,7 @@ pub fn estimate_critical_power(peaks: &[MmpPoint]) -> Option<CriticalPowerEstima
 
     let cp = ss_xy / ss_xx;
     let w_prime = mean_y - cp * mean_x;
-    let r_squared = (ss_xy * ss_xy) / (ss_xx * ss_yy);
+    let r_squared = ((ss_xy * ss_xy) / (ss_xx * ss_yy)).clamp(0.0, 1.0);
     if cp <= 50.0 || w_prime < 2000.0 || r_squared < 0.95 {
         return None;
     }

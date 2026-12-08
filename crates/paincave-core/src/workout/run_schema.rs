@@ -423,12 +423,15 @@ fn sanitize_threshold_pace(tp: f64) -> f64 {
     }
 }
 
-const MAX_FLATTENED_RUN_STEPS: usize = 1_000;
+const MAX_FLATTENED_RUN_STEPS: usize = crate::workout::flatten::MAX_FLATTENED_STEPS;
 
 /// Pace as a multiple of threshold pace for an RPE (1..=10), linearly interpolated.
 fn rpe_pace_multiplier(rpe: f64) -> f64 {
     const TABLE: [f64; 10] = [1.35, 1.30, 1.24, 1.18, 1.12, 1.07, 1.0, 0.95, 0.90, 0.86];
-    let pos = (rpe.clamp(1.0, 10.0) - 1.0).min(8.999_999);
+    let pos = rpe.clamp(1.0, 10.0) - 1.0;
+    if pos >= 9.0 {
+        return TABLE[9];
+    }
     let lo = pos.floor() as usize;
     let frac = pos - pos.floor();
     TABLE[lo] + (TABLE[lo + 1] - TABLE[lo]) * frac
@@ -467,7 +470,12 @@ pub fn estimate_run_step_pace_with_lthr(
     lthr_bpm: Option<u16>,
 ) -> f64 {
     let tp = sanitize_threshold_pace(threshold_pace_s_per_km);
-    if let Some([p0, p1]) = step.pace_range_s_per_km {
+    if let Some([p0, p1]) = step.pace_range_s_per_km
+        && p0.is_finite()
+        && p1.is_finite()
+        && p0 > 0.0
+        && p1 > 0.0
+    {
         return (p0 + p1) / 2.0;
     }
     if let Some(pz) = step.pace_zone {
@@ -532,7 +540,12 @@ pub fn flatten_run_workout_with_lthr(
     let mut out = Vec::with_capacity(count);
 
     let mut push_atomic = |step: &RunAtomicStep, repeat_prefix: Option<&str>| {
-        let pace = estimate_run_step_pace_with_lthr(step, tp, lthr_bpm);
+        let raw_pace = estimate_run_step_pace_with_lthr(step, tp, lthr_bpm);
+        let pace = if raw_pace.is_finite() && raw_pace > 0.0 {
+            raw_pace
+        } else {
+            tp * RunPaceZone::Easy.multiplier()
+        };
         let duration_s = match step.duration_s {
             Some(d) => d,
             None => {
@@ -653,7 +666,7 @@ pub fn predict_run_workout_load_with_lthr(
             1,
         )
     } else {
-        threshold_pace_s_per_km * 1.15
+        sanitize_threshold_pace(threshold_pace_s_per_km) * 1.15
     };
 
     let is_quality = matches!(

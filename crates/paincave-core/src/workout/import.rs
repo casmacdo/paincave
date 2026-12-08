@@ -567,11 +567,7 @@ pub fn import_erg_or_mrc_text(
         }
 
         if in_header {
-            if upper.contains("MINUTES") && upper.contains("PERCENT") {
-                is_percent = true;
-            } else if upper.contains("MINUTES") && upper.contains("WATTS") {
-                is_percent = false;
-            } else if upper.starts_with("FTP") {
+            if upper.starts_with("FTP") {
                 if let Some((_, rhs)) = line.split_once('=')
                     && let Ok(val) = rhs.trim().parse::<f64>()
                     && val.is_finite()
@@ -583,10 +579,15 @@ pub fn import_erg_or_mrc_text(
                 if let Some((_, rhs)) = line.split_once('=') {
                     header_description = rhs.trim().to_string();
                 }
-            } else if upper.starts_with("FILE NAME")
-                && let Some((_, rhs)) = line.split_once('=')
+            } else if upper.starts_with("FILE NAME") {
+                if let Some((_, rhs)) = line.split_once('=') {
+                    header_file_name = rhs.trim().to_string();
+                }
+            } else if !upper.contains('=') && upper.contains("MINUTES") && upper.contains("PERCENT")
             {
-                header_file_name = rhs.trim().to_string();
+                is_percent = true;
+            } else if !upper.contains('=') && upper.contains("MINUTES") && upper.contains("WATTS") {
+                is_percent = false;
             }
             continue;
         }

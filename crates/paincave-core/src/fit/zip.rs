@@ -73,7 +73,9 @@ fn find_eocd(bytes: &[u8]) -> Option<usize> {
     loop {
         if read_u32_le(bytes, i) == Some(SIG_EOCD)
             && let Some(comment_len) = i.checked_add(20).and_then(|o| read_u16_le(bytes, o))
-            && i + 22 + usize::from(comment_len) == bytes.len()
+            && i.checked_add(22)
+                .and_then(|o| o.checked_add(usize::from(comment_len)))
+                == Some(bytes.len())
         {
             return Some(i);
         }
@@ -153,7 +155,7 @@ fn read_central_directory_entries(bytes: &[u8]) -> Vec<ZipEntryRef> {
         let Some(name_end) = name_start.checked_add(name_len) else {
             break;
         };
-        if name_end > bytes.len() {
+        if name_end > cd_end {
             break;
         }
         let file_name = String::from_utf8_lossy(&bytes[name_start..name_end]).into_owned();
@@ -171,9 +173,26 @@ fn read_central_directory_entries(bytes: &[u8]) -> Vec<ZipEntryRef> {
         else {
             break;
         };
+        if next_cursor > cd_end {
+            break;
+        }
         cursor = next_cursor;
     }
     entries
+}
+
+fn is_macos_metadata_entry(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("__macosx/")
+        || lower.contains("/__macosx/")
+        || lower
+            .rsplit('/')
+            .next()
+            .is_some_and(|base| base.starts_with("._"))
+}
+
+fn is_valid_fit_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 14 && &bytes[8..12] == b".FIT"
 }
 
 /// Strictly unwraps a ZIP archive containing a `.fit` payload, rejecting oversized or
@@ -188,45 +207,62 @@ pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
 
     let cd_entries = read_central_directory_entries(bytes);
     if !cd_entries.is_empty() {
-        let chosen = cd_entries
+        let mut ordered: Vec<&ZipEntryRef> = cd_entries
             .iter()
-            .find(|e| e.file_name.to_ascii_lowercase().ends_with(".fit"))
-            .unwrap_or(&cd_entries[0]);
-        if let Some(hdr_end) = chosen.local_header_offset.checked_add(30)
-            && hdr_end <= bytes.len()
-            && read_u32_le(bytes, chosen.local_header_offset) == Some(SIG_LOCAL_HEADER)
-        {
-            let local_name_len = usize::from(
-                chosen
-                    .local_header_offset
-                    .checked_add(26)
-                    .and_then(|o| read_u16_le(bytes, o))
-                    .unwrap_or(0),
-            );
-            let local_extra_len = usize::from(
-                chosen
-                    .local_header_offset
-                    .checked_add(28)
-                    .and_then(|o| read_u16_le(bytes, o))
-                    .unwrap_or(0),
-            );
-            if let Some(data_start) = hdr_end
-                .checked_add(local_name_len)
-                .and_then(|n| n.checked_add(local_extra_len))
-                && let Some(data_end) = data_start.checked_add(chosen.comp_size)
-                && data_end <= bytes.len()
+            .filter(|e| {
+                !is_macos_metadata_entry(&e.file_name)
+                    && e.file_name.to_ascii_lowercase().ends_with(".fit")
+            })
+            .collect();
+        ordered.extend(cd_entries.iter().filter(|e| {
+            !is_macos_metadata_entry(&e.file_name)
+                && !e.file_name.to_ascii_lowercase().ends_with(".fit")
+        }));
+        let mut fallback_payload: Option<Vec<u8>> = None;
+        for chosen in ordered {
+            if let Some(hdr_end) = chosen.local_header_offset.checked_add(30)
+                && hdr_end <= bytes.len()
+                && read_u32_le(bytes, chosen.local_header_offset) == Some(SIG_LOCAL_HEADER)
             {
-                let payload = &bytes[data_start..data_end];
-                let extracted = decompress_entry(payload, chosen.method)?;
-                if extracted.len() >= 14 {
-                    return Ok(extracted);
+                let local_name_len = usize::from(
+                    chosen
+                        .local_header_offset
+                        .checked_add(26)
+                        .and_then(|o| read_u16_le(bytes, o))
+                        .unwrap_or(0),
+                );
+                let local_extra_len = usize::from(
+                    chosen
+                        .local_header_offset
+                        .checked_add(28)
+                        .and_then(|o| read_u16_le(bytes, o))
+                        .unwrap_or(0),
+                );
+                if let Some(data_start) = hdr_end
+                    .checked_add(local_name_len)
+                    .and_then(|n| n.checked_add(local_extra_len))
+                    && let Some(data_end) = data_start.checked_add(chosen.comp_size)
+                    && data_end <= bytes.len()
+                {
+                    let payload = &bytes[data_start..data_end];
+                    let extracted = decompress_entry(payload, chosen.method)?;
+                    if is_valid_fit_magic(&extracted) {
+                        return Ok(extracted);
+                    }
+                    if extracted.len() >= 14 && fallback_payload.is_none() {
+                        fallback_payload = Some(extracted);
+                    }
                 }
             }
+        }
+        if let Some(payload) = fallback_payload {
+            return Ok(payload);
         }
     }
 
     let mut offset = 0usize;
     let mut visited = 0usize;
+    let mut first_fit_entry: Option<(u16, usize, usize)> = None;
     let mut first_entry: Option<(u16, usize, usize)> = None;
     while let Some(name_start) = offset.checked_add(30)
         && name_start <= bytes.len()
@@ -236,6 +272,10 @@ pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
         if read_u32_le(bytes, offset) != Some(SIG_LOCAL_HEADER) {
             break;
         }
+        let flags = offset
+            .checked_add(6)
+            .and_then(|o| read_u16_le(bytes, o))
+            .unwrap_or(0);
         let method = offset
             .checked_add(8)
             .and_then(|o| read_u16_le(bytes, o))
@@ -262,22 +302,32 @@ pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
         let Some(data_start) = name_end.checked_add(extra_len) else {
             break;
         };
-        if name_end > bytes.len() {
+        if name_end > bytes.len() || data_start > bytes.len() {
             break;
         }
-        let file_name = String::from_utf8_lossy(&bytes[name_start..name_end]).to_ascii_lowercase();
+        let raw_name = String::from_utf8_lossy(&bytes[name_start..name_end]);
+        let file_name = raw_name.to_ascii_lowercase();
+        if comp_size == 0 && (flags & 0x0008) == 0 {
+            offset = data_start;
+            continue;
+        }
         if comp_size > 0
             && let Some(data_end) = data_start.checked_add(comp_size)
             && data_end <= bytes.len()
         {
-            let payload = &bytes[data_start..data_end];
-            if file_name.ends_with(".fit") {
-                let extracted = decompress_entry(payload, method)?;
-                if extracted.len() >= 14 {
-                    return Ok(extracted);
+            if !is_macos_metadata_entry(&raw_name) {
+                let payload = &bytes[data_start..data_end];
+                if file_name.ends_with(".fit") {
+                    let extracted = decompress_entry(payload, method)?;
+                    if is_valid_fit_magic(&extracted) {
+                        return Ok(extracted);
+                    }
+                    if extracted.len() >= 14 && first_fit_entry.is_none() {
+                        first_fit_entry = Some((method, data_start, data_end));
+                    }
+                } else if first_entry.is_none() {
+                    first_entry = Some((method, data_start, data_end));
                 }
-            } else if first_entry.is_none() {
-                first_entry = Some((method, data_start, data_end));
             }
             offset = data_end;
         } else {
@@ -285,7 +335,7 @@ pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
 
-    if let Some((method, data_start, data_end)) = first_entry {
+    if let Some((method, data_start, data_end)) = first_fit_entry.or(first_entry) {
         let extracted = decompress_entry(&bytes[data_start..data_end], method)?;
         if extracted.len() >= 14 {
             return Ok(extracted);
@@ -300,9 +350,12 @@ pub fn unwrap_fit_zip_bytes_checked(bytes: &[u8]) -> Result<Vec<u8>, String> {
 /// decoding fails on non-archive payloads.
 pub fn unwrap_fit_zip_bytes(bytes: &[u8]) -> Vec<u8> {
     if !is_zip_bytes(bytes) {
+        if bytes.len() > MAX_FIT_UNCOMPRESSED_BYTES {
+            return Vec::new();
+        }
         return bytes.to_vec();
     }
-    unwrap_fit_zip_bytes_checked(bytes).unwrap_or_else(|_| bytes.to_vec())
+    unwrap_fit_zip_bytes_checked(bytes).unwrap_or_default()
 }
 
 #[cfg(test)]

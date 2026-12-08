@@ -4,7 +4,7 @@ use crate::physiology::{compute_normalized_power, compute_power_zones, js_round,
 use crate::protocol::{FlattenedStep, PowerZoneSeconds, WorkoutStepMode};
 use crate::workout::schema::{AtomicStep, WorkoutSpec, WorkoutStep};
 
-const MAX_FLATTENED_STEPS: usize = 1_000;
+pub const MAX_FLATTENED_STEPS: usize = 1_000;
 const MAX_WORKOUT_DURATION_S: u32 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -83,7 +83,7 @@ fn flatten_atomic(
                 resistance_pct: None,
                 cadence_rpm: r.cadence_rpm,
                 text_cue: r.text_cue.clone(),
-                is_work_interval: avg_w >= 0.76 * ftp_f,
+                is_work_interval: round_watts(avg_w) >= round_watts(0.76 * ftp_f),
             }
         }
         AtomicStep::Slope(s) => FlattenedStep {

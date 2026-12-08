@@ -18,6 +18,26 @@ pub use running::{
     RunningThresholds, RunningTssMethod, compute_running_grade_factor, compute_running_metrics,
 };
 
+/// Derives effective LTHR from explicit `lthr_bpm` (> 0) or `0.88 * hrmax_bpm` (> 0).
+#[inline]
+pub fn effective_lthr_bpm(lthr_bpm: Option<u16>, hrmax_bpm: Option<u16>) -> Option<u16> {
+    lthr_bpm.filter(|&v| v > 0).or_else(|| {
+        hrmax_bpm
+            .filter(|&v| v > 0)
+            .map(|h| js_round(f64::from(h) * 0.88) as u16)
+    })
+}
+
+/// Returns true when `(lat, lon)` is finite, in WGS-84 range, and not Null Island `(0.0, 0.0)`.
+#[inline]
+pub fn is_valid_gps_coord(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+        && !(lat.abs() < 1e-6 && lon.abs() < 1e-6)
+}
+
 /// Matches JS `Math.round(x)` (rounds half toward +infinity).
 #[inline]
 pub fn js_round(x: f64) -> f64 {
@@ -37,7 +57,8 @@ pub fn to_fixed_dp(x: f64, decimals: i32) -> f64 {
         return 0.0;
     }
     if decimals < 0 {
-        let factor = 10_f64.powi(decimals);
+        let clamped = decimals.clamp(-12, -1);
+        let factor = 10_f64.powi(clamped);
         let r = (x * factor).round() / factor;
         return if r == 0.0 { 0.0 } else { r };
     }

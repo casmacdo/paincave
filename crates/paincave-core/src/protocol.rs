@@ -145,6 +145,9 @@ impl RoutePoint {
         if !self.lon_deg.is_finite() || !(-180.0..=180.0).contains(&self.lon_deg) {
             return Err(format!("lon_deg {} out of range [-180, 180]", self.lon_deg));
         }
+        if self.lat_deg.abs() < 1e-6 && self.lon_deg.abs() < 1e-6 {
+            return Err("GPS coordinate cannot be Null Island (0, 0)".to_string());
+        }
         if !self.elevation_m.is_finite() || !(-500.0..=9000.0).contains(&self.elevation_m) {
             return Err(format!(
                 "elevation_m {} out of range [-500, 9000]",
@@ -181,7 +184,7 @@ pub struct RoutePayload {
 
 impl RoutePayload {
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.is_empty() || self.name.chars().count() > 160 {
+        if self.name.trim().is_empty() || self.name.chars().count() > 160 {
             return Err("route name must be 1..=160 characters".to_string());
         }
         if self.points.len() < 2 || self.points.len() > 2000 {
@@ -215,7 +218,7 @@ pub struct FlattenedStep {
 
 impl FlattenedStep {
     pub fn validate(&self) -> Result<(), String> {
-        if self.label.is_empty() || self.label.chars().count() > 160 {
+        if self.label.trim().is_empty() || self.label.chars().count() > 160 {
             return Err("flattened step label must be 1..=160 characters".to_string());
         }
         if self.duration_s == 0 {
@@ -240,6 +243,11 @@ impl FlattenedStep {
             && (!r.is_finite() || !(0.0..=100.0).contains(&r))
         {
             return Err("resistance_pct must be finite within 0..=100".to_string());
+        }
+        if let Some(cad) = self.cadence_rpm
+            && !(40..=140).contains(&cad)
+        {
+            return Err("cadence_rpm must be within 40..=140".to_string());
         }
         if let Some(cue) = &self.text_cue
             && cue.chars().count() > 500
@@ -356,19 +364,22 @@ impl BridgeCommand {
             } => {
                 if workout_id
                     .as_ref()
-                    .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
+                    .is_some_and(|s| s.trim().is_empty() || s.chars().count() > 128)
                 {
                     return Err("workout_id must be 1..=128 characters".to_string());
                 }
                 if planned_session_id
                     .as_ref()
-                    .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
+                    .is_some_and(|s| s.trim().is_empty() || s.chars().count() > 128)
                 {
                     return Err("planned_session_id must be 1..=128 characters".to_string());
                 }
                 validate_athlete_load_params(name, *ftp_watts, *lthr_bpm, *hrmax_bpm, *weight_kg)?;
-                if steps.is_empty() || steps.len() > 500 {
-                    return Err("steps must contain 1..=500 entries".to_string());
+                if steps.is_empty() || steps.len() > crate::workout::MAX_FLATTENED_STEPS {
+                    return Err(format!(
+                        "steps must contain 1..={} entries",
+                        crate::workout::MAX_FLATTENED_STEPS
+                    ));
                 }
                 for step in steps {
                     step.validate()?;
@@ -505,7 +516,7 @@ fn validate_athlete_load_params(
     hrmax_bpm: Option<u16>,
     weight_kg: Option<f64>,
 ) -> Result<(), String> {
-    if name.is_empty() || name.chars().count() > 160 {
+    if name.trim().is_empty() || name.chars().count() > 160 {
         return Err("name must be 1..=160 characters".to_string());
     }
     if !(50..=600).contains(&ftp_watts) {
@@ -520,6 +531,11 @@ fn validate_athlete_load_params(
         && !(120..=240).contains(&hrmax)
     {
         return Err("hrmax_bpm must be within 120..=240".to_string());
+    }
+    if let (Some(lthr), Some(hrmax)) = (lthr_bpm, hrmax_bpm)
+        && lthr > hrmax
+    {
+        return Err("lthr_bpm cannot exceed hrmax_bpm".to_string());
     }
     if let Some(w) = weight_kg
         && (!w.is_finite() || !(35.0..=200.0).contains(&w))
@@ -662,6 +678,7 @@ pub struct AthleteThresholds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PowerZoneSeconds {
     pub z1: u32,
     pub z2: u32,
@@ -673,6 +690,7 @@ pub struct PowerZoneSeconds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HrZoneSeconds {
     pub z1: u32,
     pub z2: u32,
@@ -682,6 +700,7 @@ pub struct HrZoneSeconds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct QualityFlags {
     pub power_dropouts_s: u32,
     pub hr_dropouts_s: u32,
@@ -794,19 +813,24 @@ impl RideUploadSummary {
         if self
             .workout_id
             .as_ref()
-            .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
+            .is_some_and(|s| s.trim().is_empty() || s.chars().count() > 128)
         {
             return Err("workout_id must be 1..=128 characters".to_string());
         }
         if self
             .planned_session_id
             .as_ref()
-            .is_some_and(|s| s.is_empty() || s.chars().count() > 128)
+            .is_some_and(|s| s.trim().is_empty() || s.chars().count() > 128)
         {
             return Err("planned_session_id must be 1..=128 characters".to_string());
         }
-        if self.started_at.len() < 10 || self.started_at.len() > 64 {
-            return Err("started_at must be 10..=64 characters".to_string());
+        if self.started_at.len() < 10
+            || self.started_at.len() > 64
+            || !is_valid_iso_day(&self.started_at[..10])
+        {
+            return Err(
+                "started_at must be a valid ISO-8601 timestamp (10..=64 chars)".to_string(),
+            );
         }
         if !is_valid_iso_day(&self.ride_day) {
             return Err("ride_day must match YYYY-MM-DD".to_string());
@@ -870,6 +894,11 @@ impl RideUploadSummary {
         {
             return Err("hrmax_snapshot must be within 120..=240".to_string());
         }
+        if let (Some(lthr), Some(hrmax)) = (self.lthr_snapshot, self.hrmax_snapshot)
+            && lthr > hrmax
+        {
+            return Err("lthr_snapshot cannot exceed hrmax_snapshot".to_string());
+        }
         if let Some(w) = self.weight_kg_snapshot
             && (!w.is_finite() || !(35.0..=200.0).contains(&w))
         {
@@ -888,11 +917,17 @@ impl RideUploadSummary {
         if self.notes.chars().count() > 2000 {
             return Err("notes max length is 2000".to_string());
         }
-        if self.intervals.len() > 500 {
-            return Err("intervals max count is 500".to_string());
+        if self.intervals.len() > crate::workout::MAX_FLATTENED_STEPS {
+            return Err(format!(
+                "intervals max count is {}",
+                crate::workout::MAX_FLATTENED_STEPS
+            ));
         }
         for iv in &self.intervals {
-            if iv.label.is_empty() || iv.label.chars().count() > 160 || iv.planned_duration_s == 0 {
+            if iv.label.trim().is_empty()
+                || iv.label.chars().count() > 160
+                || iv.planned_duration_s == 0
+            {
                 return Err("invalid interval execution".to_string());
             }
             if let Some(pct) = iv.pct_of_target

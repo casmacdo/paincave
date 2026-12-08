@@ -89,19 +89,19 @@ pub fn generate_uuid_v4() -> String {
 }
 
 fn derive_aes_key(master_secret: &str) -> Result<Aes256Gcm, CryptoError> {
-    if master_secret.is_empty() || master_secret.chars().count() < 16 {
+    if master_secret.chars().count() < 16 {
         return Err(CryptoError::WeakMasterSecret);
     }
     let material = sha256_bytes(format!("paincave-aes-gcm-v1:{master_secret}").as_bytes());
-    Aes256Gcm::new_from_slice(&material).map_err(|_| CryptoError::EncryptionFailed)
+    Aes256Gcm::new_from_slice(&material).map_err(|_| CryptoError::WeakMasterSecret)
 }
 
 fn derive_aes_key_v2(master_secret: &str) -> Result<Aes256Gcm, CryptoError> {
-    if master_secret.is_empty() || master_secret.chars().count() < 16 {
+    if master_secret.chars().count() < 16 {
         return Err(CryptoError::WeakMasterSecret);
     }
     let material = sha256_bytes(format!("paincave-aes-gcm-v2:{master_secret}").as_bytes());
-    Aes256Gcm::new_from_slice(&material).map_err(|_| CryptoError::EncryptionFailed)
+    Aes256Gcm::new_from_slice(&material).map_err(|_| CryptoError::WeakMasterSecret)
 }
 
 /// Associated data binding an encrypted secret to its owner and provider.
@@ -111,6 +111,7 @@ pub fn secret_aad(user_id: &str, provider: &str) -> String {
 
 /// Encrypts as `enc:v2:<iv>:<ciphertext>` with AES-256-GCM, authenticating `aad` so a ciphertext
 /// cannot be replayed under another user or provider.
+#[doc(hidden)]
 pub fn encrypt_secret_v2_with_iv(
     plaintext: &str,
     master_secret: &str,
@@ -195,12 +196,13 @@ fn parse_iv_and_ciphertext(body: &str) -> Result<(Vec<u8>, Vec<u8>), CryptoError
     }
     let iv_bytes = hex::decode(iv_hex).map_err(|_| CryptoError::InvalidHex)?;
     if iv_bytes.len() != 12 {
-        return Err(CryptoError::DecryptionFailed);
+        return Err(CryptoError::MalformedPayload);
     }
     let cipher_bytes = hex::decode(cipher_hex).map_err(|_| CryptoError::InvalidHex)?;
     Ok((iv_bytes, cipher_bytes))
 }
 
+#[doc(hidden)]
 pub fn encrypt_secret_with_iv(
     plaintext: &str,
     master_secret: &str,

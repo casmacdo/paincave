@@ -86,6 +86,23 @@ pub fn compute_power_zones(power_series: &[f64], ftp_watts: u16) -> PowerZoneSec
     zones
 }
 
+/// Accumulates `dt` seconds into the appropriate Friel HR zone for `hr_bpm` relative to `lthr_bpm`.
+#[inline]
+pub(crate) fn add_hr_zone_seconds(zones: &mut HrZoneSeconds, hr_bpm: f64, lthr_bpm: f64, dt: u32) {
+    let pct = (hr_bpm / lthr_bpm) * 100.0;
+    if pct < 81.0 {
+        zones.z1 += dt;
+    } else if pct < 90.0 {
+        zones.z2 += dt;
+    } else if pct < 94.0 {
+        zones.z3 += dt;
+    } else if pct < 100.0 {
+        zones.z4 += dt;
+    } else {
+        zones.z5 += dt;
+    }
+}
+
 pub fn compute_hr_zones(hr_series: &[Option<u16>], lthr_bpm: Option<u16>) -> HrZoneSeconds {
     let mut zones = HrZoneSeconds::default();
     let Some(lthr) = lthr_bpm.filter(|&l| l > 0) else {
@@ -96,18 +113,7 @@ pub fn compute_hr_zones(hr_series: &[Option<u16>], lthr_bpm: Option<u16>) -> HrZ
         let Some(hr) = hr_opt.filter(|&h| h > 0) else {
             continue;
         };
-        let pct = (f64::from(hr) / lthr_f) * 100.0;
-        if pct < 81.0 {
-            zones.z1 += 1;
-        } else if pct < 90.0 {
-            zones.z2 += 1;
-        } else if pct < 94.0 {
-            zones.z3 += 1;
-        } else if pct < 100.0 {
-            zones.z4 += 1;
-        } else {
-            zones.z5 += 1;
-        }
+        add_hr_zone_seconds(&mut zones, f64::from(hr), lthr_f, 1);
     }
     zones
 }
@@ -240,7 +246,7 @@ fn detect_erg_smoothing(
         }
         let mean = sum / (cnt as f64);
         let variance = (sum_sq / (cnt as f64) - mean * mean).max(0.0);
-        variance.sqrt() < 1.5
+        mean.abs() <= 5.0 && variance.sqrt() < 1.5
     };
 
     for s in samples {
@@ -249,8 +255,9 @@ fn detect_erg_smoothing(
             None => s.target_watts.is_some(),
         };
 
-        let valid_target =
-            is_steady_erg && s.target_watts.is_some_and(|t| t >= 100) && s.watts.is_some();
+        let valid_target = is_steady_erg
+            && s.target_watts.is_some_and(|t| t >= 100)
+            && s.watts.is_some_and(|w| w > 0);
 
         if valid_target && s.target_watts == prev_target && s.step_index == prev_step_idx {
             let diff = f64::from(s.watts.unwrap_or(0)) - f64::from(s.target_watts.unwrap_or(0));
@@ -333,8 +340,7 @@ pub fn compute_ride_metrics(
     planned_steps: Option<&[FlattenedStep]>,
 ) -> RideMetricsResult {
     let n = samples.len();
-    let effective_lthr =
-        lthr_bpm.or_else(|| hrmax_bpm.map(|hrmax| js_round(f64::from(hrmax) * 0.88) as u16));
+    let effective_lthr = crate::physiology::effective_lthr_bpm(lthr_bpm, hrmax_bpm);
     let mut power_series = Vec::with_capacity(n);
     let mut valid_power_series = Vec::with_capacity(n);
     let mut total_watts = 0.0_f64;
@@ -349,7 +355,7 @@ pub fn compute_ride_metrics(
     let mut cad_count = 0usize;
     let mut hr_zones = HrZoneSeconds::default();
 
-    let hrmax_threshold = hrmax_bpm.map(|h| 0.90 * f64::from(h));
+    let hrmax_threshold = hrmax_bpm.filter(|&h| h > 0).map(|h| 0.90 * f64::from(h));
 
     // Some(0) is coasting (sensor present); None is a dropout. Files with no positive
     // power at all are treated as power-less so they never emit power metrics.
@@ -382,18 +388,7 @@ pub fn compute_ride_metrics(
                     time_gt_90_hrmax += 1;
                 }
                 if let Some(lthr) = effective_lthr.filter(|l| *l > 0) {
-                    let pct = (hrf / f64::from(lthr)) * 100.0;
-                    if pct < 81.0 {
-                        hr_zones.z1 += 1;
-                    } else if pct < 90.0 {
-                        hr_zones.z2 += 1;
-                    } else if pct < 94.0 {
-                        hr_zones.z3 += 1;
-                    } else if pct < 100.0 {
-                        hr_zones.z4 += 1;
-                    } else {
-                        hr_zones.z5 += 1;
-                    }
+                    add_hr_zone_seconds(&mut hr_zones, hrf, f64::from(lthr), 1);
                 }
             }
             None => {
@@ -448,6 +443,8 @@ pub fn compute_ride_metrics(
     } else {
         0.0
     };
+    // Active recorded samples (not wall-clock elapsed) so pause gaps don't inflate TSS.
+    let duration_s = n as u32;
     let moving_s = if samples
         .iter()
         .any(|s| s.speed_kph.is_some_and(|speed| speed > 0.5))
@@ -457,10 +454,8 @@ pub fn compute_ride_metrics(
             .filter(|s| s.speed_kph.is_some_and(|speed| speed > 0.5))
             .count() as u32
     } else {
-        elapsed_s
+        duration_s
     };
-    // Active recorded samples (not wall-clock elapsed) so pause gaps don't inflate TSS.
-    let duration_s = n as u32;
     let tss = if let Some(np) = np_raw.filter(|_| ftp_watts > 0) {
         to_fixed_dp(
             (((f64::from(duration_s)) * np * (np / ftp_f)) / (ftp_f * 3600.0)) * 100.0,

@@ -94,22 +94,49 @@ struct EncodedWorkoutStep {
     intensity: u8,
 }
 
+fn transliterate_ascii(c: char) -> &'static str {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => "a",
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => "A",
+        'ç' => "c",
+        'Ç' => "C",
+        'è' | 'é' | 'ê' | 'ë' => "e",
+        'È' | 'É' | 'Ê' | 'Ë' => "E",
+        'ì' | 'í' | 'î' | 'ï' => "i",
+        'Ì' | 'Í' | 'Î' | 'Ï' => "I",
+        'ñ' => "n",
+        'Ñ' => "N",
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' => "o",
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => "O",
+        'ù' | 'ú' | 'û' | 'ü' => "u",
+        'Ù' | 'Ú' | 'Û' | 'Ü' => "U",
+        'ý' | 'ÿ' => "y",
+        'Ý' => "Y",
+        'œ' => "oe",
+        'Œ' => "OE",
+        'æ' => "ae",
+        'Æ' => "AE",
+        '—' | '–' => "-",
+        '’' | '‘' => "'",
+        '“' | '”' => "\"",
+        _ => " ",
+    }
+}
+
 fn encode_fixed_ascii(text: &str, fixed_len: usize) -> Vec<u8> {
     if fixed_len == 0 {
         return Vec::new();
     }
     let mut out = vec![0u8; fixed_len];
-    let clean: String = text
-        .chars()
-        .map(|c| {
-            let code = c as u32;
-            if (0x20..=0x7e).contains(&code) {
-                c
-            } else {
-                ' '
-            }
-        })
-        .collect();
+    let mut clean = String::with_capacity(text.len());
+    for c in text.chars() {
+        let code = c as u32;
+        if (0x20..=0x7e).contains(&code) {
+            clean.push(c);
+        } else {
+            clean.push_str(transliterate_ascii(c));
+        }
+    }
     let trimmed = clean.trim();
     let max_chars = fixed_len.saturating_sub(1);
     for (i, b) in trimmed.as_bytes().iter().take(max_chars).enumerate() {
@@ -161,9 +188,13 @@ fn build_run_step(
             if fast_pace.is_finite() && slow_pace.is_finite() && fast_pace > 0.0 && slow_pace > 0.0
             {
                 target_type = fit_wkt_step_target::SPEED;
-                custom_target_low = js_round((1000.0 / slow_pace) * 1000.0).max(100.0) as u32;
-                custom_target_high = (js_round((1000.0 / fast_pace) * 1000.0) as u32)
-                    .max(custom_target_low.saturating_add(10));
+                custom_target_low = js_round((1000.0 / slow_pace) * 1000.0)
+                    .clamp(100.0, f64::from(u32::MAX - 1))
+                    as u32;
+                custom_target_high = (js_round((1000.0 / fast_pace) * 1000.0)
+                    .clamp(100.0, f64::from(u32::MAX - 1))
+                    as u32)
+                    .max(custom_target_low.saturating_add(10).min(u32::MAX - 1));
             }
         } else if step.pace_zone.is_some() {
             let center_pace = estimate_run_step_pace_s_per_km(step, threshold_pace_s_per_km);
@@ -172,9 +203,13 @@ fn build_run_step(
             if fast_pace.is_finite() && slow_pace.is_finite() && fast_pace > 0.0 && slow_pace > 0.0
             {
                 target_type = fit_wkt_step_target::SPEED;
-                custom_target_low = js_round((1000.0 / slow_pace) * 1000.0).max(100.0) as u32;
-                custom_target_high = (js_round((1000.0 / fast_pace) * 1000.0) as u32)
-                    .max(custom_target_low.saturating_add(10));
+                custom_target_low = js_round((1000.0 / slow_pace) * 1000.0)
+                    .clamp(100.0, f64::from(u32::MAX - 1))
+                    as u32;
+                custom_target_high = (js_round((1000.0 / fast_pace) * 1000.0)
+                    .clamp(100.0, f64::from(u32::MAX - 1))
+                    as u32)
+                    .max(custom_target_low.saturating_add(10).min(u32::MAX - 1));
             }
         } else if let Some([h0, h1]) = step.hr_range_bpm {
             let low_hr = h0.min(h1);
@@ -283,6 +318,9 @@ fn build_workout_steps(
             for step in &run_spec.steps {
                 match step {
                     RunWorkoutStep::Repeat(rep) => {
+                        if rep.steps.is_empty() {
+                            continue;
+                        }
                         let start_index = steps.len() as u32;
                         for inner in &rep.steps {
                             steps.push(build_run_step(
@@ -374,6 +412,9 @@ fn build_workout_steps(
             for step in &bike_spec.steps {
                 match step {
                     WorkoutStep::Repeat(rep) => {
+                        if rep.steps.is_empty() {
+                            continue;
+                        }
                         let start_index = steps.len() as u32;
                         for inner in &rep.steps {
                             steps.push(build_cycling_step(inner, steps.len() as u16, ftp_watts));
@@ -425,14 +466,15 @@ pub fn encode_workout_to_fit(spec: &AnyWorkoutSpec, options: &EncodeFitWorkoutOp
     let ftp_watts = options.ftp_watts.filter(|&w| w > 50).unwrap_or(250);
     let threshold_pace = options
         .threshold_pace_s_per_km
-        .filter(|&p| p >= 150.0)
+        .filter(|&p| p.is_finite() && (150.0..=720.0).contains(&p))
         .unwrap_or(DEFAULT_THRESHOLD_PACE_S_PER_KM);
     let created_unix_s = options
         .created_at_iso
         .as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map_or_else(|| Utc::now().timestamp(), |dt| dt.timestamp());
-    let fit_timestamp = (created_unix_s - FIT_EPOCH_UNIX_S).max(1) as u32;
+    let fit_timestamp =
+        (created_unix_s - FIT_EPOCH_UNIX_S).clamp(1, i64::from(u32::MAX - 1)) as u32;
 
     let (sport, sub_sport, steps) = build_workout_steps(spec, ftp_watts, threshold_pace);
     let mut data: Vec<u8> = Vec::new();
@@ -544,36 +586,51 @@ pub fn encode_workout_to_fit(spec: &AnyWorkoutSpec, options: &EncodeFitWorkoutOp
     out
 }
 
+const MAX_DECODED_WORKOUT_FIT_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
-    if bytes.len() < 16 {
-        return DecodedFitWorkout {
-            valid_header: false,
-            valid_header_crc: false,
-            valid_file_crc: false,
-            file_type: None,
-            sport: None,
-            sub_sport: None,
-            workout_name: None,
-            num_valid_steps: None,
-            steps: Vec::new(),
-        };
+    let invalid = || DecodedFitWorkout {
+        valid_header: false,
+        valid_header_crc: false,
+        valid_file_crc: false,
+        file_type: None,
+        sport: None,
+        sub_sport: None,
+        workout_name: None,
+        num_valid_steps: None,
+        steps: Vec::new(),
+    };
+    if bytes.len() < 14 || bytes.len() > MAX_DECODED_WORKOUT_FIT_BYTES {
+        return invalid();
     }
 
     let header_size = usize::from(bytes[0]);
     let data_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
-    let valid_header = header_size == 14
+    let valid_header = (header_size == 12 || header_size == 14)
         && &bytes[8..12] == b".FIT"
         && header_size
             .checked_add(data_size)
             .and_then(|n| n.checked_add(2))
             == Some(bytes.len());
+    if !valid_header {
+        return invalid();
+    }
+    let header_crc_stored = if header_size == 14 {
+        u16::from_le_bytes([bytes[12], bytes[13]])
+    } else {
+        0
+    };
     let expected_header_crc = compute_fit_crc16(bytes, 0, 12);
     let valid_header_crc =
-        valid_header && u16::from_le_bytes([bytes[12], bytes[13]]) == expected_header_crc;
+        header_size == 12 || header_crc_stored == 0 || header_crc_stored == expected_header_crc;
     let data_end = bytes.len().min(header_size.saturating_add(data_size));
-    let expected_file_crc = compute_fit_crc16(bytes, 0, data_end);
-    let valid_file_crc = valid_header
-        && data_end + 2 <= bytes.len()
+    let crc_start = if header_size == 14 && header_crc_stored != 0 {
+        0
+    } else {
+        header_size
+    };
+    let expected_file_crc = compute_fit_crc16(bytes, crc_start, data_end);
+    let valid_file_crc = data_end + 2 <= bytes.len()
         && u16::from_le_bytes([bytes[data_end], bytes[data_end + 1]]) == expected_file_crc;
 
     struct Def {
@@ -658,6 +715,15 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
         let Some(def) = defs.get(&local_num) else {
             break;
         };
+        let record_byte_len = def
+            .fields
+            .iter()
+            .map(|&(_, s)| usize::from(s))
+            .sum::<usize>()
+            .saturating_add(def.dev_data_size);
+        if record_byte_len == 0 {
+            break;
+        }
         let mut step_rec = DecodedFitWorkoutStep {
             message_index: 0,
             name: String::new(),
@@ -669,11 +735,13 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
             custom_target_high: 0,
             intensity: 0,
         };
+        let mut truncated = false;
 
         for &(fnum, fsize_u8) in &def.fields {
             let fsize = usize::from(fsize_u8);
             if cursor + fsize > data_end {
                 cursor = data_end;
+                truncated = true;
                 break;
             }
             let off = cursor;
@@ -726,7 +794,10 @@ pub fn decode_fit_workout(bytes: &[u8]) -> DecodedFitWorkout {
             }
         }
 
-        cursor = cursor.saturating_add(def.dev_data_size).min(data_end);
+        if truncated || cursor.saturating_add(def.dev_data_size) > data_end {
+            break;
+        }
+        cursor = cursor.saturating_add(def.dev_data_size);
 
         if def.global_msg == 27 && !def.fields.is_empty() && steps.len() < 1_000 {
             steps.push(step_rec);

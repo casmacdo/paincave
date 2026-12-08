@@ -97,10 +97,18 @@ pub fn compute_daily_pmc(
     let mut ctl_history: VecDeque<f64> = VecDeque::with_capacity(8);
     if let Some(window) = opts.prior_ctl_window {
         let skip = window.len().saturating_sub(7);
-        for val in window.into_iter().skip(skip) {
-            if val.is_finite() {
-                ctl_history.push_back(val);
+        let tail: Vec<f64> = window
+            .into_iter()
+            .skip(skip)
+            .map(|val| if val.is_finite() { val } else { 0.0 })
+            .collect();
+        if !tail.is_empty() && tail.len() < 7 {
+            for _ in 0..(7 - tail.len()) {
+                ctl_history.push_back(0.0);
             }
+        }
+        for val in tail {
+            ctl_history.push_back(val);
         }
     }
     let mut out = Vec::with_capacity(all_days.len());

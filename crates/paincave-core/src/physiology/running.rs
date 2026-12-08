@@ -79,6 +79,8 @@ const MAX_PLAUSIBLE_SPEED_MPS: f64 = 12.0;
 /// Per-sample dt clamp (seconds) so pauses don't dominate zone time while allowing Smart Recording.
 const MAX_ZONE_SAMPLE_DT_S: u32 = 10;
 const MIN_HR_COVERAGE_FOR_HRTSS: f64 = 0.70;
+const MAX_PLAUSIBLE_RUN_DISTANCE_M: f64 = 1_000_000.0;
+const MAX_GPS_STEP_SPEED_MPS: f64 = 12.0;
 
 /// Time-weighted HR zones: each sample counts for the gap to the next one (clamped to 1..=10s).
 fn compute_weighted_hr_zones(samples: &[TelemetrySample], lthr_bpm: Option<u16>) -> HrZoneSeconds {
@@ -97,18 +99,7 @@ fn compute_weighted_hr_zones(samples: &[TelemetrySample], lthr_bpm: Option<u16>)
             (None, None) => 1,
         };
         let dt = gap.clamp(1, MAX_ZONE_SAMPLE_DT_S);
-        let pct = (f64::from(hr) / lthr_f) * 100.0;
-        if pct < 81.0 {
-            zones.z1 += dt;
-        } else if pct < 90.0 {
-            zones.z2 += dt;
-        } else if pct < 94.0 {
-            zones.z3 += dt;
-        } else if pct < 100.0 {
-            zones.z4 += dt;
-        } else {
-            zones.z5 += dt;
-        }
+        crate::physiology::metrics::add_hr_zone_seconds(&mut zones, f64::from(hr), lthr_f, dt);
     }
     zones
 }
@@ -181,21 +172,25 @@ fn build_cumulative_points(samples: &[TelemetrySample]) -> Vec<CumulativePoint> 
         let dt = prev.map_or(1, |p| s.t_s.saturating_sub(p.t_s).max(1));
         let mut delta_dist = 0.0_f64;
 
-        if let Some(d) = s.distance_m.filter(|d| d.is_finite() && *d >= cum_dist) {
-            delta_dist = d - cum_dist;
-            cum_dist = d;
+        if let Some(d) = s
+            .distance_m
+            .filter(|d| d.is_finite() && *d >= 0.0 && *d <= MAX_PLAUSIBLE_RUN_DISTANCE_M)
+        {
+            delta_dist = (d - cum_dist).max(0.0);
+            cum_dist = cum_dist.max(d);
         } else if let (Some(p), Some(lat), Some(lon)) = (prev, s.lat_deg, s.lon_deg)
             && let (Some(p_lat), Some(p_lon)) = (p.lat_deg, p.lon_deg)
-            && lat.is_finite()
-            && lon.is_finite()
-            && p_lat.is_finite()
-            && p_lon.is_finite()
+            && crate::physiology::is_valid_gps_coord(lat, lon)
+            && crate::physiology::is_valid_gps_coord(p_lat, p_lon)
         {
-            delta_dist = haversine_m(p_lat, p_lon, lat, lon);
-            cum_dist += delta_dist;
+            let seg = haversine_m(p_lat, p_lon, lat, lon);
+            if seg.is_finite() && seg <= MAX_GPS_STEP_SPEED_MPS * f64::from(dt) {
+                delta_dist = seg;
+                cum_dist = (cum_dist + delta_dist).min(MAX_PLAUSIBLE_RUN_DISTANCE_M);
+            }
         } else if let Some(spd) = s.speed_kph.filter(|v| v.is_finite() && *v > 0.0) {
             delta_dist = (spd / 3.6) * f64::from(dt);
-            cum_dist += delta_dist;
+            cum_dist = (cum_dist + delta_dist).min(MAX_PLAUSIBLE_RUN_DISTANCE_M);
         }
 
         let raw_speed_mps = if let Some(spd) = s.speed_kph.filter(|v| v.is_finite() && *v > 0.0) {
@@ -434,12 +429,10 @@ fn build_auto_1km_splits(points: &[CumulativePoint]) -> Vec<RunningLapSummary> {
         };
 
     for (i, pt) in points.iter().enumerate().skip(1) {
-        if pt.dist_m >= next_km {
+        if pt.dist_m.is_finite() && pt.dist_m >= next_km {
             finalize_split(start_idx, i, splits.len(), &mut splits);
             start_idx = i;
-            while pt.dist_m >= next_km {
-                next_km += 1000.0;
-            }
+            next_km = ((pt.dist_m / 1000.0).floor() + 1.0) * 1000.0;
         }
     }
     if start_idx < points.len() - 1 {
@@ -561,11 +554,8 @@ pub fn compute_running_metrics(
             .count() as f64
             / samples.len() as f64
     };
-    let derived_lthr = thresholds.lthr_bpm.or_else(|| {
-        thresholds
-            .hrmax_bpm
-            .map(|h| js_round(f64::from(h) * 0.88) as u16)
-    });
+    let derived_lthr =
+        crate::physiology::effective_lthr_bpm(thresholds.lthr_bpm, thresholds.hrmax_bpm);
     let hr_zones = compute_weighted_hr_zones(samples, derived_lthr);
 
     let hours = f64::from(duration_s) / 3600.0;
@@ -580,13 +570,10 @@ pub fn compute_running_metrics(
             to_fixed_dp(hours * intensity_factor * intensity_factor * 100.0, 1),
             RunningTssMethod::Rtss,
         )
-    } else if let Some(ahr) = avg_hr
+    } else if let (Some(ahr), Some(lthr_val)) = (avg_hr, derived_lthr)
         && hr_coverage >= MIN_HR_COVERAGE_FOR_HRTSS
-        && (thresholds.lthr_bpm.is_some() || thresholds.hrmax_bpm.is_some())
     {
-        let lthr = f64::from(thresholds.lthr_bpm.unwrap_or_else(|| {
-            js_round(f64::from(thresholds.hrmax_bpm.unwrap_or(190)) * 0.88) as u16
-        }));
+        let lthr = f64::from(lthr_val);
         let hr_rest = f64::from(thresholds.hrrest_bpm.unwrap_or(52));
         let hr_ratio = ((f64::from(ahr) - hr_rest) / (lthr - hr_rest).max(40.0)).clamp(0.4, 1.15);
         (
@@ -605,8 +592,10 @@ pub fn compute_running_metrics(
                 let clean_gain = l.elevation_gain_m.filter(|v| v.is_finite() && *v >= 0.0);
                 let clean_loss = l.elevation_loss_m.filter(|v| v.is_finite() && *v >= 0.0);
                 let clean_pace = l.avg_pace_s_per_km.filter(|v| v.is_finite() && *v > 0.0);
-                let grade_pct = match (clean_dist, clean_gain) {
-                    (Some(d), Some(g)) if d > 20.0 => ((g - clean_loss.unwrap_or(0.0)) / d) * 100.0,
+                let grade_pct = match clean_dist {
+                    Some(d) if d > 20.0 && (clean_gain.is_some() || clean_loss.is_some()) => {
+                        ((clean_gain.unwrap_or(0.0) - clean_loss.unwrap_or(0.0)) / d) * 100.0
+                    }
                     _ => 0.0,
                 };
                 let lap_gap =

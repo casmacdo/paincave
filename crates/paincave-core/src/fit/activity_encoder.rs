@@ -25,29 +25,42 @@ fn compute_interval_laps(
     metrics: &RideMetricsResult,
     start_fit_ts: u32,
 ) -> Vec<LapSummary> {
+    let mut bounds_by_step: std::collections::HashMap<usize, (usize, usize, Option<u16>)> =
+        std::collections::HashMap::new();
+    for (i, s) in samples.iter().enumerate() {
+        let Some(step_idx) = s.step_index else {
+            continue;
+        };
+        bounds_by_step
+            .entry(step_idx)
+            .and_modify(|(_, last, max_p)| {
+                *last = i;
+                if let Some(w) = s.watts {
+                    *max_p = Some(max_p.map_or(w, |m| m.max(w)));
+                }
+            })
+            .or_insert((i, i, s.watts));
+    }
+
     let mut laps = Vec::new();
     for interval in &metrics.intervals {
-        let idxs: Vec<usize> = samples
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.step_index == Some(interval.step_index))
-            .map(|(i, _)| i)
-            .collect();
-        let (Some(&first), Some(&last)) = (idxs.first(), idxs.last()) else {
+        let Some(&(first, last, max_power)) = bounds_by_step.get(&interval.step_index) else {
             continue;
         };
         let before = first.checked_sub(1).map_or(0.0, |i| distances_m[i]);
-        let max_power = idxs.iter().filter_map(|&i| samples[i].watts).max();
         laps.push(LapSummary {
             start_ts: start_fit_ts.saturating_add(samples[first].t_s),
-            elapsed_s: samples[last].t_s.saturating_sub(samples[first].t_s) + 1,
+            elapsed_s: samples[last]
+                .t_s
+                .saturating_sub(samples[first].t_s)
+                .saturating_add(1),
             timer_s: interval.actual_duration_s,
             distance_m: (distances_m[last] - before).max(0.0),
             avg_hr: interval.avg_hr.map_or(0xff, |h| h.min(254) as u8),
             max_hr: interval.max_hr.map_or(0xff, |h| h.min(254) as u8),
             avg_cadence: interval.avg_cadence.map_or(0xff, |c| c.min(254) as u8),
-            avg_power: interval.actual_avg_watts.unwrap_or(0xffff),
-            max_power: max_power.unwrap_or(0xffff),
+            avg_power: interval.actual_avg_watts.map_or(0xffff, |w| w.min(65534)),
+            max_power: max_power.map_or(0xffff, |w| w.min(65534)),
         });
     }
     laps.sort_by_key(|lap| lap.start_ts);
@@ -161,8 +174,8 @@ pub fn encode_cycling_fit(
 
     for s in samples {
         let ts = start_fit_ts.saturating_add(s.t_s);
-        let hr = s.hr_bpm.filter(|h| *h > 0).unwrap_or(0xff);
-        let cad = s.cadence_rpm.unwrap_or(0xff);
+        let hr = s.hr_bpm.filter(|h| *h > 0).map_or(0xff, |h| h.min(254));
+        let cad = s.cadence_rpm.map_or(0xff, |c| c.min(254));
         let speed_ms = s
             .speed_kph
             .filter(|k| k.is_finite() && *k >= 0.0)
@@ -200,7 +213,7 @@ pub fn encode_cycling_fit(
         }
         let dist_cm = (dist_m * 100.0).round().clamp(0.0, (u32::MAX - 1) as f64) as u32;
         let speed_mms = speed_ms.map_or(0xffff, |ms| (ms * 1000.0).round().min(65534.0) as u16);
-        let power = s.watts.unwrap_or(0xffff);
+        let power = s.watts.map_or(0xffff, |w| w.min(65534));
         if let Some(w) = s.watts {
             max_power = Some(max_power.map_or(w, |m| m.max(w)));
         }
@@ -257,9 +270,9 @@ pub fn encode_cycling_fit(
     let avg_hr_u8 = metrics.avg_hr.map_or(0xff, |h| h.min(254) as u8);
     let max_hr_u8 = metrics.max_hr.map_or(0xff, |h| h.min(254) as u8);
     let avg_cad_u8 = metrics.avg_cadence.map_or(0xff, |c| c.min(254) as u8);
-    let avg_pwr_u16 = metrics.avg_power.unwrap_or(0xffff);
-    let max_pwr_u16 = max_power.unwrap_or(0xffff);
-    let np_u16 = metrics.np_watts.unwrap_or(0xffff);
+    let avg_pwr_u16 = metrics.avg_power.map_or(0xffff, |w| w.min(65534));
+    let max_pwr_u16 = max_power.map_or(0xffff, |w| w.min(65534));
+    let np_u16 = metrics.np_watts.map_or(0xffff, |w| w.min(65534));
     let tss_tenths = if metrics.tss.is_finite() {
         (metrics.tss * 10.0).round().clamp(0.0, 65534.0) as u16
     } else {

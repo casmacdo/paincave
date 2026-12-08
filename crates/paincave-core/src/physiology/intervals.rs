@@ -21,7 +21,7 @@ pub fn compute_interval_executions(
 
     planned_steps
         .iter()
-        .map(|step| {
+        .filter_map(|step| {
             let target_watts = match (step.mode, step.watts_start, step.watts_end) {
                 (WorkoutStepMode::Erg, Some(s), Some(e)) => {
                     Some(js_round((f64::from(s) + f64::from(e)) / 2.0) as u16)
@@ -33,12 +33,15 @@ pub fn compute_interval_executions(
             let step_samples = by_step.get(&step.step_index);
             let actual_duration = step_samples.map_or(0, Vec::len) as u32;
             if actual_duration == 0 {
-                return IntervalExecution {
+                if open_ended {
+                    return None;
+                }
+                return Some(IntervalExecution {
                     step_index: step.step_index,
                     label: step.label.clone(),
                     mode: step.mode,
                     is_work_interval: step.is_work_interval,
-                    planned_duration_s: if open_ended { 0 } else { step.duration_s },
+                    planned_duration_s: step.duration_s,
                     actual_duration_s: 0,
                     target_watts,
                     actual_avg_watts: None,
@@ -49,7 +52,7 @@ pub fn compute_interval_executions(
                     avg_cadence: None,
                     erg_bias_pct: 100,
                     status: IntervalStatus::Skipped,
-                };
+                });
             }
 
             let list = step_samples.map(Vec::as_slice).unwrap_or(&[]);
@@ -118,7 +121,7 @@ pub fn compute_interval_executions(
                 IntervalStatus::Partial
             };
 
-            IntervalExecution {
+            Some(IntervalExecution {
                 step_index: step.step_index,
                 label: step.label.clone(),
                 mode: step.mode,
@@ -150,7 +153,7 @@ pub fn compute_interval_executions(
                     100
                 },
                 status,
-            }
+            })
         })
         .collect()
 }

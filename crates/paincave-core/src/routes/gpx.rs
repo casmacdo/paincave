@@ -9,12 +9,14 @@ use crate::protocol::{RoutePoint, TelemetrySample};
 const MAX_GPX_BYTES: usize = 5 * 1024 * 1024;
 const MAX_GPX_RAW_POINTS: usize = 100_000;
 
-static RE_GPX_TRK_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<trk\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>")
-        .unwrap_or_else(|_| unreachable!())
+static RE_GPX_TRK_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<trk\b[^>]*>([\s\S]*?)</trk>").unwrap_or_else(|_| unreachable!())
 });
-static RE_GPX_META_NAME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)<metadata\b[^>]*>[\s\S]*?<name\b[^>]*>([\s\S]*?)</name>")
+static RE_GPX_META_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<metadata\b[^>]*>([\s\S]*?)</metadata>").unwrap_or_else(|_| unreachable!())
+});
+static RE_GPX_NESTED_PT_OR_WPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:trkpt|rtept|wpt)\b[^>]*>[\s\S]*?</(?:trkpt|rtept|wpt)>")
         .unwrap_or_else(|_| unreachable!())
 });
 static RE_GPX_ANY_NAME: LazyLock<Regex> = LazyLock::new(|| {
@@ -278,12 +280,24 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
     if gpx_xml.len() > MAX_GPX_BYTES {
         return Err("GPX file exceeds 5 MiB size limit".to_string());
     }
-    let parsed_name = [&RE_GPX_TRK_NAME, &RE_GPX_META_NAME, &RE_GPX_ANY_NAME]
-        .iter()
-        .find_map(|re| {
-            re.captures(gpx_xml)
+    let extract_block_name = |re: &Regex| -> Option<String> {
+        let block = re.captures(gpx_xml)?.get(1)?.as_str();
+        let stripped = RE_GPX_NESTED_PT_OR_WPT.replace_all(block, "");
+        let name = RE_GPX_ANY_NAME
+            .captures(&stripped)?
+            .get(1)
+            .map(|m| unescape_xml(m.as_str().trim()))?;
+        (!name.is_empty()).then_some(name)
+    };
+    let parsed_name = extract_block_name(&RE_GPX_TRK_BLOCK)
+        .or_else(|| extract_block_name(&RE_GPX_META_BLOCK))
+        .or_else(|| {
+            let stripped = RE_GPX_NESTED_PT_OR_WPT.replace_all(gpx_xml, "");
+            RE_GPX_ANY_NAME
+                .captures(&stripped)
                 .and_then(|c| c.get(1))
                 .map(|m| unescape_xml(m.as_str().trim()))
+                .filter(|s| !s.is_empty())
         })
         .unwrap_or_default();
 

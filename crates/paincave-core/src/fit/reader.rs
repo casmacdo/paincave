@@ -246,7 +246,8 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
 
     let mut cursor = header_size;
     let mut last_timestamp = 0u32;
-    let mut start_time_fit: Option<u32> = None;
+    let mut file_time_created: Option<u32> = None;
+    let mut session_start_time: Option<u32> = None;
     let mut sport_code: Option<u8> = None;
     let mut sub_sport: Option<u8> = None;
     let mut total_distance_m: Option<f64> = None;
@@ -327,7 +328,13 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         let Some(def) = local_defs.get(&local_num) else {
             break;
         };
-        if def.fields.is_empty() && def.dev_bytes == 0 {
+        let record_byte_len = def
+            .fields
+            .iter()
+            .map(|f| usize::from(f.size))
+            .sum::<usize>()
+            .saturating_add(def.dev_bytes);
+        if record_byte_len == 0 {
             return Err("Malformed FIT file: zero-length data record definition".to_string());
         }
 
@@ -349,7 +356,8 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         let mut watts: Option<u16> = None;
         let mut hr: Option<u8> = None;
         let mut cadence: Option<u8> = None;
-        let mut speed_kph: Option<f64> = None;
+        let mut legacy_speed_kph: Option<f64> = None;
+        let mut enhanced_speed_kph: Option<f64> = None;
         let mut distance_m: Option<f64> = None;
         let mut lat_deg: Option<f64> = None;
         let mut lon_deg: Option<f64> = None;
@@ -360,18 +368,21 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         let mut lap_elapsed_s: Option<u32> = None;
         let mut lap_timer_s: Option<u32> = None;
         let mut lap_distance_m: Option<f64> = None;
-        let mut lap_avg_speed_mps: Option<f64> = None;
+        let mut lap_legacy_avg_speed_mps: Option<f64> = None;
+        let mut lap_enhanced_avg_speed_mps: Option<f64> = None;
         let mut lap_avg_hr: Option<u16> = None;
         let mut lap_max_hr: Option<u16> = None;
         let mut lap_avg_cadence: Option<u16> = None;
         let mut lap_avg_power: Option<u16> = None;
         let mut lap_ascent_m: Option<f64> = None;
         let mut lap_descent_m: Option<f64> = None;
+        let mut truncated = false;
 
         for f in &def.fields {
             let fsize = usize::from(f.size);
             if cursor + fsize > data_end {
                 cursor = data_end;
+                truncated = true;
                 break;
             }
             let field_offset = cursor;
@@ -381,11 +392,15 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                 continue;
             };
 
+            // Per FIT spec, field 253 (timestamp) on any message updates the compressed-timestamp reference.
+            if f.field_num == 253 && fsize == 4 && val != u32::MAX {
+                last_timestamp = val;
+            }
+
             match def.global_msg_num {
                 20 => match (f.field_num, fsize) {
                     (253, 4) if val != u32::MAX => {
                         ts = Some(val);
-                        last_timestamp = val;
                     }
                     (0, 4) => {
                         if let Some(semi) = read_sint32(fit_bytes, field_offset, def.little_endian)
@@ -414,10 +429,10 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                     }
                     (7, 2) if val != 0xffff => watts = Some(val as u16),
                     (6, 2) if val != 0xffff => {
-                        speed_kph = Some(to_fixed_dp((f64::from(val) / 1000.0) * 3.6, 1));
+                        legacy_speed_kph = Some(to_fixed_dp((f64::from(val) / 1000.0) * 3.6, 1));
                     }
                     (73, 4) if val != u32::MAX => {
-                        speed_kph = Some(to_fixed_dp((f64::from(val) / 1000.0) * 3.6, 1));
+                        enhanced_speed_kph = Some(to_fixed_dp((f64::from(val) / 1000.0) * 3.6, 1));
                     }
                     _ => {}
                 },
@@ -432,9 +447,11 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                     (9, 4) if val != u32::MAX => {
                         lap_distance_m = Some(to_fixed_dp(f64::from(val) / 100.0, 2));
                     }
-                    (13, 2) if val != 0xffff => lap_avg_speed_mps = Some(f64::from(val) / 1000.0),
+                    (13, 2) if val != 0xffff => {
+                        lap_legacy_avg_speed_mps = Some(f64::from(val) / 1000.0);
+                    }
                     (110, 4) if val != u32::MAX => {
-                        lap_avg_speed_mps = Some(f64::from(val) / 1000.0);
+                        lap_enhanced_avg_speed_mps = Some(f64::from(val) / 1000.0);
                     }
                     (15, 1) if val != 0xff => lap_avg_hr = Some(val as u16),
                     (16, 1) if val != 0xff => lap_max_hr = Some(val as u16),
@@ -445,8 +462,8 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                     _ => {}
                 },
                 18 => match (f.field_num, fsize) {
-                    (2, 4) if val != u32::MAX && start_time_fit.is_none() => {
-                        start_time_fit = Some(val);
+                    (2, 4) if val != u32::MAX && session_start_time.is_none() => {
+                        session_start_time = Some(val);
                     }
                     (5, 1) if val != 0xff && sport_code.is_none() => {
                         sport_code = Some(val as u8);
@@ -455,30 +472,43 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                         sub_sport = Some(val as u8);
                     }
                     (7, 4) if val != u32::MAX => {
-                        total_elapsed_time_s = Some(js_round(f64::from(val) / 1000.0) as u32);
+                        let s = js_round(f64::from(val) / 1000.0) as u32;
+                        total_elapsed_time_s =
+                            Some(total_elapsed_time_s.unwrap_or(0).saturating_add(s));
                     }
                     (8, 4) if val != u32::MAX => {
-                        total_timer_time_s = Some(js_round(f64::from(val) / 1000.0) as u32);
+                        let s = js_round(f64::from(val) / 1000.0) as u32;
+                        total_timer_time_s =
+                            Some(total_timer_time_s.unwrap_or(0).saturating_add(s));
                     }
                     (9, 4) if val != u32::MAX => {
-                        total_distance_m = Some(to_fixed_dp(f64::from(val) / 100.0, 2));
+                        let d = to_fixed_dp(f64::from(val) / 100.0, 2);
+                        total_distance_m =
+                            Some(to_fixed_dp(total_distance_m.unwrap_or(0.0) + d, 2));
                     }
-                    (22, 2) if val != 0xffff => total_ascent_m = Some(f64::from(val)),
-                    (23, 2) if val != 0xffff => total_descent_m = Some(f64::from(val)),
+                    (22, 2) if val != 0xffff => {
+                        total_ascent_m = Some(total_ascent_m.unwrap_or(0.0) + f64::from(val));
+                    }
+                    (23, 2) if val != 0xffff => {
+                        total_descent_m = Some(total_descent_m.unwrap_or(0.0) + f64::from(val));
+                    }
                     _ => {}
                 },
                 0 if f.field_num == 4
                     && fsize == 4
                     && val != u32::MAX
-                    && start_time_fit.is_none() =>
+                    && file_time_created.is_none() =>
                 {
-                    start_time_fit = Some(val);
+                    file_time_created = Some(val);
                 }
                 _ => {}
             }
         }
 
-        cursor = cursor.saturating_add(def.dev_bytes).min(data_end);
+        if truncated || cursor.saturating_add(def.dev_bytes) > data_end {
+            break;
+        }
+        cursor = cursor.saturating_add(def.dev_bytes);
 
         if def.global_msg_num == 20 {
             if raw_records.len() >= MAX_FIT_RECORDS {
@@ -486,18 +516,22 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                     "FIT record count exceeds maximum allowed ({MAX_FIT_RECORDS})"
                 ));
             }
-            if valid_gps_coords(lat_deg, lon_deg).is_some() {
-                has_gps = true;
-            }
+            let (clean_lat, clean_lon) = match valid_gps_coords(lat_deg, lon_deg) {
+                Some((lat, lon)) => {
+                    has_gps = true;
+                    (Some(lat), Some(lon))
+                }
+                None => (None, None),
+            };
             raw_records.push(RawRecord {
                 ts,
                 watts,
                 hr,
                 cadence,
-                speed_kph,
+                speed_kph: enhanced_speed_kph.or(legacy_speed_kph),
                 distance_m,
-                lat_deg,
-                lon_deg,
+                lat_deg: clean_lat,
+                lon_deg: clean_lon,
                 elevation_m: enhanced_elevation_m.or(legacy_elevation_m),
             });
         } else if def.global_msg_num == 19 {
@@ -507,6 +541,7 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
                 ));
             }
             let duration_s = lap_timer_s.or(lap_elapsed_s).unwrap_or(0);
+            let lap_avg_speed_mps = lap_enhanced_avg_speed_mps.or(lap_legacy_avg_speed_mps);
             let resolved_speed = lap_avg_speed_mps.or_else(|| match (lap_distance_m, duration_s) {
                 (Some(d), dur) if dur > 0 => Some(d / f64::from(dur)),
                 _ => None,
@@ -532,7 +567,8 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         }
     }
 
-    let first_ts = raw_records.iter().find_map(|r| r.ts).or(start_time_fit);
+    let first_record_ts = raw_records.iter().find_map(|r| r.ts);
+    let first_ts = first_record_ts.or(session_start_time).or(file_time_created);
     let samples = raw_records
         .into_iter()
         .enumerate()
@@ -557,7 +593,7 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
         })
         .collect();
 
-    let resolved_start = start_time_fit.or(first_ts);
+    let resolved_start = session_start_time.or(first_record_ts).or(file_time_created);
     Ok(ParsedFitRide {
         start_time_iso: resolved_start.map(fit_timestamp_to_iso),
         sport: map_fit_sport_code(sport_code, sub_sport),

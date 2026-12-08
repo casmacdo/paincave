@@ -134,24 +134,30 @@ pub fn map_archive_sport_name(raw_type: &str) -> (ArchiveSport, Option<String>) 
     let s = raw_type
         .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
         .to_lowercase();
-    if s.contains("run") || s.contains("jog") {
-        let sub = if s.contains("trail") {
+    if s.contains("run") || s.contains("jog") || s.contains("course") {
+        let sub = if s.contains("trail") || s.contains("sentier") {
             "trail"
-        } else if s.contains("treadmill") {
+        } else if s.contains("treadmill") || s.contains("tapis") {
             "treadmill"
-        } else if s.contains("virtual") {
+        } else if s.contains("virtual") || s.contains("virtuel") {
             "virtual_activity"
         } else {
             "road"
         };
         return (ArchiveSport::Running, Some(sub.to_string()));
     }
-    if s.contains("ride") || s.contains("cycl") || s.contains("bik") || s.contains("velomobile") {
-        let sub = if s.contains("virtual") {
+    if s.contains("ride")
+        || s.contains("cycl")
+        || s.contains("bik")
+        || s.contains("velomobile")
+        || s.contains("vélo")
+        || s.contains("velo")
+    {
+        let sub = if s.contains("virtual") || s.contains("virtuel") {
             "virtual_activity"
-        } else if s.contains("mountain") || s.contains("mtb") {
+        } else if s.contains("mountain") || s.contains("mtb") || s.contains("vtt") {
             "mountain"
-        } else if s.contains("gravel") {
+        } else if s.contains("gravel") || s.contains("gravier") {
             "gravel"
         } else {
             "road"
@@ -162,6 +168,8 @@ pub fn map_archive_sport_name(raw_type: &str) -> (ArchiveSport, Option<String>) 
         || s.contains("strength")
         || s.contains("crossfit")
         || s.contains("workout")
+        || s.contains("musculation")
+        || s.contains("poids")
     {
         return (
             ArchiveSport::Strength,
@@ -172,6 +180,9 @@ pub fn map_archive_sport_name(raw_type: &str) -> (ArchiveSport, Option<String>) 
         || s.contains("pilates")
         || s.contains("stretch")
         || s.contains("mobility")
+        || s.contains("mobilit")
+        || s.contains("étirement")
+        || s.contains("etirement")
     {
         return (ArchiveSport::Mobility, Some("mobility".to_string()));
     }
@@ -182,20 +193,18 @@ pub fn map_archive_sport_name(raw_type: &str) -> (ArchiveSport, Option<String>) 
 /// RFC 4180 compliant CSV parser supporting BOM, quoted commas, `""`, and CRLF.
 pub fn parse_csv_rows(csv_text: &str) -> Vec<Vec<String>> {
     let text = csv_text.strip_prefix('\u{FEFF}').unwrap_or(csv_text);
-    let chars: Vec<char> = text.chars().collect();
+    let mut chars = text.chars().peekable();
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
-    let mut i = 0usize;
 
-    while i < chars.len() {
-        let ch = chars[i];
+    while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '"' {
-                if chars.get(i + 1) == Some(&'"') {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
                     field.push('"');
-                    i += 2;
                     continue;
                 }
                 in_quotes = false;
@@ -207,8 +216,8 @@ pub fn parse_csv_rows(csv_text: &str) -> Vec<Vec<String>> {
         } else if ch == ',' {
             row.push(std::mem::take(&mut field));
         } else if ch == '\r' {
-            if chars.get(i + 1) == Some(&'\n') {
-                i += 1;
+            if chars.peek() == Some(&'\n') {
+                chars.next();
             }
             row.push(std::mem::take(&mut field));
             rows.push(std::mem::take(&mut row));
@@ -218,7 +227,6 @@ pub fn parse_csv_rows(csv_text: &str) -> Vec<Vec<String>> {
         } else {
             field.push(ch);
         }
-        i += 1;
     }
 
     if !field.is_empty() || !row.is_empty() {
@@ -229,10 +237,24 @@ pub fn parse_csv_rows(csv_text: &str) -> Vec<Vec<String>> {
 }
 
 fn parse_optional_num(raw: Option<&str>) -> Option<f64> {
-    let cleaned = raw?.trim().replace(',', "");
-    if cleaned.is_empty() {
+    let s = raw?.trim();
+    if s.is_empty() {
         return None;
     }
+    let cleaned = if s.contains(',') && !s.contains('.') {
+        let comma_count = s.chars().filter(|&c| c == ',').count();
+        let after_comma = s.rsplit_once(',').map_or("", |(_, tail)| tail);
+        if comma_count == 1
+            && (1..=2).contains(&after_comma.len())
+            && after_comma.chars().all(|c| c.is_ascii_digit())
+        {
+            s.replace(',', ".")
+        } else {
+            s.replace(',', "")
+        }
+    } else {
+        s.replace(',', "")
+    };
     let n: f64 = cleaned.parse().ok()?;
     n.is_finite().then_some(n)
 }
@@ -578,10 +600,16 @@ pub fn parse_strava_activities_csv_checked(csv_text: &str) -> StravaCsvParseResu
             duration_s: if moving_s > 0 { moving_s } else { elapsed_s },
             elapsed_s: if elapsed_s > 0 { elapsed_s } else { moving_s },
             distance_m,
-            elevation_gain_m: parse_optional_num(cell(i_elev)),
-            avg_hr: parse_optional_num(cell(i_avg_hr)).map(|v| js_round(v).max(0.0) as u16),
-            max_hr: parse_optional_num(cell(i_max_hr)).map(|v| js_round(v).max(0.0) as u16),
-            avg_power: parse_optional_num(cell(i_avg_watts)).map(|v| js_round(v).max(0.0) as u16),
+            elevation_gain_m: parse_optional_num(cell(i_elev)).filter(|&v| v >= 0.0),
+            avg_hr: parse_optional_num(cell(i_avg_hr))
+                .filter(|&v| v > 0.0)
+                .map(|v| js_round(v) as u16),
+            max_hr: parse_optional_num(cell(i_max_hr))
+                .filter(|&v| v > 0.0)
+                .map(|v| js_round(v) as u16),
+            avg_power: parse_optional_num(cell(i_avg_watts))
+                .filter(|&v| v > 0.0)
+                .map(|v| js_round(v) as u16),
             filename,
             description: cell(i_desc).map(str::trim).unwrap_or("").to_string(),
         });
@@ -640,25 +668,35 @@ pub fn parse_garmin_wellness_export_json(payload: &serde_json::Value) -> Vec<Arc
 
         out.push(ArchiveBiometricsRow {
             day,
-            hrv_rmssd_ms: num(obj, &["lastNightAvg", "hrvRmssdMs", "weeklyAvg"]),
+            hrv_rmssd_ms: num(obj, &["lastNightAvg", "hrvRmssdMs", "weeklyAvg"])
+                .filter(|&v| v > 0.0),
             hrv_status: text(obj, &["status", "hrvStatus"]),
             resting_hr_bpm: num(
                 obj,
                 &["restingHeartRate", "restingHeartRateInBeatsPerMinute"],
             )
-            .map(|v| js_round(v).max(0.0) as u16),
+            .filter(|&v| v > 0.0)
+            .map(|v| js_round(v) as u16),
             sleep_duration_s: num(obj, &["sleepTimeSeconds", "durationInSeconds"])
-                .map(|v| js_round(v).max(0.0) as u32),
+                .filter(|&v| v > 0.0)
+                .map(|v| js_round(v) as u32),
             sleep_score: sleep_score_overall
                 .or_else(|| num(obj, &["sleepScore"]))
-                .map(|v| js_round(v).max(0.0) as u16),
+                .filter(|&v| v > 0.0)
+                .map(|v| js_round(v) as u16),
             body_battery_high: num(obj, &["bodyBatteryHighestValue", "highestBodyBattery"])
-                .map(|v| js_round(v).max(0.0) as u16),
+                .filter(|&v| (0.0..=100.0).contains(&v))
+                .map(|v| js_round(v) as u16),
             body_battery_low: num(obj, &["bodyBatteryLowestValue", "lowestBodyBattery"])
-                .map(|v| js_round(v).max(0.0) as u16),
-            stress_avg: num(obj, &["averageStressLevel"]).map(|v| js_round(v).max(0.0) as u16),
-            steps: num(obj, &["totalSteps", "steps"]).map(|v| js_round(v).max(0.0) as u32),
-            weight_kg: weight_grams.map(|w| {
+                .filter(|&v| (0.0..=100.0).contains(&v))
+                .map(|v| js_round(v) as u16),
+            stress_avg: num(obj, &["averageStressLevel"])
+                .filter(|&v| (1.0..=100.0).contains(&v))
+                .map(|v| js_round(v) as u16),
+            steps: num(obj, &["totalSteps", "steps"])
+                .filter(|&v| v >= 0.0)
+                .map(|v| js_round(v) as u32),
+            weight_kg: weight_grams.filter(|&w| w > 0.0).map(|w| {
                 if w > 400.0 {
                     to_fixed_dp(w / 1000.0, 2)
                 } else {
@@ -890,8 +928,8 @@ pub fn build_archive_activity_item(
                 "duration_fallback"
             };
             summary.variability_index = cm.variability_index;
-            summary.avg_hr = cm.avg_hr;
-            summary.max_hr = cm.max_hr;
+            summary.avg_hr = cm.avg_hr.or(summary.avg_hr);
+            summary.max_hr = cm.max_hr.or(summary.max_hr);
             summary.efficiency_factor = cm.efficiency_factor;
             summary.pw_hr_decoupling = cm.pw_hr_decoupling;
             summary.hrr_60s = cm.hrr_60s;
@@ -993,7 +1031,7 @@ fn hr_tss_applies(
     lthr_bpm: Option<u16>,
     hrmax_bpm: Option<u16>,
 ) -> bool {
-    if samples.is_empty() || (lthr_bpm.is_none() && hrmax_bpm.is_none()) {
+    if samples.is_empty() || crate::physiology::effective_lthr_bpm(lthr_bpm, hrmax_bpm).is_none() {
         return false;
     }
     let with_hr = samples

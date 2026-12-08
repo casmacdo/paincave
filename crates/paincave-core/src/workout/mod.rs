@@ -8,8 +8,8 @@ pub mod strength_schema;
 
 pub use export::{to_erg_text, to_mrc_text, to_zwo_xml};
 pub use flatten::{
-    WorkoutLoadPrediction, expand_planned_power_series, flatten_workout, predict_workout_load,
-    predict_workout_load_from_flattened,
+    MAX_FLATTENED_STEPS, WorkoutLoadPrediction, expand_planned_power_series, flatten_workout,
+    predict_workout_load, predict_workout_load_from_flattened,
 };
 pub use guardrails::{
     AnyWorkoutSpec, GuardrailResult, MultiSportGuardrailContext, MultiSportGuardrailResult,

@@ -219,9 +219,9 @@ impl AtomicStep {
                     );
                 }
                 if let Some(f) = s.target_ftp
-                    && (!f.is_finite() || f <= 0.0)
+                    && (!f.is_finite() || f <= 0.0 || f > 5.0)
                 {
-                    return Err("target_ftp must be positive and finite".to_string());
+                    return Err("target_ftp must be > 0 and <= 5.0".to_string());
                 }
                 if let Some(w) = s.target_watts
                     && (w == 0 || w > 2500)
@@ -245,8 +245,8 @@ impl AtomicStep {
                     );
                 }
                 for f in [r.start_ftp, r.end_ftp].into_iter().flatten() {
-                    if !f.is_finite() || f <= 0.0 {
-                        return Err("ramp ftp targets must be positive and finite".to_string());
+                    if !f.is_finite() || f <= 0.0 || f > 5.0 {
+                        return Err("ramp ftp targets must be > 0 and <= 5.0".to_string());
                     }
                 }
                 for w in [r.start_watts, r.end_watts].into_iter().flatten() {
@@ -455,8 +455,20 @@ impl WorkoutSpec {
         if self.steps.is_empty() || self.steps.len() > 100 {
             return Err("workout steps must contain 1..=100 entries".to_string());
         }
+        let mut expanded_steps = 0usize;
         for step in &self.steps {
             step.validate()?;
+            let add = match step {
+                WorkoutStep::Repeat(r) => usize::from(r.count).saturating_mul(r.steps.len()),
+                WorkoutStep::Atomic(_) => 1,
+            };
+            expanded_steps = expanded_steps.saturating_add(add);
+            if expanded_steps > crate::workout::flatten::MAX_FLATTENED_STEPS {
+                return Err(format!(
+                    "Workout exceeds maximum flattened step limit ({})",
+                    crate::workout::flatten::MAX_FLATTENED_STEPS
+                ));
+            }
         }
         Ok(())
     }
