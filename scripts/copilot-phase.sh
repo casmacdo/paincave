@@ -10,7 +10,7 @@ set -euo pipefail
 # Usage:
 #   ./scripts/copilot-phase.sh R0 --dry-run
 #   ./scripts/copilot-phase.sh R0
-#   ./scripts/copilot-phase.sh R1 --model claude-sonnet-5 --max-continues 20
+#   ./scripts/copilot-phase.sh R1 --model mai-code-2-flash --reasoning-effort max --max-continues 20
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -24,7 +24,8 @@ Options:
   --branch <name>          Git branch name (default: roadmap/phase-<PHASE>)
   --max-attempts <N>       Max consecutive failed attempts per task before halting (default: 3)
   --max-continues <N>      Max Copilot autopilot continuations per task (default: 15)
-  --model <name>           Copilot CLI --model override (default: COPILOT_MODEL env var or 'auto')
+  --model <name>           Copilot CLI --model override (default: COPILOT_MODEL or 'mai-code-2-flash')
+  --reasoning-effort <lvl> Copilot CLI --reasoning-effort level (default: COPILOT_REASONING_EFFORT or 'max')
   --no-commit              Do not auto-commit passing tasks on the phase branch
 EOF
   exit 0
@@ -46,7 +47,8 @@ AUTO_COMMIT=1
 BRANCH="roadmap/phase-${PHASE}"
 MAX_ATTEMPTS=3
 MAX_CONTINUES=15
-MODEL="${COPILOT_MODEL:-auto}"
+MODEL="${COPILOT_MODEL:-mai-code-2-flash}"
+REASONING_EFFORT="${COPILOT_REASONING_EFFORT:-max}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -64,6 +66,9 @@ while [[ $# -gt 0 ]]; do
     --model)
       if [[ $# -lt 2 ]]; then echo "Missing value for --model" >&2; exit 1; fi
       MODEL="$2"; shift 2 ;;
+    --reasoning-effort)
+      if [[ $# -lt 2 ]]; then echo "Missing value for --reasoning-effort" >&2; exit 1; fi
+      REASONING_EFFORT="$2"; shift 2 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
@@ -183,6 +188,11 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
     --no-ask-user
     --max-autopilot-continues "$MAX_CONTINUES"
     --model "$MODEL"
+  )
+  if [[ -n "$REASONING_EFFORT" ]]; then
+    COPILOT_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
+  fi
+  COPILOT_ARGS+=(
     --deny-tool 'shell(git push:*)'
     --deny-tool 'shell(wrangler deploy:*)'
     --deny-tool 'shell(wrangler d1 migrations apply:*)'
@@ -194,7 +204,15 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
 
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "==> --dry-run enabled: skipping Copilot execution."
-    echo "    Command: copilot -p \"\$(cat $PROMPT_FILE)\" ${COPILOT_ARGS[*]}"
+    QUOTED_ARGS=""
+    for arg in "${COPILOT_ARGS[@]}"; do
+      if [[ "$arg" =~ [[:space:]\(\)\*\'\"\\] ]]; then
+        QUOTED_ARGS+=" '${arg//\'/\'\\\'\'}'"
+      else
+        QUOTED_ARGS+=" $arg"
+      fi
+    done
+    echo "    Command: copilot -p \"\$(cat $PROMPT_FILE)\"${QUOTED_ARGS}"
     exit 0
   fi
 
@@ -204,9 +222,9 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   AGENT_RC=${PIPESTATUS[0]}
   set -e
 
-  if [[ "$AGENT_RC" -ne 0 ]] && grep -Eq 'Execution failed: Model .* is not available|Not authenticated|Please login' "$RUN_LOG"; then
+  if [[ "$AGENT_RC" -ne 0 ]] && grep -Eiq 'Execution failed: Model .* is not available|reasoning.?effort|is not supported|Not authenticated|Please login' "$RUN_LOG"; then
     echo "==> FATAL: Copilot CLI configuration/model/auth error (leaving $TASK_ID unblocked)." >&2
-    echo "    Try: ./scripts/copilot-phase.sh $PHASE --model auto   (or: copilot config model auto)" >&2
+    echo "    Try: ./scripts/copilot-phase.sh $PHASE --model auto   (or adjust --reasoning-effort)" >&2
     exit 6
   fi
 
