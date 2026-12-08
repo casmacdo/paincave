@@ -839,11 +839,13 @@
       "milestone": "R0",
       "roadmap_doc": "docs/roadmap/01-contracts-and-codegen.md",
       "title": "Add fast inner-loop verify-fast.sh and file-size discipline guard",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R0-02"
       ],
       "verify_cmd": "./scripts/verify-fast.sh && cargo test -p paincave-cli",
+      "notes": "Added verify-fast, 450/800 LOC source guards, and strict generated-contract drift verification; verify-task and strict verify pass",
+      "updated_at": "2026-12-08T06:00:54.230Z",
       "acceptance_criteria": [
         "scripts/verify-fast.sh runs PII scan, fmt check, and fast unit/typecheck in <10s warm",
         "verify.rs warns >450 LOC and fails >800 LOC on new source files in apps/ and packages/",

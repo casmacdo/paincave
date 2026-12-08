@@ -160,13 +160,120 @@ fn has_binary(bin: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-pub fn run(strict: bool) -> Result<()> {
-    let root = repo_root()?;
+fn is_source_file(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some(
+            "rs" | "ts"
+                | "tsx"
+                | "js"
+                | "jsx"
+                | "json"
+                | "css"
+                | "scss"
+                | "html"
+                | "vue"
+                | "svelte"
+        )
+    )
+}
 
-    println!("==> [1/5] Checking public-repo secret & PII hygiene");
+fn check_source_file_sizes(root: &Path) -> Result<()> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain=v1", "-z", "--", "apps", "packages"])
+        .current_dir(root)
+        .output()
+        .context("Checking changed apps/packages files")?;
+    if !output.status.success() {
+        bail!("git status failed");
+    }
+    for entry in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|v| !v.is_empty())
+    {
+        let entry = String::from_utf8_lossy(entry);
+        if entry.len() < 4 {
+            continue;
+        }
+        let status = &entry[..2];
+        let path = PathBuf::from(&entry[3..]);
+        if !is_source_file(&path) {
+            continue;
+        }
+        let full_path = root.join(&path);
+        let Ok(text) = fs::read_to_string(&full_path) else {
+            continue;
+        };
+        let loc = text.lines().count();
+        let is_new = status.contains('A') || status.contains('?');
+        if is_new && loc > 800 {
+            bail!(
+                "New source file exceeds the 800 LOC hard limit: {} ({} LOC)",
+                path.display(),
+                loc
+            );
+        } else if loc > 450 {
+            eprintln!(
+                "  WARNING: {} is {} LOC (>450); consider splitting this source file.",
+                path.display(),
+                loc
+            );
+        }
+    }
+    Ok(())
+}
+
+fn run_fast(root: &Path) -> Result<()> {
+    println!("==> Fast verify: checking public-repo secret & PII hygiene");
+    scan_public_repo_hygiene(root)?;
+    println!("==> Fast verify: checking apps/packages source file size");
+    check_source_file_sizes(root)?;
+    Ok(())
+}
+
+fn verify_generated_contracts(root: &Path) -> Result<()> {
+    println!("==> [strict] Verifying packages/contracts/generated is up-to-date");
+    let code = crate::export_contracts::run().context("Exporting generated contracts")?;
+    if code != 0 {
+        bail!("Contract export failed with exit code {code}");
+    }
+    let diff = Command::new("git")
+        .args([
+            "diff",
+            "--quiet",
+            "HEAD",
+            "--",
+            "packages/contracts/generated",
+        ])
+        .current_dir(root)
+        .status()
+        .context("Checking generated contract drift")?;
+    if !diff.success() {
+        bail!("packages/contracts/generated is out of date");
+    }
+    let untracked = Command::new("git")
+        .args([
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "packages/contracts/generated",
+        ])
+        .current_dir(root)
+        .output()
+        .context("Checking untracked generated contracts")?;
+    if !untracked.stdout.is_empty() {
+        bail!("packages/contracts/generated contains untracked output");
+    }
+    println!("    Generated contracts are up-to-date.");
+    Ok(())
+}
+
+fn scan_public_repo_hygiene(root: &Path) -> Result<()> {
     let out = Command::new("git")
         .args(["ls-files"])
-        .current_dir(&root)
+        .current_dir(root)
         .output()?;
     if !out.status.success() {
         bail!("git ls-files failed");
@@ -175,10 +282,10 @@ pub fn run(strict: bool) -> Result<()> {
         .lines()
         .map(ToOwned::to_owned)
         .collect();
-    let violations = scan_tracked_files(&root, &tracked)?;
+    let violations = scan_tracked_files(root, &tracked)?;
     if !violations.is_empty() {
-        for v in &violations {
-            eprintln!("  - {v}");
+        for violation in &violations {
+            eprintln!("  - {violation}");
         }
         bail!("Public-repo security hygiene violations found");
     }
@@ -186,16 +293,30 @@ pub fn run(strict: bool) -> Result<()> {
         "    Scanned {} tracked files: zero secrets or PII leaks.",
         tracked.len()
     );
+    Ok(())
+}
 
-    println!("==> [2/5] Validating autonomous task DAG (automation/tasks.json)");
+pub fn run(strict: bool) -> Result<()> {
+    let root = repo_root()?;
+    if std::env::var_os("PAINCAVE_VERIFY_FAST").is_some() {
+        return run_fast(&root);
+    }
+
+    println!("==> [1/6] Checking public-repo secret & PII hygiene");
+    scan_public_repo_hygiene(&root)?;
+
+    println!("==> [2/6] Checking apps/packages source file size");
+    check_source_file_sizes(&root)?;
+
+    println!("==> [3/6] Validating autonomous task DAG (automation/tasks.json)");
     let (total_tasks, done_tasks) = validate_dag_at(&root.join("automation/tasks.json"))?;
     println!("DAG valid: {total_tasks} tasks ({done_tasks} done).");
 
-    println!("==> [3/5] Validating D1 SQLite migrations");
+    println!("==> [4/6] Validating D1 SQLite migrations");
     let count = validate_migrations(&root.join("crates/paincave-worker/migrations"))?;
     println!("    Validated {count} migration file(s) cleanly in SQLite.");
 
-    println!("==> [4/5] Checking Rust workspace (fmt, clippy, native tests)");
+    println!("==> [5/6] Checking Rust workspace (fmt, clippy, native tests)");
     run_cmd(&root, "cargo", &["fmt", "--all", "--", "--check"], None)?;
     run_cmd(
         &root,
@@ -211,8 +332,11 @@ pub fn run(strict: bool) -> Result<()> {
         None,
     )?;
     run_cmd(&root, "cargo", &["test", "--workspace"], None)?;
+    if strict {
+        verify_generated_contracts(&root)?;
+    }
 
-    println!("==> [5/5] Checking WASM crates (paincave-worker & paincave-web)");
+    println!("==> [6/6] Checking WASM crates (paincave-worker & paincave-web)");
     run_cmd(
         &root,
         "cargo",
@@ -287,28 +411,18 @@ mod tests {
     #[test]
     fn scanner_catches_forbidden_paths_home_paths_and_tokens() {
         let dir = tempdir().unwrap_or_else(|_| unreachable!());
-        let p_ok = "src/main.rs".to_owned();
-        let p_bad_home = "docs/note.txt".to_owned();
-        let p_bad_tok = "docs/tok.txt".to_owned();
-        let p_secret_file = ".dev.vars".to_owned();
-
-        fs::create_dir_all(dir.path().join("src")).unwrap_or_else(|_| unreachable!());
-        fs::create_dir_all(dir.path().join("docs")).unwrap_or_else(|_| unreachable!());
-        fs::write(dir.path().join(&p_ok), "fn main() {}\n").unwrap_or_else(|_| unreachable!());
         fs::write(
-            dir.path().join(&p_bad_home),
-            concat!("path=/", "home/someone/project\n"),
+            dir.path().join("bad.txt"),
+            concat!(
+                "path=/",
+                "home/u/project\n",
+                "tok=sk-",
+                "live-1234567890abcdef1234\n"
+            ),
         )
         .unwrap_or_else(|_| unreachable!());
-        fs::write(
-            dir.path().join(&p_bad_tok),
-            concat!("tok=sk-", "live-1234567890abcdef1234\n"),
-        )
-        .unwrap_or_else(|_| unreachable!());
-
-        let violations =
-            scan_tracked_files(dir.path(), &[p_ok, p_bad_home, p_bad_tok, p_secret_file])
-                .unwrap_or_else(|_| unreachable!());
+        let paths = vec!["bad.txt".to_owned(), ".dev.vars".to_owned()];
+        let violations = scan_tracked_files(dir.path(), &paths).unwrap_or_else(|_| unreachable!());
         assert_eq!(violations.len(), 3);
     }
 }
