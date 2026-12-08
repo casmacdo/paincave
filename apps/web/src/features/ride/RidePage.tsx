@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import type { BridgeCommand } from "@paincave/contracts";
+import type {
+  BridgeCommand,
+  RouteImageryManifest,
+} from "@paincave/contracts";
 import { FinishRideModal } from "../../components/FinishRideModal";
 import { useBridgeClient } from "../../bridge/useBridgeClient";
 import {
@@ -10,8 +13,6 @@ import {
 } from "../../lib/audioCues";
 import { LiveHudCards } from "./LiveHudCards";
 import { LiveWorkoutChart } from "./LiveWorkoutChart";
-import { MapLibreMap } from "./MapLibreMap";
-import { RouteElevationMap } from "./RouteElevationMap";
 import {
   RideTransportControls,
   type RideMode,
@@ -24,6 +25,7 @@ import {
   RoutePickerDrawer,
   type RoutePickerItem,
 } from "./RoutePickerDrawer";
+import { VirtualRideView } from "./virtual/VirtualRideView";
 
 interface WakeLockSentinel {
   release: () => Promise<void>;
@@ -39,12 +41,14 @@ export interface RidePageProps {
   authenticated?: boolean;
   bridgeUrl?: string;
   audioEnabled?: boolean;
+  imageryManifest?: RouteImageryManifest | null;
 }
 
 export function RidePage({
   authenticated = true,
   bridgeUrl,
   audioEnabled = true,
+  imageryManifest,
 }: RidePageProps) {
   const { t } = useTranslation();
   const bridge = useBridgeClient({
@@ -223,6 +227,14 @@ export function RidePage({
 
   const autoPaused = telemetry?.state === "auto_paused";
   const textCue = telemetry?.text_cue?.trim();
+  const virtualGrade =
+    mode === "sim" || telemetry?.mode === "slope"
+      ? telemetry?.target_grade_pct ??
+        telemetry?.grade_pct ??
+        manualGrade
+      : telemetry?.target_grade_pct ??
+        telemetry?.grade_pct ??
+        null;
 
   return (
     <main
@@ -278,6 +290,18 @@ export function RidePage({
         </div>
 
         <LiveHudCards telemetry={telemetry} />
+
+        {route ? (
+          <VirtualRideView
+            route={route}
+            imageryManifest={imageryManifest}
+            distanceM={telemetry?.distance_m}
+            speedKph={telemetry?.speed_kph}
+            bearingDeg={telemetry?.bearing_deg}
+            gradePct={virtualGrade}
+            height={360}
+          />
+        ) : null}
 
         <label className="grid gap-2 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-4 py-3">
           <span className="flex items-center justify-between text-sm">
@@ -391,22 +415,6 @@ export function RidePage({
             height={220}
             interactive
           />
-          {route ? (
-            <>
-              <MapLibreMap
-                route={route}
-                currentDistanceM={telemetry?.distance_m}
-                height={220}
-              />
-              <div className="lg:col-span-2">
-                <RouteElevationMap
-                  route={route}
-                  riderDistanceM={telemetry?.distance_m}
-                  height={160}
-                />
-              </div>
-            </>
-          ) : null}
         </div>
       </div>
 

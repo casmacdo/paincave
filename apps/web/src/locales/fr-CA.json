@@ -504,7 +504,17 @@
     "route_elevation": "Profil d'altitude",
     "route_points": "points",
     "distance": "Distance",
-    "kilometers": "km"
+    "kilometers": "km",
+    "kph": "km/h",
+    "virtual_view": "Vue virtuelle",
+    "virtual_street": "Vue rue",
+    "virtual_3d": "Carte 3D",
+    "virtual_classic": "Classique",
+    "virtual_grade": "Pente",
+    "virtual_speed": "Vitesse",
+    "virtual_offline": "Les tuiles de rue sont hors ligne. La carte 3D reste disponible.",
+    "virtual_coverage_gap": "Pas de couverture rue sur cette portion. Carte 3D affichée.",
+    "virtual_imagery_unavailable": "Impossible de charger l'image rue. Carte 3D affichée."
   },
   "finish_ride": {
     "title": "Terminer la séance",

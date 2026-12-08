@@ -504,7 +504,17 @@
     "route_elevation": "Elevation profile",
     "route_points": "points",
     "distance": "Distance",
-    "kilometers": "km"
+    "kilometers": "km",
+    "kph": "km/h",
+    "virtual_view": "Virtual view",
+    "virtual_street": "Street View",
+    "virtual_3d": "3D Map",
+    "virtual_classic": "Classic",
+    "virtual_grade": "Grade",
+    "virtual_speed": "Speed",
+    "virtual_offline": "Street tiles are offline. The 3D map remains available.",
+    "virtual_coverage_gap": "No street coverage in this section. Showing the 3D map.",
+    "virtual_imagery_unavailable": "Street imagery could not be loaded. Showing the 3D map."
   },
   "finish_ride": {
     "title": "Finish Ride",

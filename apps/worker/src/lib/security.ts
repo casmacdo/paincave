@@ -1,7 +1,13 @@
 export const SECURITY_CSP =
   "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; " +
-  "script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; " +
-  "connect-src 'self' ws: wss: https:; font-src 'self' data:; worker-src 'self' blob:";
+  "script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+  "img-src 'self' data: blob: https://*.mapillary.com https://*.panoramax.xyz https://*.panoramax.fr " +
+  "https://panoramax.openstreetmap.fr https://*.openfreemap.org https://s3.amazonaws.com " +
+  "https://*.tile.openstreetmap.org https://demotiles.maplibre.org; " +
+  "connect-src 'self' ws: wss: https://*.mapillary.com https://*.panoramax.xyz https://*.panoramax.fr " +
+  "https://panoramax.openstreetmap.fr https://*.openfreemap.org https://s3.amazonaws.com " +
+  "https://*.tile.openstreetmap.org https://demotiles.maplibre.org; " +
+  "font-src 'self' data:; worker-src 'self' blob:";
 
 export function withSecurityHeaders(response: Response): Response {
   const headers = new Headers(response.headers);

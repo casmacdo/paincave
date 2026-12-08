@@ -202,6 +202,9 @@ export function VirtualRideStage({
   }, []);
 
   const fallbackReason = useMemo(() => {
+    if (browserOffline) {
+      return "offline" as const;
+    }
     if (resolvedViewMode === "3d" || force3D) {
       return "coverage_gap" as const;
     }

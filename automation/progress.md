@@ -163,3 +163,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 22:14 UTC — R3-03 (`blocked` -> `done`)
 - Implemented VirtualRideStage, StreetViewPlayer, MapLibre3DFollow, and FramePrefetcher; fixed MCP structuredContent plain-object normalization, worker cold-boot test timeouts, and local-preview insert race
+
+## 2026-12-08 22:29 UTC — R3-04 (`in_progress` -> `done`)
+- Integrated localized virtual ride view HUD and grade sync, updated Mapillary/Panoramax/OpenFreeMap CSP domains, and added Playwright frame/fallback/offline coverage

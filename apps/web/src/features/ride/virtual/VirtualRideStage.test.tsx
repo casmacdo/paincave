@@ -1,5 +1,5 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type {
   RouteImageryManifest,
@@ -112,5 +112,24 @@ describe("virtual ride stage", () => {
       "data-pitch",
       "65",
     );
+  });
+
+  it("reports offline before a forced 3D mode", () => {
+    const onFallbackChange = vi.fn();
+    render(
+      <VirtualRideStage
+        manifest={manifest}
+        route={route}
+        distanceM={20}
+        viewMode="3d"
+        offline
+        onFallbackChange={onFallbackChange}
+      />,
+    );
+    expect(screen.getByTestId("virtual-ride-stage")).toHaveAttribute(
+      "data-fallback-reason",
+      "offline",
+    );
+    expect(onFallbackChange).toHaveBeenCalledWith("offline");
   });
 });

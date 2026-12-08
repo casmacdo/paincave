@@ -1236,11 +1236,13 @@
       "milestone": "R3",
       "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
       "title": "Integrate VirtualRideStage into RidePage HUD, update CSP, and add Playwright E2E",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R3-03"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run test:e2e",
+      "notes": "Integrated localized virtual ride view HUD and grade sync, updated Mapillary/Panoramax/OpenFreeMap CSP domains, and added Playwright frame/fallback/offline coverage",
+      "updated_at": "2026-12-08T22:29:25.581Z",
       "acceptance_criteria": [
         "Localized view toggle (Vue rue / Carte 3D / Classique and Street View / 3D Map / Classic) with translucent HUD and grade sync",
         "CSP updated cleanly for Mapillary/Panoramax/OpenFreeMap tile domains",
