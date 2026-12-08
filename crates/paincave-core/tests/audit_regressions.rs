@@ -46,6 +46,7 @@ fn sample_base(t_s: u32) -> TelemetrySample {
         elevation_m: None,
         distance_m: None,
         grade_pct: None,
+        bearing_deg: None,
     }
 }
 

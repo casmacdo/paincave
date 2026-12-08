@@ -148,3 +148,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 20:53 UTC — R2-06 (`in_progress` -> `done`)
 - Added idempotent D1 -> UserVaultDO migration dry-run/checksum tooling, cut over deploy and strict verify to apps/worker, and removed crates/paincave-worker
+
+## 2026-12-08 21:21 UTC — R3-01 (`in_progress` -> `done`)
+- Added smooth great-circle route bearing_deg, 250ms route-position WS frames, and regenerated contracts; task and repository verification pass

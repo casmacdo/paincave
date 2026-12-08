@@ -620,9 +620,21 @@ pub enum BridgeEvent {
         distance_m: Option<f64>,
         #[serde(default)]
         grade_pct: Option<f64>,
+        #[serde(default)]
+        bearing_deg: Option<f64>,
         text_cue: Option<String>,
         sensors: SensorStatus,
         pending_uploads: usize,
+    },
+    RoutePosition {
+        ts_ms: i64,
+        lat_deg: f64,
+        lon_deg: f64,
+        elevation_m: f64,
+        distance_m: f64,
+        grade_pct: f64,
+        bearing_deg: f64,
+        speed_kph: f64,
     },
     SessionState {
         workout_name: Option<String>,
@@ -683,6 +695,8 @@ pub struct TelemetrySample {
     pub distance_m: Option<f64>,
     #[serde(default)]
     pub grade_pct: Option<f64>,
+    #[serde(default)]
+    pub bearing_deg: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1068,6 +1082,26 @@ mod tests {
         assert_eq!(sample.elevation_m, None);
         assert_eq!(sample.distance_m, None);
         assert_eq!(sample.grade_pct, None);
+        assert_eq!(sample.bearing_deg, None);
+        Ok(())
+    }
+
+    #[test]
+    fn route_position_event_serializes_for_websocket_consumers() -> Result<(), serde_json::Error> {
+        let event = BridgeEvent::RoutePosition {
+            ts_ms: 1_700_000_000_000,
+            lat_deg: 45.0,
+            lon_deg: 6.0,
+            elevation_m: 100.0,
+            distance_m: 25.0,
+            grade_pct: 4.0,
+            bearing_deg: 270.0,
+            speed_kph: 32.0,
+        };
+        let value = serde_json::to_value(event)?;
+        assert_eq!(value["type"], "route_position");
+        assert_eq!(value["bearing_deg"], 270.0);
+        assert_eq!(value["distance_m"], 25.0);
         Ok(())
     }
 

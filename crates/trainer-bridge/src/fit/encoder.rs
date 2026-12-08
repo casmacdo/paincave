@@ -26,6 +26,7 @@ mod tests {
                 elevation_m: None,
                 distance_m: None,
                 grade_pct: None,
+                bearing_deg: None,
             })
             .collect();
 
@@ -77,6 +78,7 @@ mod tests {
                 elevation_m: Some(100.0),
                 distance_m: Some(0.0),
                 grade_pct: Some(3.6),
+                bearing_deg: Some(0.0),
             },
             TelemetrySample {
                 t_s: 1,
@@ -93,6 +95,7 @@ mod tests {
                 elevation_m: Some(104.0),
                 distance_m: Some(125.0),
                 grade_pct: Some(3.6),
+                bearing_deg: Some(90.0),
             },
             TelemetrySample {
                 t_s: 2,
@@ -109,6 +112,7 @@ mod tests {
                 elevation_m: Some(102.0),
                 distance_m: Some(250.0),
                 grade_pct: Some(-2.0),
+                bearing_deg: Some(180.0),
             },
         ];
 
@@ -183,6 +187,7 @@ mod tests {
                 elevation_m: None,
                 distance_m: None,
                 grade_pct: None,
+                bearing_deg: None,
             })
             .collect();
         let steps: Vec<FlattenedStep> = (0..2)

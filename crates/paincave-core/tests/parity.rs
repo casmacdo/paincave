@@ -760,6 +760,7 @@ MINUTES WATTS
         elevation_m: None,
         distance_m: None,
         grade_pct: None,
+        bearing_deg: None,
     };
     let _ = WorkoutStepMode::Erg;
     let _ = UploadStatus::Queued;

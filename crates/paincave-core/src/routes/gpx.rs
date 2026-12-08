@@ -588,6 +588,7 @@ mod tests {
             elevation_m: Some(100.0),
             distance_m: None,
             grade_pct: None,
+            bearing_deg: None,
         };
         let samples = vec![
             mk(Some(0.0), Some(0.0)),

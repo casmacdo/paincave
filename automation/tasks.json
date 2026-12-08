@@ -1163,11 +1163,13 @@
       "milestone": "R3",
       "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
       "title": "Add smooth route bearing_deg and interpolated position frames to trainer-bridge",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R1-06"
       ],
       "verify_cmd": "cargo test -p paincave-core -p paincave-bridge && cargo clippy -p paincave-core -p paincave-bridge --all-targets -- -D warnings",
+      "notes": "Added smooth great-circle route bearing_deg, 250ms route-position WS frames, and regenerated contracts; task and repository verification pass",
+      "updated_at": "2026-12-08T21:21:27.446Z",
       "acceptance_criteria": [
         "SyntheticRoute::position_at computes smoothed forward great-circle bearing_deg",
         "Optional 4Hz interpolated position frames stream over WS without altering the 1Hz ERG/recording clock",

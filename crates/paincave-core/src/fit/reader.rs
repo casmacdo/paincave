@@ -610,6 +610,7 @@ pub fn parse_fit_records(fit_bytes: &[u8]) -> Result<ParsedFitRide, String> {
             elevation_m: r.elevation_m,
             distance_m: r.distance_m,
             grade_pct: None,
+            bearing_deg: None,
         })
         .collect();
 
@@ -769,6 +770,7 @@ mod tests {
             elevation_m: Some(100.0),
             distance_m: None,
             grade_pct: None,
+            bearing_deg: None,
         };
         let samples = vec![
             mk(0, Some(45.5), Some(-73.5)),

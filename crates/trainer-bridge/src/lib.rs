@@ -171,12 +171,19 @@ pub async fn start_bridge_service_with_options(
     let engine_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut route_position_ticker = tokio::time::interval(Duration::from_millis(250));
+        route_position_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 changed = engine_shutdown.changed() => {
                     if changed.is_err() || *engine_shutdown.borrow() {
                         engine.release_trainer_load().await;
                         break;
+                    }
+                }
+                _ = route_position_ticker.tick() => {
+                    if let Some(ev) = engine.interpolated_route_position_frame() {
+                        let _ = engine_event_tx.send(ev);
                     }
                 }
                 Some(cmd) = cmd_rx.recv() => {

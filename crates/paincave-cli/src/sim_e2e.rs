@@ -314,7 +314,8 @@ async fn run_bridge_workout_session(
             }
             BridgeEvent::SessionState { .. }
             | BridgeEvent::RideSummaryPreview { .. }
-            | BridgeEvent::UploadStatusUpdate { .. } => {}
+            | BridgeEvent::UploadStatusUpdate { .. }
+            | BridgeEvent::RoutePosition { .. } => {}
         }
     }
 }

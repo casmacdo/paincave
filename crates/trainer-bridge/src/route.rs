@@ -19,6 +19,7 @@ pub struct SyntheticRoutePosition {
     pub elevation_m: f64,
     pub distance_m: f64,
     pub grade_pct: f64,
+    pub bearing_deg: f64,
     pub speed_kph: f64,
 }
 
@@ -245,6 +246,7 @@ impl SyntheticRoute {
                 elevation_m: 100.0,
                 distance_m: cumulative_distance_m,
                 grade_pct: 0.0,
+                bearing_deg: 0.0,
                 speed_kph: 0.0,
             };
         };
@@ -259,6 +261,7 @@ impl SyntheticRoute {
             segment.start.lon_deg + (segment.end.lon_deg - segment.start.lon_deg) * fraction;
         let elevation_m = segment.start.elevation_m
             + (segment.end.elevation_m - segment.start.elevation_m) * fraction;
+        let bearing_deg = smoothed_forward_bearing_deg(self, idx, segment, mapped_distance);
 
         SyntheticRoutePosition {
             synthetic_route: true,
@@ -267,6 +270,7 @@ impl SyntheticRoute {
             elevation_m,
             distance_m: cumulative_distance_m,
             grade_pct: segment.grade_pct,
+            bearing_deg,
             speed_kph: self.current_speed_ms * 3.6,
         }
     }
@@ -367,6 +371,77 @@ fn haversine_m(start: RoutePoint, end: RoutePoint) -> f64 {
     2.0 * EARTH_RADIUS_M * a.sqrt().min(1.0).asin()
 }
 
+fn great_circle_bearing_deg(start: RoutePoint, end: RoutePoint) -> f64 {
+    let lat1 = start.lat_deg.to_radians();
+    let lat2 = end.lat_deg.to_radians();
+    let delta_lon = (end.lon_deg - start.lon_deg).to_radians();
+    let y = delta_lon.sin() * lat2.cos();
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * delta_lon.cos();
+    (y.atan2(x).to_degrees() + 360.0).rem_euclid(360.0)
+}
+
+fn normalize_bearing_deg(bearing_deg: f64) -> f64 {
+    bearing_deg.rem_euclid(360.0)
+}
+
+fn circular_lerp_bearing_deg(from_deg: f64, to_deg: f64, fraction: f64) -> f64 {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let delta = (to_deg - from_deg + 540.0).rem_euclid(360.0) - 180.0;
+    normalize_bearing_deg(from_deg + delta * fraction)
+}
+
+fn smoothed_forward_bearing_deg(
+    route: &SyntheticRoute,
+    segment_idx: usize,
+    segment: &RouteSegment,
+    mapped_distance_m: f64,
+) -> f64 {
+    const CORNER_SMOOTH_WINDOW_M: f64 = 10.0;
+    let segment_length = (segment.end_distance_m - segment.start_distance_m).max(1e-6);
+    let mut bearing = great_circle_bearing_deg(segment.start, segment.end);
+
+    let distance_from_start =
+        (mapped_distance_m - segment.start_distance_m).clamp(0.0, segment_length);
+    if distance_from_start <= CORNER_SMOOTH_WINDOW_M {
+        let previous_idx = if segment_idx > 0 {
+            Some(segment_idx - 1)
+        } else if route.loop_route && route.segments.len() > 1 {
+            route.segments.len().checked_sub(1)
+        } else {
+            None
+        };
+        if let Some(previous_idx) = previous_idx
+            && let Some(previous) = route.segments.get(previous_idx)
+        {
+            let previous_bearing = great_circle_bearing_deg(previous.start, previous.end);
+            let smoothing =
+                (1.0 - distance_from_start / CORNER_SMOOTH_WINDOW_M).clamp(0.0, 1.0) * 0.5;
+            bearing = circular_lerp_bearing_deg(previous_bearing, bearing, 1.0 - smoothing);
+        }
+    }
+
+    let distance_from_end = (segment.end_distance_m - mapped_distance_m).max(0.0);
+    if distance_from_end <= CORNER_SMOOTH_WINDOW_M {
+        let next_idx = if segment_idx + 1 < route.segments.len() {
+            Some(segment_idx + 1)
+        } else if route.loop_route && route.segments.len() > 1 {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(next_idx) = next_idx
+            && let Some(next) = route.segments.get(next_idx)
+        {
+            let next_bearing = great_circle_bearing_deg(next.start, next.end);
+            let smoothing =
+                (1.0 - distance_from_end / CORNER_SMOOTH_WINDOW_M).clamp(0.0, 1.0) * 0.5;
+            bearing = circular_lerp_bearing_deg(bearing, next_bearing, smoothing);
+        }
+    }
+
+    normalize_bearing_deg(bearing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +482,49 @@ mod tests {
         let mid = route.position_at(first_segment_end / 2.0);
         assert!((mid.elevation_m - 109.0).abs() < 1e-9);
         assert!(mid.grade_pct > 3.0);
+    }
+
+    #[test]
+    fn position_at_computes_great_circle_bearing_and_smooths_corners() -> anyhow::Result<()> {
+        let raw = vec![
+            RoutePoint {
+                lat_deg: 45.0,
+                lon_deg: 6.0,
+                elevation_m: 100.0,
+            },
+            RoutePoint {
+                lat_deg: 45.0,
+                lon_deg: 6.01,
+                elevation_m: 100.0,
+            },
+            RoutePoint {
+                lat_deg: 45.01,
+                lon_deg: 6.01,
+                elevation_m: 100.0,
+            },
+        ];
+        let route =
+            SyntheticRoute::from_points(raw, false).map_err(|err| anyhow::anyhow!("{err}"))?;
+        let first_mid = route.position_at(route.segments[0].end_distance_m / 2.0);
+        assert!(
+            (89.9..=90.1).contains(&first_mid.bearing_deg),
+            "east bearing was {}",
+            first_mid.bearing_deg
+        );
+
+        let second_mid_distance = route.segments[1].start_distance_m
+            + (route.segments[1].end_distance_m - route.segments[1].start_distance_m) / 2.0;
+        let second_mid = route.position_at(second_mid_distance);
+        assert!((second_mid.bearing_deg - 0.0).abs() < 1e-9);
+
+        let corner = route.position_at(route.segments[0].end_distance_m);
+        assert!(
+            (44.9..=45.1).contains(&corner.bearing_deg),
+            "corner bearing was {}",
+            corner.bearing_deg
+        );
+        assert!((0.0..360.0).contains(&corner.bearing_deg));
+        Ok(())
     }
 
     #[test]

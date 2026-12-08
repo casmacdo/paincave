@@ -667,6 +667,7 @@ mod running_hardening_tests {
             elevation_m: None,
             distance_m: None,
             grade_pct: None,
+            bearing_deg: None,
         }
     }
 

@@ -195,6 +195,7 @@ mod tests {
                 elevation_m: Some(100.0),
                 distance_m: Some(f64::from(t_s) * 8.3),
                 grade_pct: Some(1.0),
+                bearing_deg: None,
             })
             .collect();
         let metrics = compute_ride_metrics(

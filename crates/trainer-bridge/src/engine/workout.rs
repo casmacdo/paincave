@@ -54,6 +54,9 @@ pub struct WorkoutEngine {
     loaded_route_payload: Option<RoutePayload>,
     synthetic_route: SyntheticRoute,
     last_route_position: Option<SyntheticRoutePosition>,
+    route_frame_start: Option<SyntheticRoutePosition>,
+    route_frame_end: Option<SyntheticRoutePosition>,
+    route_frame_phase: f64,
 }
 
 impl WorkoutEngine {
@@ -96,11 +99,43 @@ impl WorkoutEngine {
             loaded_route_payload: None,
             synthetic_route: SyntheticRoute::default(),
             last_route_position: None,
+            route_frame_start: None,
+            route_frame_end: None,
+            route_frame_phase: 0.0,
         }
     }
 
     fn route_active(&self) -> bool {
         self.session_route_active || self.synthetic_route_enabled
+    }
+
+    pub fn interpolated_route_position_frame(&mut self) -> Option<BridgeEvent> {
+        if self.state != WorkoutExecutionState::Running || !self.route_active() {
+            return None;
+        }
+
+        let start = self.route_frame_start?;
+        let end = self.route_frame_end?;
+        self.route_frame_phase = (self.route_frame_phase + 0.25).min(1.0);
+        let fraction = self.route_frame_phase;
+        let distance_m = start.distance_m + (end.distance_m - start.distance_m) * fraction;
+        let mut position = self.synthetic_route.position_at(distance_m);
+        position.distance_m = distance_m;
+        position.speed_kph = start.speed_kph + (end.speed_kph - start.speed_kph) * fraction;
+        if position.speed_kph <= 0.0 {
+            return None;
+        }
+
+        Some(BridgeEvent::RoutePosition {
+            ts_ms: Utc::now().timestamp_millis(),
+            lat_deg: position.lat_deg,
+            lon_deg: position.lon_deg,
+            elevation_m: position.elevation_m,
+            distance_m: position.distance_m,
+            grade_pct: position.grade_pct,
+            bearing_deg: position.bearing_deg,
+            speed_kph: position.speed_kph,
+        })
     }
 
     fn clear_session_route(&mut self) {
@@ -110,6 +145,9 @@ impl WorkoutEngine {
         self.loaded_route_payload = None;
         self.synthetic_route = SyntheticRoute::default();
         self.last_route_position = None;
+        self.route_frame_start = None;
+        self.route_frame_end = None;
+        self.route_frame_phase = 0.0;
     }
 
     fn clear_manual_overrides(&mut self) {
@@ -193,6 +231,7 @@ impl WorkoutEngine {
             elevation_m: telemetry_route.map(|position| position.elevation_m),
             distance_m: telemetry_route.map(|position| position.distance_m),
             grade_pct: telemetry_route.map(|position| position.grade_pct),
+            bearing_deg: telemetry_route.map(|position| position.bearing_deg),
             text_cue: cur_step.and_then(|s| s.text_cue.clone()),
             sensors,
             pending_uploads: self.store.pending_upload_count().unwrap_or(0),
@@ -367,10 +406,13 @@ impl WorkoutEngine {
             .unwrap_or(recovered.synthetic_route_distance_m);
         if self.route_active() {
             self.synthetic_route.restore_distance_m(route_distance);
-            self.last_route_position = Some(
-                self.synthetic_route
-                    .position_at(self.synthetic_route.distance_m()),
-            );
+            let position = self
+                .synthetic_route
+                .position_at(self.synthetic_route.distance_m());
+            self.last_route_position = Some(position);
+            self.route_frame_start = Some(position);
+            self.route_frame_end = Some(position);
+            self.route_frame_phase = 0.0;
         }
 
         self.watts_window_3s.clear();
@@ -473,7 +515,14 @@ impl WorkoutEngine {
         self.samples.clear();
         self.watts_window_3s.clear();
         self.synthetic_route.reset();
-        self.last_route_position = None;
+        self.last_route_position = if self.route_active() {
+            Some(self.synthetic_route.position_at(0.0))
+        } else {
+            None
+        };
+        self.route_frame_start = self.last_route_position;
+        self.route_frame_end = self.last_route_position;
+        self.route_frame_phase = 0.0;
     }
 
     fn current_step(&self) -> Option<&FlattenedStep> {
@@ -716,6 +765,11 @@ impl WorkoutEngine {
                     self.route_sim_mode = sim_mode;
                     self.route_trainer_difficulty_pct = difficulty;
                     self.loaded_route_payload = Some(route_copy);
+                    let initial_position = self.synthetic_route.position_at(0.0);
+                    self.last_route_position = Some(initial_position);
+                    self.route_frame_start = Some(initial_position);
+                    self.route_frame_end = Some(initial_position);
+                    self.route_frame_phase = 0.0;
                 } else {
                     self.clear_session_route();
                 }
@@ -772,6 +826,11 @@ impl WorkoutEngine {
                 self.route_sim_mode = route.sim_mode;
                 self.route_trainer_difficulty_pct = route.trainer_difficulty_pct.clamp(10, 100);
                 self.loaded_route_payload = Some(route_copy);
+                let initial_position = self.synthetic_route.position_at(0.0);
+                self.last_route_position = Some(initial_position);
+                self.route_frame_start = Some(initial_position);
+                self.route_frame_end = Some(initial_position);
+                self.route_frame_phase = 0.0;
                 self.meta = ActiveWorkoutMeta {
                     workout_id: None,
                     planned_session_id: None,
@@ -1293,12 +1352,19 @@ impl WorkoutEngine {
                         } else {
                             None
                         };
+                    let previous_position = self.last_route_position.unwrap_or_else(|| {
+                        self.synthetic_route
+                            .position_at(self.synthetic_route.distance_m())
+                    });
                     let position = self.synthetic_route.advance_one_second_with_grade_override(
                         raw.watts,
                         rider_weight_kg,
                         grade_override,
                     );
                     self.last_route_position = Some(position);
+                    self.route_frame_start = Some(previous_position);
+                    self.route_frame_end = Some(position);
+                    self.route_frame_phase = 0.0;
                     route_position = Some(position);
                     TelemetrySample {
                         t_s: self.elapsed_s,
@@ -1315,6 +1381,7 @@ impl WorkoutEngine {
                         elevation_m: Some(position.elevation_m),
                         distance_m: Some(position.distance_m),
                         grade_pct: Some(position.grade_pct),
+                        bearing_deg: Some(position.bearing_deg),
                     }
                 } else {
                     TelemetrySample {
@@ -1332,6 +1399,7 @@ impl WorkoutEngine {
                         elevation_m: None,
                         distance_m: None,
                         grade_pct: None,
+                        bearing_deg: None,
                     }
                 };
                 if let Some(uuid) = &self.ride_uuid
@@ -1397,6 +1465,49 @@ mod tests {
     use super::*;
     use crate::protocol::RoutePoint;
     use crate::transport::mock::MockTransport;
+
+    #[test]
+    fn interpolated_route_frames_do_not_advance_authoritative_route_distance() {
+        let transport = Arc::new(MockTransport::new());
+        let store = match SqliteStore::open_in_memory() {
+            Ok(store) => store,
+            Err(error) => panic!("failed to open in-memory SQLite: {error}"),
+        };
+        let mut engine = WorkoutEngine::new(transport, store, Arc::new(Notify::new()))
+            .with_synthetic_route(true);
+        engine.state = WorkoutExecutionState::Running;
+
+        let mut start = engine.synthetic_route.position_at(0.0);
+        start.speed_kph = 36.0;
+        let mut end = engine.synthetic_route.position_at(10.0);
+        end.speed_kph = 36.0;
+        engine.route_frame_start = Some(start);
+        engine.route_frame_end = Some(end);
+        engine.route_frame_phase = 0.0;
+
+        let authoritative_distance = engine.synthetic_route.distance_m();
+        let mut frame_distances = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let event = engine.interpolated_route_position_frame();
+            if let Some(BridgeEvent::RoutePosition {
+                distance_m,
+                speed_kph,
+                bearing_deg,
+                ..
+            }) = event
+            {
+                frame_distances.push(distance_m);
+                assert!(speed_kph > 0.0);
+                assert!((0.0..360.0).contains(&bearing_deg));
+            } else {
+                panic!("expected route position frame");
+            }
+        }
+
+        assert_eq!(engine.synthetic_route.distance_m(), authoritative_distance);
+        assert!((frame_distances[0] - 2.5).abs() < 1e-9);
+        assert!((frame_distances[3] - 10.0).abs() < 1e-9);
+    }
 
     fn sample_steps() -> Vec<FlattenedStep> {
         vec![
@@ -1712,6 +1823,7 @@ mod tests {
             elevation_m: None,
             distance_m: None,
             grade_pct: None,
+            bearing_deg: None,
         }];
         store.begin_ride(
             "uuid-recovery",
@@ -2574,6 +2686,7 @@ mod tests {
             elevation_m: Some(110.0),
             distance_m: Some(multi_lap_distance),
             grade_pct: Some(2.0),
+            bearing_deg: Some(0.0),
         }];
 
         engine.recover_active_ride(
