@@ -257,6 +257,10 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
     LAST_FAIL_LOG=""
     echo "==> Task $TASK_ID PASSED and committed on $BRANCH."
   else
+    if [[ "$CUR_STATUS" == "done" ]]; then
+      "$CLI_BIN" update-task "$TASK_ID" in_progress \
+        --note "Reverted from done after post-iteration verification failure (attempt $ATTEMPT)"
+    fi
     CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
     if [[ "$AGENT_RC" -ne 0 ]]; then
       LAST_FAIL_LOG="$RUN_LOG"

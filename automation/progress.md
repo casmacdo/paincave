@@ -145,3 +145,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 20:27 UTC — R2-05 (`in_progress` -> `done`)
 - Implemented official Streamable HTTP MCP server with contract JSON Schemas, atomic DO SQLite schedule batch, D1 OAuth/PKCE/DCR/consent CSRF routes, and workerd MCP/OAuth tests
+
+## 2026-12-08 20:53 UTC — R2-06 (`in_progress` -> `done`)
+- Added idempotent D1 -> UserVaultDO migration dry-run/checksum tooling, cut over deploy and strict verify to apps/worker, and removed crates/paincave-worker

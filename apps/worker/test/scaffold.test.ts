@@ -134,6 +134,17 @@ describe("Worker scaffold in workerd", () => {
     expect(deleted.status).toBe(200);
   });
 
+  it("serves health and version endpoints with security headers", async () => {
+    const health = await exports.default.fetch("https://paincave.test/api/health");
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: true, status: "ok" });
+    expect(health.headers.get("referrer-policy")).toBe("strict-origin-when-cross-origin");
+
+    const version = await exports.default.fetch("https://paincave.test/api/version");
+    expect(version.status).toBe(200);
+    expect(await version.json()).toMatchObject({ app_env: "development", build_sha: "test" });
+  });
+
   it("reports an isolated DO namespace", async () => {
     const stubA = env.USER_VAULT.get(env.USER_VAULT.idFromName("user-a"));
     const stubB = env.USER_VAULT.get(env.USER_VAULT.idFromName("user-b"));

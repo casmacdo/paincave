@@ -1802,4 +1802,108 @@ export class UserVaultDO extends DurableObject<Env> {
   async clearAll(): Promise<{ ok: true }> {
     return this.deleteAll();
   }
+
+  async importMigrationRows(
+    table: string,
+    rows: VaultJsonObject[],
+  ): Promise<{ upserted: number }> {
+    const allowedTables = new Set<string>([
+      "athlete_profile",
+      "athlete_thresholds",
+      "training_blocks",
+      "coaching_notes",
+      "workouts",
+      "planned_sessions",
+      "rides",
+      "ride_intervals",
+      "ride_peaks",
+      "activity_laps",
+      "daily_pmc",
+      "daily_biometrics",
+      "routes",
+      "provider_connections",
+    ]);
+    if (!allowedTables.has(table)) {
+      throw new Error(`Unsupported migration table: ${table}`);
+    }
+    await this.ready();
+    if (rows.length === 0) return { upserted: 0 };
+
+    const validColumns = new Set<string>(
+      this.rows(`PRAGMA table_info("${table}")`)
+        .map((col) => col.name)
+        .filter((name): name is string => typeof name === "string"),
+    );
+
+    let upserted = 0;
+    try {
+      this.sql.exec("PRAGMA foreign_keys = OFF");
+    } catch {
+      // DO SQLite may disallow toggling PRAGMA foreign_keys; topological order handles FKs.
+    }
+    try {
+      this.ctx.storage.transactionSync(() => {
+        for (const rawRow of rows) {
+          const normalized: Record<string, SqlStorageValue> = {};
+          for (const [key, value] of Object.entries(rawRow)) {
+            if (key === "user_id" || !validColumns.has(key)) continue;
+            if (value === null || typeof value === "string" || typeof value === "number") {
+              normalized[key] = value;
+            } else if (typeof value === "boolean") {
+              normalized[key] = value ? 1 : 0;
+            } else {
+              normalized[key] = JSON.stringify(value);
+            }
+          }
+          if (table === "athlete_profile") {
+            normalized.id = 1;
+          }
+          const cols = Object.keys(normalized);
+          if (cols.length === 0) continue;
+          const colList = cols.map((col) => `"${col}"`).join(", ");
+          const placeholders = cols.map(() => "?").join(", ");
+          const values = cols.map((col) => normalized[col] ?? null);
+          this.sql.exec(
+            `INSERT OR REPLACE INTO "${table}" (${colList}) VALUES (${placeholders})`,
+            ...values,
+          );
+          upserted += 1;
+        }
+      });
+    } finally {
+      try {
+        this.sql.exec("PRAGMA foreign_keys = ON");
+      } catch {
+        // Ignore if PRAGMA foreign_keys is restricted.
+      }
+    }
+    return { upserted };
+  }
+
+  async getMigrationSnapshot(): Promise<{
+    tables: Record<string, VaultJsonObject[]>;
+  }> {
+    await this.ready();
+    const tableNames = [
+      "athlete_profile",
+      "athlete_thresholds",
+      "training_blocks",
+      "coaching_notes",
+      "workouts",
+      "planned_sessions",
+      "rides",
+      "ride_intervals",
+      "ride_peaks",
+      "activity_laps",
+      "daily_pmc",
+      "daily_biometrics",
+      "routes",
+      "provider_connections",
+    ] as const;
+    const tables: Record<string, VaultJsonObject[]> = {};
+    for (const table of tableNames) {
+      tables[table] = this.rows(`SELECT * FROM "${table}"`).map(formatRow);
+    }
+    return { tables };
+  }
 }

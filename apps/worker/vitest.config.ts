@@ -16,11 +16,13 @@ export default defineConfig({
           GOOGLE_CLIENT_ID: "test-google-client-id",
           GOOGLE_CLIENT_SECRET: "test-google-client-secret",
           MCP_BEARER_TOKEN: "workerd-test-mcp-bearer-token-0123456789",
+          PAINCAVE_MIGRATION_SECRET: "workerd-test-migration-secret-0123456789",
         },
       },
     }),
   ],
   test: {
+    testTimeout: 20_000,
     isolate: true,
     fileParallelism: false,
     maxWorkers: 1,

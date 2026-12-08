@@ -63,17 +63,22 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown
           components: rustfmt, clippy
 
-      - name: Install Rust WASM & Wrangler tools
+      - name: Install TypeScript, Rust, and Wrangler tools
         run: |
           npm ci
           npm install -g wrangler@4
-          cargo install --locked worker-build
 
       - name: Verify
         run: ./scripts/verify.sh --strict
+
+      - name: Dry-run D1 to UserVaultDO migration
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAINCAVE_D1_DATABASE_ID: ${{ secrets.PAINCAVE_D1_DATABASE_ID }}
+        run: node --experimental-strip-types scripts/migrate-d1-to-do.ts --dry-run --database-id "${PAINCAVE_D1_DATABASE_ID}" --config apps/worker/wrangler.jsonc
 
       - name: Build web frontend
         working-directory: apps/web
@@ -86,7 +91,7 @@ jobs:
         run: cargo run -q -p paincave-cli -- prepare-wrangler-config
 
       - name: Apply D1 migrations
-        working-directory: crates/paincave-worker
+        working-directory: apps/worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -97,7 +102,7 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: crates/paincave-worker
+          workingDirectory: apps/worker
           command: deploy --config wrangler.local.jsonc --keep-vars --var APP_ENV:production --var BUILD_SHA:${{ github.sha }} --message "Deploy ${{ github.sha }}"
 
       - name: Verify deployment

@@ -1,7 +1,6 @@
-//! Repository verification gate: secret/PII hygiene, DAG, SQLite migrations, Rust workspace, WASM builds.
+//! Repository verification gate: secret/PII hygiene, DAG, SQLite migrations, Rust workspace, TypeScript apps.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -104,39 +103,9 @@ fn validate_migrations(migrations_dir: &Path) -> Result<usize> {
     Ok(files.len())
 }
 
-/// Build an augmented PATH prepending cached `wasm-bindgen` / `wasm-opt` directories when present.
-pub fn augmented_wasm_tool_path() -> OsString {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let home_dir = PathBuf::from(home);
-        for cache_parent in [home_dir.join(".cache/worker-build")] {
-            if let Ok(entries) = fs::read_dir(cache_parent) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        let bin = p.join("bin");
-                        if bin.is_dir() {
-                            dirs.push(bin);
-                        } else {
-                            dirs.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    if let Some(cur) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&cur));
-    }
-    std::env::join_paths(dirs).unwrap_or_else(|_| std::env::var_os("PATH").unwrap_or_default())
-}
-
-fn run_cmd(cwd: &Path, bin: &str, args: &[&str], path_override: Option<&OsString>) -> Result<()> {
+fn run_cmd(cwd: &Path, bin: &str, args: &[&str]) -> Result<()> {
     let mut cmd = Command::new(bin);
     cmd.args(args).current_dir(cwd);
-    if let Some(p) = path_override {
-        cmd.env("PATH", p);
-    }
     let status = cmd
         .status()
         .with_context(|| format!("Executing {bin} {args:?}"))?;
@@ -332,11 +301,11 @@ pub fn run(strict: bool) -> Result<()> {
     println!("DAG valid: {total_tasks} tasks ({done_tasks} done).");
 
     println!("==> [4/6] Validating D1 SQLite migrations");
-    let count = validate_migrations(&root.join("crates/paincave-worker/migrations"))?;
+    let count = validate_migrations(&root.join("apps/worker/migrations"))?;
     println!("    Validated {count} migration file(s) cleanly in SQLite.");
 
     println!("==> [5/6] Checking Rust workspace (fmt, clippy, native tests)");
-    run_cmd(&root, "cargo", &["fmt", "--all", "--", "--check"], None)?;
+    run_cmd(&root, "cargo", &["fmt", "--all", "--", "--check"])?;
     run_cmd(
         &root,
         "cargo",
@@ -348,56 +317,34 @@ pub fn run(strict: bool) -> Result<()> {
             "-D",
             "warnings",
         ],
-        None,
     )?;
-    run_cmd(&root, "cargo", &["test", "--workspace"], None)?;
+    run_cmd(&root, "cargo", &["test", "--workspace"])?;
     if strict {
         verify_generated_contracts(&root)?;
     }
 
-    println!("==> [6/6] Checking Worker WASM and Vite assets");
-    run_cmd(
-        &root,
-        "cargo",
-        &[
-            "clippy",
-            "-p",
-            "paincave-worker",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        None,
-    )?;
-
-    let tool_path = augmented_wasm_tool_path();
-    let have_worker_builder = has_binary("worker-build");
+    println!("==> [6/6] Checking TypeScript Worker and Vite assets");
     let have_npm = has_binary("npm");
-    if strict && !have_worker_builder {
-        bail!("worker-build is required in --strict mode");
-    }
     if strict && !have_npm {
         bail!("npm is required in --strict mode");
     }
-    if strict || have_npm || have_worker_builder {
-        println!("    Building Vite assets and Worker WASM...");
+    if strict || have_npm {
+        println!("    Building Vite assets and checking the TypeScript Worker...");
         if have_npm {
+            run_cmd(&root, "npm", &["--workspace", "apps/web", "run", "build"])?;
             run_cmd(
                 &root,
                 "npm",
-                &["--workspace", "apps/web", "run", "build"],
-                None,
+                &["--workspace", "apps/worker", "run", "typecheck"],
             )?;
-        }
-        if have_worker_builder {
-            run_cmd(
-                &root.join("crates/paincave-worker"),
-                "worker-build",
-                &["--release"],
-                Some(&tool_path),
-            )?;
+            run_cmd(&root, "npm", &["--workspace", "apps/worker", "run", "test"])?;
+            if strict {
+                run_cmd(
+                    &root,
+                    "npm",
+                    &["--workspace", "apps/web", "run", "test:e2e"],
+                )?;
+            }
         }
     }
 

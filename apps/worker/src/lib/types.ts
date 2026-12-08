@@ -9,4 +9,5 @@ export type WorkerEnv = Env & {
   BETTER_AUTH_URL?: string;
   BRIDGE_DEVICE_TOKEN?: string;
   MCP_BEARER_TOKEN?: string;
+  PAINCAVE_MIGRATION_SECRET?: string;
 };

@@ -1,4 +1,4 @@
-//! Generate gitignored crates/paincave-worker/wrangler.local.jsonc for production CI deploys.
+//! Generate gitignored apps/worker/wrangler.local.jsonc for production CI deploys.
 
 use std::fs;
 use std::path::Path;
@@ -124,8 +124,8 @@ pub fn prepare_wrangler_config_in(root: &Path, database_id: &str, build_sha: &st
         build_sha.trim()
     };
 
-    let src = root.join("crates/paincave-worker/wrangler.jsonc");
-    let out = root.join("crates/paincave-worker/wrangler.local.jsonc");
+    let src = root.join("apps/worker/wrangler.jsonc");
+    let out = root.join("apps/worker/wrangler.local.jsonc");
     let raw = fs::read_to_string(&src).with_context(|| format!("Reading {}", src.display()))?;
     let stripped = strip_jsonc(&raw);
     let mut cfg: Value =
@@ -137,8 +137,8 @@ pub fn prepare_wrangler_config_in(root: &Path, database_id: &str, build_sha: &st
         .context("wrangler.jsonc missing d1_databases array")?;
     let db = d1s
         .iter_mut()
-        .find(|entry| entry.get("binding").and_then(Value::as_str) == Some("DB"))
-        .context("crates/paincave-worker/wrangler.jsonc does not define the DB binding")?;
+        .find(|entry| entry.get("binding").and_then(Value::as_str) == Some("DIRECTORY_DB"))
+        .context("apps/worker/wrangler.jsonc does not define the DIRECTORY_DB binding")?;
     db["database_id"] = Value::String(trimmed_db.to_owned());
 
     if !cfg.get("vars").is_some_and(Value::is_object) {
@@ -171,11 +171,11 @@ mod tests {
     #[test]
     fn prepare_config_sets_db_id_and_production_vars() {
         let dir = tempdir().unwrap_or_else(|_| unreachable!());
-        let wdir = dir.path().join("crates/paincave-worker");
+        let wdir = dir.path().join("apps/worker");
         fs::create_dir_all(&wdir).unwrap_or_else(|_| unreachable!());
         fs::write(
             wdir.join("wrangler.jsonc"),
-            r#"{"name":"paincave","d1_databases":[{"binding":"DB","database_id":"0000"}],"vars":{"APP_ENV":"development"}}"#,
+            r#"{"name":"paincave","d1_databases":[{"binding":"DIRECTORY_DB","database_id":"0000"}],"vars":{"APP_ENV":"development"}}"#,
         )
         .unwrap_or_else(|_| unreachable!());
 
@@ -194,7 +194,7 @@ mod tests {
     #[test]
     fn strip_jsonc_handles_comments_trailing_commas_and_urls() {
         let dir = tempdir().unwrap_or_else(|_| unreachable!());
-        let wdir = dir.path().join("crates/paincave-worker");
+        let wdir = dir.path().join("apps/worker");
         fs::create_dir_all(&wdir).unwrap_or_else(|_| unreachable!());
         let jsonc = r#"{
             // Line comment with // and /*
@@ -204,7 +204,7 @@ mod tests {
             "url": "https://example.com/a/*b*/",
             "d1_databases": [
                 {
-                    "binding": "DB",
+                    "binding": "DIRECTORY_DB",
                     "database_id": "0000", // inline comment
                 },
             ],

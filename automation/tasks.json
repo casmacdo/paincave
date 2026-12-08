@@ -1136,12 +1136,14 @@
       "milestone": "R2",
       "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
       "title": "Add D1 to UserVaultDO migration script, parity verification, cutover, and delete crates/paincave-worker",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R2-04",
         "R2-05"
       ],
       "verify_cmd": "npm --workspace apps/worker run test && ./scripts/verify.sh --strict",
+      "notes": "Added idempotent D1 -> UserVaultDO migration dry-run/checksum tooling, cut over deploy and strict verify to apps/worker, and removed crates/paincave-worker",
+      "updated_at": "2026-12-08T20:53:19.396Z",
       "acceptance_criteria": [
         "Idempotent D1 -> UserVaultDO migration script supports --dry-run and verifies exact row counts and checksums",
         "R2 object keys remain unchanged; full workerd + Playwright parity passes",

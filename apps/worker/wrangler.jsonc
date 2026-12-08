@@ -1,6 +1,6 @@
 {
   "$schema": "./node_modules/wrangler/config-schema.json",
-  "name": "paincave-worker",
+  "name": "paincave",
   "main": "src/index.ts",
   "compatibility_date": "2026-12-08",
   "compatibility_flags": ["nodejs_compat"],
@@ -25,7 +25,7 @@
   "d1_databases": [
     {
       "binding": "DIRECTORY_DB",
-      "database_name": "paincave-directory",
+      "database_name": "paincave-db",
       "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "./migrations"
     }

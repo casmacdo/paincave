@@ -22,6 +22,7 @@ import { registerCalendarRoutes } from "./routes/calendar";
 import { registerFitnessRoutes } from "./routes/fitness";
 import { registerGarminRoutes } from "./routes/garmin";
 import { registerImportRoutes } from "./routes/import";
+import { registerMigrationRoutes } from "./routes/migration";
 import { registerRideRoutes } from "./routes/rides";
 import { registerRouteRoutes } from "./routes/routes";
 import { registerStravaRoutes } from "./routes/strava";
@@ -40,6 +41,21 @@ function clearCookieHeader(name: string, secure: boolean): string {
 export function createApp(env: WorkerEnv) {
   const app = new Hono<{ Bindings: WorkerEnv }>();
   installAppErrorHandler(app);
+
+  app.get("/api/health", () =>
+    securityJson(200, {
+      ok: true,
+      status: "ok",
+      app_env: env.APP_ENV ?? "development",
+    }),
+  );
+
+  app.get("/api/version", () =>
+    securityJson(200, {
+      app_env: env.APP_ENV ?? "development",
+      build_sha: env.BUILD_SHA ?? "dev",
+    }),
+  );
 
   app.get("/api/auth/me", async (context) => {
     if (!resolveAuthSecret(env)) {
@@ -194,6 +210,7 @@ export function createApp(env: WorkerEnv) {
   registerFitnessRoutes(app, env);
   registerRouteRoutes(app, env);
   registerImportRoutes(app, env);
+  registerMigrationRoutes(app, env);
   registerGarminRoutes(app, env);
   registerStravaRoutes(app, env);
   registerMcpOAuthRoutes(app, env);

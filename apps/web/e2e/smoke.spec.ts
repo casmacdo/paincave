@@ -412,36 +412,40 @@ test("interval editor preserves focus and route trim drags smoothly", async ({ p
   await expect(page.getByTestId("route-preview")).toBeVisible();
 
   const start = page.getByTestId("route-trim-start");
+  await expect(start).toBeVisible();
   await start.scrollIntoViewIfNeeded();
   const startBox = await start.boundingBox();
   if (!startBox) throw new Error("route trim start has no box");
   await page.mouse.move(
-    startBox.x + startBox.width * 0.1,
+    startBox.x + 8,
     startBox.y + startBox.height / 2,
   );
   await page.mouse.down();
   await page.mouse.move(
-    startBox.x + startBox.width * 0.3,
+    startBox.x + startBox.width * 0.4,
     startBox.y + startBox.height / 2,
-    { steps: 6 },
+    { steps: 8 },
   );
   await expect(start).not.toHaveValue("0");
   await page.mouse.up();
+  await expect(start).toHaveValue("0");
 
   const end = page.getByTestId("route-trim-end");
+  await expect(end).toBeVisible();
   await end.scrollIntoViewIfNeeded();
   const endBox = await end.boundingBox();
   if (!endBox) throw new Error("route trim end has no box");
   await page.mouse.move(
-    endBox.x + endBox.width * 0.9,
+    endBox.x + endBox.width * 0.85,
     endBox.y + endBox.height / 2,
   );
   await page.mouse.down();
   await page.mouse.move(
-    endBox.x + endBox.width * 0.7,
+    endBox.x + endBox.width * 0.55,
     endBox.y + endBox.height / 2,
-    { steps: 6 },
+    { steps: 8 },
   );
+  await expect(end).not.toHaveValue("100");
   await page.mouse.up();
 });
 
