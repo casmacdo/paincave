@@ -7,6 +7,13 @@ fn register_service_worker() {
         return;
     };
     let sw = window.navigator().service_worker();
+    if window
+        .document()
+        .is_some_and(|doc| doc.ready_state() == "complete")
+    {
+        let _ = sw.register("/sw.js");
+        return;
+    }
     let cb = wasm_bindgen::closure::Closure::once_into_js(move || {
         let _ = sw.register("/sw.js");
     });

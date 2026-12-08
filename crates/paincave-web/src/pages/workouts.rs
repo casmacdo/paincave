@@ -1,11 +1,9 @@
 //! Multi-sport Workout Library: templates, live builder preview, `.zwo/.erg/.mrc` import, step inspector.
 
-use chrono::Utc;
 use leptos::prelude::*;
-use paincave_core::protocol::FlattenedStep;
 use paincave_core::workout::{
-    AnyWorkoutSpec, AtomicStep, SteadyStep, WorkoutCategory, WorkoutSpec, WorkoutStep,
-    flatten_run_workout, flatten_workout, import_workout_file,
+    AnyWorkoutSpec, WorkoutCategory, WorkoutSpec, flatten_run_workout, flatten_workout,
+    import_workout_file,
 };
 use std::collections::HashSet;
 use wasm_bindgen::JsCast;
@@ -23,584 +21,18 @@ use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::live_workout_chart::LiveWorkoutChart;
 use crate::i18n::{Locale, tr, tr_category, tr_sport};
 use crate::pages::shared::{launch_workout_on_trainer, read_file_bytes};
-use crate::state_helpers::{AppRoute, format_duration_clock, format_pace_per_km};
+use crate::pages::workouts_editor::{
+    IntervalEditDraft, IntervalEditorPath, IntervalTargetMode, apply_interval_edit_draft,
+    build_quick_spec, cycling_spec_from_record, get_interval_atomic_step,
+    interval_draft_from_atomic, interval_editor_items,
+};
+use crate::state_helpers::{
+    AppRoute, format_duration_clock, format_pace_per_km, local_today_naive,
+};
 use crate::workout_filters::{
     CATEGORY_FILTER_OPTIONS, DURATION_FILTER_OPTIONS, DurationFilter, INTENSITY_FILTER_OPTIONS,
     IntensityFilter, SORT_FILTER_OPTIONS, WorkoutFilterCriteria, WorkoutSort, copy_workout_name,
 };
-
-fn build_quick_spec(
-    name: String,
-    mins: u32,
-    target_pct: u32,
-    warmup_s: u32,
-    intervals: u32,
-    locale: Locale,
-) -> WorkoutSpec {
-    let pct = f64::from(target_pct.clamp(40, 150)) / 100.0;
-    let total_main = mins.saturating_sub(15).max(5) * 60;
-    let warmup_label = tr(locale, "workouts.step_warmup").to_owned();
-    let work_label = tr(locale, "workouts.step_work").to_owned();
-    let recovery_label = tr(locale, "workouts.step_recovery").to_owned();
-    let cooldown_label = tr(locale, "workouts.step_cooldown").to_owned();
-    let main_set_label = tr(locale, "workouts.step_main_set").to_owned();
-    let steps = if intervals > 1 {
-        let rep_work = (total_main / intervals).clamp(120, 1200);
-        let rep_rest = (rep_work / 2).clamp(90, 300);
-        vec![
-            WorkoutStep::Atomic(AtomicStep::Steady(SteadyStep {
-                duration_s: warmup_s.max(300),
-                target_ftp: Some(0.55),
-                target_watts: None,
-                cadence_rpm: Some(88),
-                label: Some(warmup_label.clone()),
-                text_cue: None,
-            })),
-            WorkoutStep::repeat(
-                None,
-                (intervals as u16).clamp(2, 50),
-                vec![
-                    AtomicStep::Steady(SteadyStep {
-                        duration_s: rep_work,
-                        target_ftp: Some(pct),
-                        target_watts: None,
-                        cadence_rpm: Some(92),
-                        label: Some(work_label.clone()),
-                        text_cue: None,
-                    }),
-                    AtomicStep::Steady(SteadyStep {
-                        duration_s: rep_rest,
-                        target_ftp: Some(0.55),
-                        target_watts: None,
-                        cadence_rpm: Some(85),
-                        label: Some(recovery_label.clone()),
-                        text_cue: None,
-                    }),
-                ],
-            ),
-            WorkoutStep::Atomic(AtomicStep::Steady(SteadyStep {
-                duration_s: 300,
-                target_ftp: Some(0.50),
-                target_watts: None,
-                cadence_rpm: Some(84),
-                label: Some(cooldown_label.clone()),
-                text_cue: None,
-            })),
-        ]
-    } else {
-        vec![
-            WorkoutStep::Atomic(AtomicStep::Steady(SteadyStep {
-                duration_s: warmup_s.max(300),
-                target_ftp: Some(0.55),
-                target_watts: None,
-                cadence_rpm: Some(88),
-                label: Some(warmup_label),
-                text_cue: None,
-            })),
-            WorkoutStep::Atomic(AtomicStep::Steady(SteadyStep {
-                duration_s: total_main,
-                target_ftp: Some(pct),
-                target_watts: None,
-                cadence_rpm: Some(92),
-                label: Some(main_set_label),
-                text_cue: None,
-            })),
-            WorkoutStep::Atomic(AtomicStep::Steady(SteadyStep {
-                duration_s: 300,
-                target_ftp: Some(0.50),
-                target_watts: None,
-                cadence_rpm: Some(85),
-                label: Some(cooldown_label),
-                text_cue: None,
-            })),
-        ]
-    };
-    WorkoutSpec {
-        schema_version: 1,
-        sport: Some("cycling".to_owned()),
-        name,
-        description: tr(locale, "workouts.builder_description").to_owned(),
-        category: WorkoutCategory::Custom,
-        steps,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn steady(duration_s: u32, ftp: f64, label: &str) -> AtomicStep {
-        AtomicStep::Steady(SteadyStep {
-            duration_s,
-            target_ftp: Some(ftp),
-            target_watts: None,
-            cadence_rpm: Some(90),
-            label: Some(label.to_owned()),
-            text_cue: None,
-        })
-    }
-
-    #[test]
-    fn loading_edit_state_returns_the_selected_record_spec() {
-        let first = WorkoutSpec {
-            schema_version: 1,
-            sport: Some("cycling".to_owned()),
-            name: "First workout".to_owned(),
-            description: "First description".to_owned(),
-            category: WorkoutCategory::Endurance,
-            steps: vec![WorkoutStep::Atomic(steady(300, 0.55, "Warm-up"))],
-        };
-        let selected = WorkoutSpec {
-            schema_version: 1,
-            sport: Some("cycling".to_owned()),
-            name: "Selected workout".to_owned(),
-            description: "Selected description".to_owned(),
-            category: WorkoutCategory::Vo2max,
-            steps: vec![WorkoutStep::Atomic(steady(600, 1.18, "VO2 effort"))],
-        };
-
-        let record = WorkoutRecord {
-            id: "selected-id".to_owned(),
-            sport: Some("cycling".to_owned()),
-            name: selected.name.clone(),
-            description: selected.description.clone(),
-            category: selected.category.as_str().to_owned(),
-            spec: Some(
-                serde_json::to_value(AnyWorkoutSpec::Cycling(selected.clone()))
-                    .expect("serialize selected workout"),
-            ),
-            ..WorkoutRecord::default()
-        };
-
-        assert_ne!(first, selected);
-        assert_eq!(cycling_spec_from_record(&record), Some(selected));
-    }
-
-    #[test]
-    fn repeated_effort_can_be_edited_as_one_individual_interval() {
-        let mut spec = WorkoutSpec {
-            schema_version: 1,
-            sport: Some("cycling".to_owned()),
-            name: "Three reps".to_owned(),
-            description: String::new(),
-            category: WorkoutCategory::Threshold,
-            steps: vec![
-                WorkoutStep::Atomic(steady(300, 0.55, "Warm-up")),
-                WorkoutStep::repeat(
-                    Some("Main set".to_owned()),
-                    3,
-                    vec![steady(480, 1.0, "Effort"), steady(120, 0.55, "Recovery")],
-                ),
-                WorkoutStep::Atomic(steady(300, 0.50, "Cool-down")),
-            ],
-        };
-        spec.validate().expect("valid workout");
-
-        let items = interval_editor_items(&spec, 250);
-        assert_eq!(items.len(), 8);
-
-        let first_effort = items
-            .iter()
-            .find(|item| {
-                item.path.repeat_rep_index == Some(0) && item.path.repeat_inner_index == Some(0)
-            })
-            .expect("first effort item");
-        let selected = first_effort.path.clone();
-        let atomic = get_interval_atomic_step(&spec, &selected).expect("first effort atomic step");
-        let mut draft = interval_draft_from_atomic(&atomic, 250);
-        draft.duration_s = 600;
-        draft.start_pct = 110;
-
-        let new_path = apply_interval_edit_draft(&mut spec, &selected, &draft)
-            .expect("apply selected effort edit");
-        assert_eq!(new_path.repeat_rep_index, None);
-        assert_eq!(new_path.repeat_inner_index, None);
-        assert_eq!(spec.steps.len(), 8);
-
-        match spec.steps.get(new_path.top_index) {
-            Some(WorkoutStep::Atomic(AtomicStep::Steady(step))) => {
-                assert_eq!(step.duration_s, 600);
-                assert_eq!(step.target_ftp, Some(1.10));
-            }
-            other => panic!("expected edited steady step, got {other:?}"),
-        }
-
-        match spec.steps.get(3) {
-            Some(WorkoutStep::Atomic(AtomicStep::Steady(step))) => {
-                assert_eq!(step.duration_s, 480);
-                assert_eq!(step.target_ftp, Some(1.0));
-            }
-            other => panic!("expected second effort to remain unchanged, got {other:?}"),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct IntervalEditorPath {
-    top_index: usize,
-    repeat_inner_index: Option<usize>,
-    repeat_rep_index: Option<usize>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct IntervalEditorItem {
-    path: IntervalEditorPath,
-    flat_index: usize,
-    step: FlattenedStep,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IntervalTargetMode {
-    SteadyFtp,
-    SteadyWatts,
-    RampFtp,
-    RampWatts,
-    Slope,
-    FreeRide,
-}
-
-impl IntervalTargetMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::SteadyFtp => "steady_ftp",
-            Self::SteadyWatts => "steady_watts",
-            Self::RampFtp => "ramp_ftp",
-            Self::RampWatts => "ramp_watts",
-            Self::Slope => "slope",
-            Self::FreeRide => "free_ride",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-struct IntervalEditDraft {
-    duration_s: u32,
-    target_mode: IntervalTargetMode,
-    start_pct: u32,
-    end_pct: u32,
-    start_watts: u16,
-    end_watts: u16,
-    grade_pct: f64,
-    resistance_pct: f64,
-    cadence_rpm: Option<u16>,
-    label: String,
-}
-
-fn cycling_spec_from_record(record: &WorkoutRecord) -> Option<WorkoutSpec> {
-    match record.parsed_spec() {
-        Some(AnyWorkoutSpec::Cycling(spec)) => Some(spec),
-        _ => None,
-    }
-}
-
-fn interval_editor_items(spec: &WorkoutSpec, ftp_watts: u16) -> Vec<IntervalEditorItem> {
-    let mut paths = Vec::new();
-    for (top_index, step) in spec.steps.iter().enumerate() {
-        match step {
-            WorkoutStep::Repeat(repeat) => {
-                for (rep_index, _) in (0..repeat.count).enumerate() {
-                    for (inner_index, _) in repeat.steps.iter().enumerate() {
-                        paths.push(IntervalEditorPath {
-                            top_index,
-                            repeat_inner_index: Some(inner_index),
-                            repeat_rep_index: Some(rep_index),
-                        });
-                    }
-                }
-            }
-            WorkoutStep::Atomic(_) => paths.push(IntervalEditorPath {
-                top_index,
-                repeat_inner_index: None,
-                repeat_rep_index: None,
-            }),
-        }
-    }
-
-    flatten_workout(spec, ftp_watts.max(50))
-        .unwrap_or_default()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(flat_index, step)| {
-            paths
-                .get(flat_index)
-                .cloned()
-                .map(|path| IntervalEditorItem {
-                    path,
-                    flat_index,
-                    step,
-                })
-        })
-        .collect()
-}
-
-fn get_interval_atomic_step(spec: &WorkoutSpec, path: &IntervalEditorPath) -> Option<AtomicStep> {
-    match spec.steps.get(path.top_index)? {
-        WorkoutStep::Atomic(atomic) if path.repeat_inner_index.is_none() => Some(atomic.clone()),
-        WorkoutStep::Repeat(repeat) => {
-            let inner_index = path.repeat_inner_index?;
-            repeat.steps.get(inner_index).cloned()
-        }
-        _ => None,
-    }
-}
-
-fn interval_draft_from_atomic(atomic: &AtomicStep, ftp_watts: u16) -> IntervalEditDraft {
-    match atomic {
-        AtomicStep::Steady(step) => {
-            if let Some(watts) = step.target_watts {
-                IntervalEditDraft {
-                    duration_s: step.duration_s,
-                    target_mode: IntervalTargetMode::SteadyWatts,
-                    start_pct: ((f64::from(watts) / f64::from(ftp_watts.max(50)) * 100.0).round()
-                        as u32)
-                        .clamp(1, 300),
-                    end_pct: 0,
-                    start_watts: watts,
-                    end_watts: watts,
-                    grade_pct: 0.0,
-                    resistance_pct: 20.0,
-                    cadence_rpm: step.cadence_rpm,
-                    label: step.label.clone().unwrap_or_default(),
-                }
-            } else {
-                IntervalEditDraft {
-                    duration_s: step.duration_s,
-                    target_mode: IntervalTargetMode::SteadyFtp,
-                    start_pct: ((step.target_ftp.unwrap_or(1.0) * 100.0).round() as u32)
-                        .clamp(1, 300),
-                    end_pct: 0,
-                    start_watts: ((step.target_ftp.unwrap_or(1.0) * f64::from(ftp_watts)).round()
-                        as u16)
-                        .clamp(1, 2500),
-                    end_watts: 0,
-                    grade_pct: 0.0,
-                    resistance_pct: 20.0,
-                    cadence_rpm: step.cadence_rpm,
-                    label: step.label.clone().unwrap_or_default(),
-                }
-            }
-        }
-        AtomicStep::Ramp(step) => {
-            if let (Some(start_watts), Some(end_watts)) = (step.start_watts, step.end_watts) {
-                IntervalEditDraft {
-                    duration_s: step.duration_s,
-                    target_mode: IntervalTargetMode::RampWatts,
-                    start_pct: ((f64::from(start_watts) / f64::from(ftp_watts.max(50)) * 100.0)
-                        .round() as u32)
-                        .clamp(1, 300),
-                    end_pct: ((f64::from(end_watts) / f64::from(ftp_watts.max(50)) * 100.0).round()
-                        as u32)
-                        .clamp(1, 300),
-                    start_watts,
-                    end_watts,
-                    grade_pct: 0.0,
-                    resistance_pct: 20.0,
-                    cadence_rpm: step.cadence_rpm,
-                    label: step.label.clone().unwrap_or_default(),
-                }
-            } else {
-                IntervalEditDraft {
-                    duration_s: step.duration_s,
-                    target_mode: IntervalTargetMode::RampFtp,
-                    start_pct: ((step.start_ftp.unwrap_or(1.0) * 100.0).round() as u32)
-                        .clamp(1, 300),
-                    end_pct: ((step.end_ftp.unwrap_or(1.0) * 100.0).round() as u32).clamp(1, 300),
-                    start_watts: ((step.start_ftp.unwrap_or(1.0) * f64::from(ftp_watts)).round()
-                        as u16)
-                        .clamp(1, 2500),
-                    end_watts: ((step.end_ftp.unwrap_or(1.0) * f64::from(ftp_watts)).round()
-                        as u16)
-                        .clamp(1, 2500),
-                    grade_pct: 0.0,
-                    resistance_pct: 20.0,
-                    cadence_rpm: step.cadence_rpm,
-                    label: step.label.clone().unwrap_or_default(),
-                }
-            }
-        }
-        AtomicStep::Slope(step) => IntervalEditDraft {
-            duration_s: step.duration_s,
-            target_mode: IntervalTargetMode::Slope,
-            start_pct: 0,
-            end_pct: 0,
-            start_watts: 0,
-            end_watts: 0,
-            grade_pct: step.grade_pct,
-            resistance_pct: 20.0,
-            cadence_rpm: step.cadence_rpm,
-            label: step.label.clone().unwrap_or_default(),
-        },
-        AtomicStep::FreeRide(step) => IntervalEditDraft {
-            duration_s: step.duration_s,
-            target_mode: IntervalTargetMode::FreeRide,
-            start_pct: 0,
-            end_pct: 0,
-            start_watts: 0,
-            end_watts: 0,
-            grade_pct: 0.0,
-            resistance_pct: step.resistance_pct.unwrap_or(20.0),
-            cadence_rpm: step.cadence_rpm,
-            label: step.label.clone().unwrap_or_default(),
-        },
-    }
-}
-
-fn apply_interval_edit_draft(
-    spec: &mut WorkoutSpec,
-    path: &IntervalEditorPath,
-    draft: &IntervalEditDraft,
-) -> Result<IntervalEditorPath, String> {
-    let atomic = get_interval_atomic_step(spec, path)
-        .ok_or_else(|| "Selected interval no longer exists.".to_owned())?;
-    let mut updated = atomic.clone();
-
-    let label = if draft.label.trim().is_empty() {
-        None
-    } else {
-        Some(draft.label.trim().to_owned())
-    };
-
-    match &mut updated {
-        AtomicStep::Steady(step) => {
-            if !matches!(
-                draft.target_mode,
-                IntervalTargetMode::SteadyFtp | IntervalTargetMode::SteadyWatts
-            ) {
-                return Err("The steady-step target mode is invalid.".to_owned());
-            }
-            step.duration_s = draft.duration_s;
-            match draft.target_mode {
-                IntervalTargetMode::SteadyFtp => {
-                    if !(1..=300).contains(&draft.start_pct) {
-                        return Err("FTP target must be between 1% and 300%.".to_owned());
-                    }
-                    step.target_ftp = Some(f64::from(draft.start_pct) / 100.0);
-                    step.target_watts = None;
-                }
-                IntervalTargetMode::SteadyWatts => {
-                    if !(1..=2500).contains(&draft.start_watts) {
-                        return Err("Target power must be between 1 and 2500 watts.".to_owned());
-                    }
-                    step.target_ftp = None;
-                    step.target_watts = Some(draft.start_watts);
-                }
-                _ => unreachable!(),
-            }
-            step.cadence_rpm = draft.cadence_rpm;
-            step.label = label;
-        }
-        AtomicStep::Ramp(step) => {
-            if !matches!(
-                draft.target_mode,
-                IntervalTargetMode::RampFtp | IntervalTargetMode::RampWatts
-            ) {
-                return Err("The ramp-step target mode is invalid.".to_owned());
-            }
-            step.duration_s = draft.duration_s;
-            match draft.target_mode {
-                IntervalTargetMode::RampFtp => {
-                    if !(1..=300).contains(&draft.start_pct) || !(1..=300).contains(&draft.end_pct)
-                    {
-                        return Err("Ramp FTP targets must be between 1% and 300%.".to_owned());
-                    }
-                    step.start_ftp = Some(f64::from(draft.start_pct) / 100.0);
-                    step.end_ftp = Some(f64::from(draft.end_pct) / 100.0);
-                    step.start_watts = None;
-                    step.end_watts = None;
-                }
-                IntervalTargetMode::RampWatts => {
-                    if !(1..=2500).contains(&draft.start_watts)
-                        || !(1..=2500).contains(&draft.end_watts)
-                    {
-                        return Err(
-                            "Ramp power targets must be between 1 and 2500 watts.".to_owned()
-                        );
-                    }
-                    step.start_ftp = None;
-                    step.end_ftp = None;
-                    step.start_watts = Some(draft.start_watts);
-                    step.end_watts = Some(draft.end_watts);
-                }
-                _ => unreachable!(),
-            }
-            step.cadence_rpm = draft.cadence_rpm;
-            step.label = label;
-        }
-        AtomicStep::Slope(step) => {
-            if draft.target_mode != IntervalTargetMode::Slope {
-                return Err("The slope-step target mode is invalid.".to_owned());
-            }
-            step.duration_s = draft.duration_s;
-            if !(-10.0..=20.0).contains(&draft.grade_pct) {
-                return Err("Grade must be between -10% and 20%.".to_owned());
-            }
-            step.grade_pct = draft.grade_pct;
-            step.cadence_rpm = draft.cadence_rpm;
-            step.label = label;
-        }
-        AtomicStep::FreeRide(step) => {
-            if draft.target_mode != IntervalTargetMode::FreeRide {
-                return Err("The free-ride target mode is invalid.".to_owned());
-            }
-            step.duration_s = draft.duration_s;
-            if !(0.0..=100.0).contains(&draft.resistance_pct) {
-                return Err("Resistance must be between 0% and 100%.".to_owned());
-            }
-            step.resistance_pct = Some(draft.resistance_pct);
-            step.cadence_rpm = draft.cadence_rpm;
-            step.label = label;
-        }
-    }
-
-    updated.validate()?;
-
-    if let (Some(rep_index), Some(inner_index)) = (path.repeat_rep_index, path.repeat_inner_index) {
-        let repeat = match spec.steps.get(path.top_index) {
-            Some(WorkoutStep::Repeat(repeat)) => repeat.clone(),
-            _ => return Err("Selected repeat interval no longer exists.".to_owned()),
-        };
-        let mut expanded =
-            Vec::with_capacity(usize::from(repeat.count).saturating_mul(repeat.steps.len()));
-        for current_rep in 0..usize::from(repeat.count) {
-            for (current_inner, atomic) in repeat.steps.iter().enumerate() {
-                let selected = current_rep == rep_index && current_inner == inner_index;
-                expanded.push(WorkoutStep::Atomic(if selected {
-                    updated.clone()
-                } else {
-                    atomic.clone()
-                }));
-            }
-        }
-        spec.steps.splice(path.top_index..=path.top_index, expanded);
-
-        spec.validate()?;
-        return Ok(IntervalEditorPath {
-            top_index: path.top_index + rep_index * repeat.steps.len() + inner_index,
-            repeat_inner_index: None,
-            repeat_rep_index: None,
-        });
-    }
-
-    match spec.steps.get_mut(path.top_index) {
-        Some(WorkoutStep::Atomic(current)) if path.repeat_inner_index.is_none() => {
-            *current = updated;
-        }
-        Some(WorkoutStep::Repeat(repeat)) => {
-            let inner_index = path
-                .repeat_inner_index
-                .ok_or_else(|| "Selected repeat interval is invalid.".to_owned())?;
-            let current = repeat
-                .steps
-                .get_mut(inner_index)
-                .ok_or_else(|| "Selected repeat interval no longer exists.".to_owned())?;
-            *current = updated;
-        }
-        _ => return Err("Selected interval no longer exists.".to_owned()),
-    }
-
-    spec.validate()?;
-    Ok(path.clone())
-}
 
 #[component]
 pub fn WorkoutsPage(
@@ -617,7 +49,7 @@ pub fn WorkoutsPage(
     let intensity_filter = RwSignal::new(IntensityFilter::All);
     let sort_by = RwSignal::new(WorkoutSort::Recent);
     let search_q = RwSignal::new(String::new());
-    let schedule_date = RwSignal::new(Utc::now().format("%Y-%m-%d").to_string());
+    let schedule_date = RwSignal::new(local_today_naive().format("%Y-%m-%d").to_string());
     let new_name = RwSignal::new("Sweet Spot 3x8m".to_owned());
     let new_minutes = RwSignal::new(45_u32);
     let new_target_pct = RwSignal::new(90_u32);
@@ -749,6 +181,8 @@ pub fn WorkoutsPage(
             .map(|spec| interval_editor_items(&spec, ftp_val.get()))
             .unwrap_or_default()
     });
+    let draft_target_mode =
+        Memo::new(move |_| interval_draft.with(|d| d.as_ref().map(|draft| draft.target_mode)));
 
     let open_interval_editor = move |path: IntervalEditorPath| {
         if let Some(spec) = editing_spec.get_untracked()
@@ -1220,31 +654,27 @@ pub fn WorkoutsPage(
                                 }).collect_view()}
                             </div>
 
-                            {move || interval_draft.get().map(|draft| view! {
+                            <Show when=move || selected_interval_path.get().is_some() && draft_target_mode.get().is_some()>
                                 <div class="pc-inset pc-stack pc-interval-fields">
                                     <div class="pc-between">
-                                        <strong>{tr(locale.get(), "workouts.edit_interval")}</strong>
-                                        {move || selected_interval_path.get().map(|_| view! {
-                                            <button
-                                                type="button"
-                                                class="pc-btn pc-btn-sm"
-                                                on:click={
-                                                    move |_| {
-                                                        if let Some(path) = selected_interval_path.get_untracked() {
-                                                            open_interval_editor(path);
-                                                        }
-                                                    }
+                                        <strong>{move || tr(locale.get(), "workouts.edit_interval")}</strong>
+                                        <button
+                                            type="button"
+                                            class="pc-btn pc-btn-sm"
+                                            on:click=move |_| {
+                                                if let Some(path) = selected_interval_path.get_untracked() {
+                                                    open_interval_editor(path);
                                                 }
-                                            >{tr(locale.get(), "workouts.reset_interval")}</button>
-                                        })}
+                                            }
+                                        >{move || tr(locale.get(), "workouts.reset_interval")}</button>
                                     </div>
                                     <div class="pc-grid pc-grid-5">
                                         <div>
-                                            <label class="pc-label">{tr(locale.get(), "common.name")}</label>
+                                            <label class="pc-label">{move || tr(locale.get(), "common.name")}</label>
                                             <input
                                                 type="text"
                                                 class="pc-input"
-                                                prop:value=move || draft.label.clone()
+                                                prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.label.clone()).unwrap_or_default())
                                                 on:input=move |ev| {
                                                     let value = event_target_value(&ev);
                                                     interval_draft.update(|cur| {
@@ -1256,12 +686,12 @@ pub fn WorkoutsPage(
                                             />
                                         </div>
                                         <div>
-                                            <label class="pc-label">{tr(locale.get(), "workouts.duration_seconds")}</label>
+                                            <label class="pc-label">{move || tr(locale.get(), "workouts.duration_seconds")}</label>
                                             <input
                                                 type="number"
                                                 class="pc-input"
                                                 min="5"
-                                                prop:value=move || draft.duration_s.to_string()
+                                                prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.duration_s.to_string()).unwrap_or_default())
                                                 on:input=move |ev| {
                                                     if let Ok(value) = event_target_value(&ev).parse::<u32>() {
                                                         interval_draft.update(|cur| {
@@ -1274,31 +704,33 @@ pub fn WorkoutsPage(
                                             />
                                         </div>
 
-                                        {move || match draft.target_mode {
-                                            IntervalTargetMode::SteadyFtp |
-                                            IntervalTargetMode::SteadyWatts |
-                                            IntervalTargetMode::RampFtp |
-                                            IntervalTargetMode::RampWatts => view! {
+                                        {move || match draft_target_mode.get() {
+                                            Some(
+                                                mode @ (IntervalTargetMode::SteadyFtp
+                                                | IntervalTargetMode::SteadyWatts
+                                                | IntervalTargetMode::RampFtp
+                                                | IntervalTargetMode::RampWatts),
+                                            ) => view! {
                                                 <div>
-                                                    <label class="pc-label">{tr(locale.get(), "workouts.target_mode")}</label>
+                                                    <label class="pc-label">{move || tr(locale.get(), "workouts.target_mode")}</label>
                                                     <select
                                                         class="pc-select"
-                                                        prop:value=move || draft.target_mode.as_str()
+                                                        prop:value=move || draft_target_mode.get().map_or("", IntervalTargetMode::as_str)
                                                         on:change=move |ev| {
-                                                            let mode = event_target_value(&ev);
+                                                            let next_mode = event_target_value(&ev);
                                                             interval_draft.update(|cur| {
                                                                 if let Some(cur) = cur {
                                                                     cur.target_mode = match cur.target_mode {
                                                                         IntervalTargetMode::SteadyFtp |
                                                                         IntervalTargetMode::SteadyWatts =>
-                                                                            if mode == "steady_watts" {
+                                                                            if next_mode == "steady_watts" {
                                                                                 IntervalTargetMode::SteadyWatts
                                                                             } else {
                                                                                 IntervalTargetMode::SteadyFtp
                                                                             },
                                                                         IntervalTargetMode::RampFtp |
                                                                         IntervalTargetMode::RampWatts =>
-                                                                            if mode == "ramp_watts" {
+                                                                            if next_mode == "ramp_watts" {
                                                                                 IntervalTargetMode::RampWatts
                                                                             } else {
                                                                                 IntervalTargetMode::RampFtp
@@ -1312,32 +744,30 @@ pub fn WorkoutsPage(
                                                         {[
                                                             ("ftp", "workouts.target_ftp_short"),
                                                             ("watts", "workouts.target_watts"),
-                                                        ].into_iter().map(|(mode, key)| view! {
-                                                            <option value=move || {
-                                                                match draft.target_mode {
-                                                                    IntervalTargetMode::SteadyFtp |
-                                                                    IntervalTargetMode::SteadyWatts =>
-                                                                        if mode == "ftp" { "steady_ftp" } else { "steady_watts" },
-                                                                    IntervalTargetMode::RampFtp |
-                                                                    IntervalTargetMode::RampWatts =>
-                                                                        if mode == "ftp" { "ramp_ftp" } else { "ramp_watts" },
-                                                                    _ => "",
-                                                                }
+                                                        ].into_iter().map(|(opt, key)| view! {
+                                                            <option value=match mode {
+                                                                IntervalTargetMode::SteadyFtp |
+                                                                IntervalTargetMode::SteadyWatts =>
+                                                                    if opt == "ftp" { "steady_ftp" } else { "steady_watts" },
+                                                                IntervalTargetMode::RampFtp |
+                                                                IntervalTargetMode::RampWatts =>
+                                                                    if opt == "ftp" { "ramp_ftp" } else { "ramp_watts" },
+                                                                _ => "",
                                                             }>{move || tr(locale.get(), key)}</option>
                                                         }).collect_view()}
                                                     </select>
                                                 </div>
                                             }.into_any(),
-                                            IntervalTargetMode::Slope => view! {
+                                            Some(IntervalTargetMode::Slope) => view! {
                                                 <div>
-                                                    <label class="pc-label">{tr(locale.get(), "workouts.grade_percent")}</label>
+                                                    <label class="pc-label">{move || tr(locale.get(), "workouts.grade_percent")}</label>
                                                     <input
                                                         type="number"
                                                         class="pc-input"
                                                         step="0.1"
                                                         min="-10"
                                                         max="20"
-                                                        prop:value=move || draft.grade_pct.to_string()
+                                                        prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.grade_pct.to_string()).unwrap_or_default())
                                                         on:input=move |ev| {
                                                             if let Ok(value) = event_target_value(&ev).parse::<f64>() {
                                                                 interval_draft.update(|cur| {
@@ -1350,16 +780,16 @@ pub fn WorkoutsPage(
                                                     />
                                                 </div>
                                             }.into_any(),
-                                            IntervalTargetMode::FreeRide => view! {
+                                            Some(IntervalTargetMode::FreeRide) => view! {
                                                 <div>
-                                                    <label class="pc-label">{tr(locale.get(), "workouts.resistance_percent")}</label>
+                                                    <label class="pc-label">{move || tr(locale.get(), "workouts.resistance_percent")}</label>
                                                     <input
                                                         type="number"
                                                         class="pc-input"
                                                         step="0.1"
                                                         min="0"
                                                         max="100"
-                                                        prop:value=move || draft.resistance_pct.to_string()
+                                                        prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.resistance_pct.to_string()).unwrap_or_default())
                                                         on:input=move |ev| {
                                                             if let Ok(value) = event_target_value(&ev).parse::<f64>() {
                                                                 interval_draft.update(|cur| {
@@ -1372,18 +802,19 @@ pub fn WorkoutsPage(
                                                     />
                                                 </div>
                                             }.into_any(),
+                                            None => view! { <div></div> }.into_any(),
                                         }}
 
-                                        {move || match draft.target_mode {
-                                            IntervalTargetMode::SteadyFtp => view! {
+                                        {move || match draft_target_mode.get() {
+                                            Some(IntervalTargetMode::SteadyFtp) => view! {
                                                 <div>
-                                                    <label class="pc-label">{tr(locale.get(), "workouts.target_ftp")}</label>
+                                                    <label class="pc-label">{move || tr(locale.get(), "workouts.target_ftp")}</label>
                                                     <input
                                                         type="number"
                                                         class="pc-input"
                                                         min="1"
                                                         max="300"
-                                                        prop:value=move || draft.start_pct.to_string()
+                                                        prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.start_pct.to_string()).unwrap_or_default())
                                                         on:input=move |ev| {
                                                             if let Ok(value) = event_target_value(&ev).parse::<u32>() {
                                                                 interval_draft.update(|cur| {
@@ -1399,15 +830,15 @@ pub fn WorkoutsPage(
                                                     />
                                                 </div>
                                             }.into_any(),
-                                            IntervalTargetMode::SteadyWatts => view! {
+                                            Some(IntervalTargetMode::SteadyWatts) => view! {
                                                 <div>
-                                                    <label class="pc-label">{tr(locale.get(), "workouts.target_watts")}</label>
+                                                    <label class="pc-label">{move || tr(locale.get(), "workouts.target_watts")}</label>
                                                     <input
                                                         type="number"
                                                         class="pc-input"
                                                         min="1"
                                                         max="2500"
-                                                        prop:value=move || draft.start_watts.to_string()
+                                                        prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.start_watts.to_string()).unwrap_or_default())
                                                         on:input=move |ev| {
                                                             if let Ok(value) = event_target_value(&ev).parse::<u16>() {
                                                                 interval_draft.update(|cur| {
@@ -1425,12 +856,12 @@ pub fn WorkoutsPage(
                                                     />
                                                 </div>
                                             }.into_any(),
-                                            IntervalTargetMode::RampFtp => view! {
+                                            Some(IntervalTargetMode::RampFtp) => view! {
                                                 <>
                                                     <div>
-                                                        <label class="pc-label">{tr(locale.get(), "workouts.start_ftp")}</label>
+                                                        <label class="pc-label">{move || tr(locale.get(), "workouts.start_ftp")}</label>
                                                         <input type="number" class="pc-input" min="1" max="300"
-                                                            prop:value=move || draft.start_pct.to_string()
+                                                            prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.start_pct.to_string()).unwrap_or_default())
                                                             on:input=move |ev| {
                                                                 if let Ok(value) = event_target_value(&ev).parse::<u32>() {
                                                                     interval_draft.update(|cur| {
@@ -1443,9 +874,9 @@ pub fn WorkoutsPage(
                                                         />
                                                     </div>
                                                     <div>
-                                                        <label class="pc-label">{tr(locale.get(), "workouts.end_ftp")}</label>
+                                                        <label class="pc-label">{move || tr(locale.get(), "workouts.end_ftp")}</label>
                                                         <input type="number" class="pc-input" min="1" max="300"
-                                                            prop:value=move || draft.end_pct.to_string()
+                                                            prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.end_pct.to_string()).unwrap_or_default())
                                                             on:input=move |ev| {
                                                                 if let Ok(value) = event_target_value(&ev).parse::<u32>() {
                                                                     interval_draft.update(|cur| {
@@ -1459,12 +890,12 @@ pub fn WorkoutsPage(
                                                     </div>
                                                 </>
                                             }.into_any(),
-                                            IntervalTargetMode::RampWatts => view! {
+                                            Some(IntervalTargetMode::RampWatts) => view! {
                                                 <>
                                                     <div>
-                                                        <label class="pc-label">{tr(locale.get(), "workouts.start_watts")}</label>
+                                                        <label class="pc-label">{move || tr(locale.get(), "workouts.start_watts")}</label>
                                                         <input type="number" class="pc-input" min="1" max="2500"
-                                                            prop:value=move || draft.start_watts.to_string()
+                                                            prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.start_watts.to_string()).unwrap_or_default())
                                                             on:input=move |ev| {
                                                                 if let Ok(value) = event_target_value(&ev).parse::<u16>() {
                                                                     interval_draft.update(|cur| {
@@ -1477,9 +908,9 @@ pub fn WorkoutsPage(
                                                         />
                                                     </div>
                                                     <div>
-                                                        <label class="pc-label">{tr(locale.get(), "workouts.end_watts")}</label>
+                                                        <label class="pc-label">{move || tr(locale.get(), "workouts.end_watts")}</label>
                                                         <input type="number" class="pc-input" min="1" max="2500"
-                                                            prop:value=move || draft.end_watts.to_string()
+                                                            prop:value=move || interval_draft.with(|d| d.as_ref().map(|x| x.end_watts.to_string()).unwrap_or_default())
                                                             on:input=move |ev| {
                                                                 if let Ok(value) = event_target_value(&ev).parse::<u16>() {
                                                                     interval_draft.update(|cur| {
@@ -1493,18 +924,17 @@ pub fn WorkoutsPage(
                                                     </div>
                                                 </>
                                             }.into_any(),
-                                            IntervalTargetMode::Slope |
-                                            IntervalTargetMode::FreeRide => view! { <div></div> }.into_any(),
+                                            Some(IntervalTargetMode::Slope | IntervalTargetMode::FreeRide) | None => view! { <div></div> }.into_any(),
                                         }}
 
                                         <div>
-                                            <label class="pc-label">{tr(locale.get(), "workouts.cadence")}</label>
+                                            <label class="pc-label">{move || tr(locale.get(), "workouts.cadence")}</label>
                                             <input
                                                 type="number"
                                                 class="pc-input"
                                                 min="40"
                                                 max="140"
-                                                prop:value=move || draft.cadence_rpm.map_or_else(String::new, |v| v.to_string())
+                                                prop:value=move || interval_draft.with(|d| d.as_ref().and_then(|x| x.cadence_rpm).map_or_else(String::new, |v| v.to_string()))
                                                 on:input=move |ev| {
                                                     let raw = event_target_value(&ev);
                                                     interval_draft.update(|cur| {
@@ -1531,16 +961,18 @@ pub fn WorkoutsPage(
                                                 let Some(mut spec) = editing_spec.get_untracked() else {
                                                     return;
                                                 };
+                                                let loc_now = locale.get_untracked();
                                                 match apply_interval_edit_draft(
                                                     &mut spec,
                                                     &path,
                                                     &draft,
+                                                    loc_now,
                                                 ) {
                                                     Ok(new_path) => {
                                                         editing_spec.set(Some(spec));
                                                         open_interval_editor(new_path);
                                                         status_msg.set(Some(tr(
-                                                            locale.get_untracked(),
+                                                            loc_now,
                                                             "workouts.interval_updated",
                                                         ).to_owned()));
                                                         error_msg.set(None);
@@ -1548,10 +980,10 @@ pub fn WorkoutsPage(
                                                     Err(error) => error_msg.set(Some(error)),
                                                 }
                                             }
-                                        >{tr(locale.get(), "workouts.apply_interval")}</button>
+                                        >{move || tr(locale.get(), "workouts.apply_interval")}</button>
                                     </div>
                                 </div>
-                            })}
+                            </Show>
                         </div>
                     }.into_any()
                 } else {
@@ -1864,9 +1296,12 @@ pub fn WorkoutsPage(
                                                             }
                                                         };
 
-                                                        if loading_edit_id
-                                                            .get_untracked()
-                                                            .as_deref()
+                                                        let Some(current_loading) =
+                                                            loading_edit_id.try_get_untracked()
+                                                        else {
+                                                            return;
+                                                        };
+                                                        if current_loading.as_deref()
                                                             != Some(workout_id.as_str())
                                                         {
                                                             return;
@@ -1875,16 +1310,21 @@ pub fn WorkoutsPage(
                                                         if let Some(spec) =
                                                             cycling_spec_from_record(&record)
                                                         {
-                                                            editing_id.set(Some(workout_id.clone()));
-                                                            editing_original_name
-                                                                .set(record.name.clone());
-                                                            editing_description
-                                                                .set(spec.description.clone());
-                                                            editing_category.set(spec.category);
-                                                            editing_spec.set(Some(spec.clone()));
-                                                            new_name.set(spec.name.clone());
-                                                            new_minutes.set(
-                                                                (record.duration_s / 60).clamp(15, 240),
+                                                            let _ = editing_id
+                                                                .try_set(Some(workout_id.clone()));
+                                                            let _ = editing_original_name
+                                                                .try_set(record.name.clone());
+                                                            let _ = editing_description
+                                                                .try_set(spec.description.clone());
+                                                            let _ = editing_category
+                                                                .try_set(spec.category);
+                                                            let _ = editing_spec
+                                                                .try_set(Some(spec.clone()));
+                                                            let _ = new_name
+                                                                .try_set(spec.name.clone());
+                                                            let _ = new_minutes.try_set(
+                                                                (record.duration_s / 60)
+                                                                    .clamp(15, 240),
                                                             );
                                                             let items =
                                                                 interval_editor_items(&spec, ftp);
@@ -1895,34 +1335,42 @@ pub fn WorkoutsPage(
                                                                         &item.path,
                                                                     )
                                                             {
-                                                                selected_interval_path
-                                                                    .set(Some(item.path.clone()));
-                                                                interval_draft.set(Some(
-                                                                    interval_draft_from_atomic(
-                                                                        &atomic,
-                                                                        ftp,
+                                                                let _ = selected_interval_path
+                                                                    .try_set(Some(
+                                                                        item.path.clone(),
+                                                                    ));
+                                                                let _ = interval_draft.try_set(
+                                                                    Some(
+                                                                        interval_draft_from_atomic(
+                                                                            &atomic,
+                                                                            ftp,
+                                                                        ),
                                                                     ),
-                                                                ));
+                                                                );
                                                             } else {
-                                                                selected_interval_path.set(None);
-                                                                interval_draft.set(None);
+                                                                let _ = selected_interval_path
+                                                                    .try_set(None);
+                                                                let _ = interval_draft.try_set(None);
                                                             }
                                                             let suffix = tr(
                                                                 loc_now,
                                                                 "workouts.copy_name_suffix",
                                                             );
-                                                            copy_name.set(copy_workout_name(
-                                                                &spec.name,
-                                                                suffix,
-                                                            ));
+                                                            let _ = copy_name.try_set(
+                                                                copy_workout_name(
+                                                                    &spec.name,
+                                                                    suffix,
+                                                                ),
+                                                            );
                                                             if let Some(error) = fallback_error {
-                                                                error_msg.set(Some(error));
+                                                                let _ =
+                                                                    error_msg.try_set(Some(error));
                                                             } else {
-                                                                error_msg.set(None);
+                                                                let _ = error_msg.try_set(None);
                                                             }
-                                                            status_msg.set(None);
+                                                            let _ = status_msg.try_set(None);
                                                         } else {
-                                                            error_msg.set(Some(
+                                                            let _ = error_msg.try_set(Some(
                                                                 tr(
                                                                     loc_now,
                                                                     "workouts.edit_only_cycling",
@@ -1930,7 +1378,7 @@ pub fn WorkoutsPage(
                                                                 .to_owned(),
                                                             ));
                                                         }
-                                                        loading_edit_id.set(None);
+                                                        let _ = loading_edit_id.try_set(None);
                                                     });
                                                 }
                                             }

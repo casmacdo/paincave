@@ -85,9 +85,21 @@ fn resolve_safe_archive_path(base_dir: &Path, rel: &str) -> Option<PathBuf> {
 }
 
 fn read_maybe_gzipped(path: &Path) -> Result<Vec<u8>> {
+    let meta = fs::metadata(path).with_context(|| format!("Stat {}", path.display()))?;
+    if meta.len() > MAX_ARCHIVE_FILE_BYTES as u64 {
+        bail!(
+            "Archive file {} exceeds {} MiB limit",
+            path.display(),
+            MAX_ARCHIVE_FILE_BYTES / (1024 * 1024)
+        );
+    }
     let raw = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
-    let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(".gz") || (raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b) {
+    let lower_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if lower_name.ends_with(".gz") || (raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b) {
         let mut decoder = GzDecoder::new(&raw[..]).take((MAX_ARCHIVE_FILE_BYTES as u64) + 1);
         let mut out = Vec::new();
         decoder.read_to_end(&mut out)?;
@@ -100,14 +112,24 @@ fn read_maybe_gzipped(path: &Path) -> Result<Vec<u8>> {
         }
         return Ok(out);
     }
-    if raw.len() > MAX_ARCHIVE_FILE_BYTES {
-        bail!(
-            "Archive file {} exceeds {} MiB limit",
-            path.display(),
-            MAX_ARCHIVE_FILE_BYTES / (1024 * 1024)
-        );
-    }
     Ok(raw)
+}
+
+fn file_name_lower(path: &Path) -> String {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+fn strip_archive_extension(fname: &str) -> String {
+    let lower = fname.to_ascii_lowercase();
+    for suffix in [".fit.gz", ".fit", ".gpx.gz", ".gpx"] {
+        if lower.ends_with(suffix) && fname.len() > suffix.len() {
+            return fname[..fname.len() - suffix.len()].to_owned();
+        }
+    }
+    fname.to_owned()
 }
 
 pub fn prepare_archive_items(
@@ -142,13 +164,23 @@ pub fn prepare_archive_items(
             if let Some(ref rel) = row.filename
                 && let Some(candidate) = resolve_safe_archive_path(&opts.dir, rel)
                 && candidate.is_file()
-                && let Ok(bytes) = read_maybe_gzipped(&candidate)
             {
-                let lower = candidate.to_string_lossy().to_ascii_lowercase();
-                if lower.contains(".fit") {
-                    fit_bytes = Some(bytes);
-                } else if lower.contains(".gpx") {
-                    gpx_xml = Some(String::from_utf8_lossy(&bytes).into_owned());
+                match read_maybe_gzipped(&candidate) {
+                    Ok(bytes) => {
+                        let fname_lower = file_name_lower(&candidate);
+                        if fname_lower.ends_with(".fit") || fname_lower.ends_with(".fit.gz") {
+                            fit_bytes = Some(bytes);
+                        } else if fname_lower.ends_with(".gpx") || fname_lower.ends_with(".gpx.gz")
+                        {
+                            gpx_xml = Some(String::from_utf8_lossy(&bytes).into_owned());
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "Warning: failed to read Strava archive file {}: {e}",
+                            candidate.display()
+                        );
+                    }
                 }
             }
 
@@ -190,15 +222,33 @@ pub fn prepare_archive_items(
             "Scanning directory {} for Garmin .fit and wellness .json files...",
             opts.dir.display()
         );
-        for entry in WalkDir::new(&opts.dir).into_iter().flatten() {
+        let mut corrupt_entries = 0_usize;
+        for entry_res in WalkDir::new(&opts.dir) {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    corrupt_entries += 1;
+                    eprintln!("Warning: skipping unreadable archive entry: {e}");
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }
             let path = entry.path();
-            let lower = path.to_string_lossy().to_ascii_lowercase();
-            if lower.ends_with(".fit") || lower.ends_with(".fit.gz") {
-                let Ok(fit_bytes) = read_maybe_gzipped(path) else {
-                    continue;
+            let fname_lower = file_name_lower(path);
+            let path_lower = path.to_string_lossy().to_ascii_lowercase();
+            if fname_lower.ends_with(".fit") || fname_lower.ends_with(".fit.gz") {
+                let fit_bytes = match read_maybe_gzipped(path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        corrupt_entries += 1;
+                        eprintln!(
+                            "Warning: skipping corrupt archive entry {}: {e}",
+                            path.display()
+                        );
+                        continue;
+                    }
                 };
                 let rel_id = path
                     .strip_prefix(&opts.dir)
@@ -208,14 +258,8 @@ pub fn prepare_archive_items(
                 let fname = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("activity")
-                    .to_owned();
-                let name = fname
-                    .strip_suffix(".fit.gz")
-                    .or_else(|| fname.strip_suffix(".fit"))
-                    .or_else(|| fname.strip_suffix(".FIT"))
-                    .unwrap_or(&fname)
-                    .to_owned();
+                    .unwrap_or("activity");
+                let name = strip_archive_extension(fname);
                 let mtime_iso = fs::metadata(path)
                     .and_then(|m| m.modified())
                     .map(|st| {
@@ -258,16 +302,31 @@ pub fn prepare_archive_items(
                         fit_base64: fit_b64,
                     });
                 }
-            } else if lower.ends_with(".json")
-                && (lower.contains("wellness")
-                    || lower.contains("sleep")
-                    || lower.contains("hrv")
-                    || lower.contains("udsfile"))
-                && let Ok(text) = fs::read_to_string(path)
-                && let Ok(parsed) = serde_json::from_str::<Value>(&text)
+            } else if fname_lower.ends_with(".json")
+                && (path_lower.contains("wellness")
+                    || path_lower.contains("sleep")
+                    || path_lower.contains("hrv")
+                    || path_lower.contains("udsfile"))
             {
-                biometrics.extend(parse_garmin_wellness_export_json(&parsed));
+                match fs::read_to_string(path).and_then(|text| {
+                    serde_json::from_str::<Value>(&text)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }) {
+                    Ok(parsed) => {
+                        biometrics.extend(parse_garmin_wellness_export_json(&parsed));
+                    }
+                    Err(e) => {
+                        corrupt_entries += 1;
+                        eprintln!(
+                            "Warning: skipping corrupt wellness JSON {}: {e}",
+                            path.display()
+                        );
+                    }
+                }
             }
+        }
+        if corrupt_entries > 0 {
+            eprintln!("Warning: skipped {corrupt_entries} corrupt/unreadable archive entries.");
         }
     }
 

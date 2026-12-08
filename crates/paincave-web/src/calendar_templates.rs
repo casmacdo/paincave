@@ -115,7 +115,14 @@ pub fn quick_templates() -> &'static [CalendarTemplate] {
     &TEMPLATES
 }
 
-fn cycling_warmup(duration_s: u32, end_ftp: f64) -> WorkoutStep {
+fn l(locale: Locale, fr: &str, en: &str) -> String {
+    match locale {
+        Locale::FrCa => fr.to_owned(),
+        Locale::En => en.to_owned(),
+    }
+}
+
+fn cycling_warmup(duration_s: u32, end_ftp: f64, locale: Locale) -> WorkoutStep {
     WorkoutStep::Atomic(AtomicStep::Ramp(RampStep {
         duration_s,
         start_ftp: Some(0.50),
@@ -123,12 +130,12 @@ fn cycling_warmup(duration_s: u32, end_ftp: f64) -> WorkoutStep {
         start_watts: None,
         end_watts: None,
         cadence_rpm: Some(88),
-        label: Some("Warmup".to_owned()),
+        label: Some(l(locale, "Échauffement", "Warmup")),
         text_cue: None,
     }))
 }
 
-fn cycling_cooldown(duration_s: u32, start_ftp: f64) -> WorkoutStep {
+fn cycling_cooldown(duration_s: u32, start_ftp: f64, locale: Locale) -> WorkoutStep {
     WorkoutStep::Atomic(AtomicStep::Ramp(RampStep {
         duration_s,
         start_ftp: Some(start_ftp),
@@ -136,106 +143,136 @@ fn cycling_cooldown(duration_s: u32, start_ftp: f64) -> WorkoutStep {
         start_watts: None,
         end_watts: None,
         cadence_rpm: Some(85),
-        label: Some("Cooldown".to_owned()),
+        label: Some(l(locale, "Retour au calme", "Cooldown")),
         text_cue: None,
     }))
 }
 
-fn steady(duration_s: u32, ftp_frac: f64, cadence: u16, label: &str) -> AtomicStep {
+fn steady(duration_s: u32, ftp_frac: f64, cadence: u16, label: String) -> AtomicStep {
     AtomicStep::Steady(SteadyStep {
         duration_s,
         target_ftp: Some(ftp_frac),
         target_watts: None,
         cadence_rpm: Some(cadence),
-        label: Some(label.to_owned()),
+        label: Some(label),
         text_cue: None,
     })
 }
 
-pub fn build_template_spec(id: &str) -> Option<AnyWorkoutSpec> {
+pub fn build_template_spec(id: &str, locale: Locale) -> Option<AnyWorkoutSpec> {
     match id {
         "recovery_spin" => Some(AnyWorkoutSpec::Cycling(WorkoutSpec {
             schema_version: 1,
             sport: Some("cycling".to_owned()),
-            name: "Recovery Spin 30m".to_owned(),
-            description: "Light active recovery spin".to_owned(),
+            name: l(locale, "Récupération active 30m", "Recovery Spin 30m"),
+            description: l(
+                locale,
+                "Récupération active légère",
+                "Light active recovery spin",
+            ),
             category: WorkoutCategory::Recovery,
-            steps: vec![WorkoutStep::Atomic(steady(1800, 0.55, 86, "Easy Spin"))],
+            steps: vec![WorkoutStep::Atomic(steady(
+                1800,
+                0.55,
+                86,
+                l(locale, "Vélocité facile", "Easy Spin"),
+            ))],
         })),
         "endurance_z2" => Some(AnyWorkoutSpec::Cycling(WorkoutSpec {
             schema_version: 1,
             sport: Some("cycling".to_owned()),
-            name: "Endurance Base 60m".to_owned(),
-            description: "Steady Zone 2 aerobic ride".to_owned(),
+            name: l(locale, "Base d'endurance 60m", "Endurance Base 60m"),
+            description: l(
+                locale,
+                "Sortie aérobie régulière en zone 2",
+                "Steady Zone 2 aerobic ride",
+            ),
             category: WorkoutCategory::Endurance,
             steps: vec![
-                cycling_warmup(480, 0.65),
-                WorkoutStep::Atomic(steady(2760, 0.68, 90, "Z2 Endurance")),
-                cycling_cooldown(360, 0.65),
+                cycling_warmup(480, 0.65, locale),
+                WorkoutStep::Atomic(steady(
+                    2760,
+                    0.68,
+                    90,
+                    l(locale, "Endurance Z2", "Z2 Endurance"),
+                )),
+                cycling_cooldown(360, 0.65, locale),
             ],
         })),
         "sweet_spot" => Some(AnyWorkoutSpec::Cycling(WorkoutSpec {
             schema_version: 1,
             sport: Some("cycling".to_owned()),
             name: "Sweet Spot 3x8m".to_owned(),
-            description: "3x8m Sweet Spot @ 90% FTP".to_owned(),
+            description: l(
+                locale,
+                "3x8m Sweet Spot à 90 % FTP",
+                "3x8m Sweet Spot @ 90% FTP",
+            ),
             category: WorkoutCategory::SweetSpot,
             steps: vec![
-                cycling_warmup(480, 0.70),
+                cycling_warmup(480, 0.70, locale),
                 WorkoutStep::repeat(
-                    Some("Sweet Spot Set".to_owned()),
+                    Some(l(locale, "Bloc Sweet Spot", "Sweet Spot Set")),
                     3,
                     vec![
-                        steady(480, 0.90, 92, "Sweet Spot"),
-                        steady(240, 0.55, 85, "Recovery"),
+                        steady(480, 0.90, 92, "Sweet Spot".to_owned()),
+                        steady(240, 0.55, 85, l(locale, "Récupération", "Recovery")),
                     ],
                 ),
-                cycling_cooldown(360, 0.60),
+                cycling_cooldown(360, 0.60, locale),
             ],
         })),
         "threshold_2x12" => Some(AnyWorkoutSpec::Cycling(WorkoutSpec {
             schema_version: 1,
             sport: Some("cycling".to_owned()),
-            name: "Threshold 2x12m".to_owned(),
-            description: "2x12m FTP Threshold blocks".to_owned(),
+            name: l(locale, "Seuil 2x12m", "Threshold 2x12m"),
+            description: l(
+                locale,
+                "Blocs au seuil FTP 2x12m",
+                "2x12m FTP Threshold blocks",
+            ),
             category: WorkoutCategory::Threshold,
             steps: vec![
-                cycling_warmup(600, 0.75),
+                cycling_warmup(600, 0.75, locale),
                 WorkoutStep::repeat(
-                    Some("Threshold Set".to_owned()),
+                    Some(l(locale, "Série au seuil", "Threshold Set")),
                     2,
                     vec![
-                        steady(720, 1.00, 94, "Threshold"),
-                        steady(300, 0.55, 85, "Recovery"),
+                        steady(720, 1.00, 94, l(locale, "Seuil", "Threshold")),
+                        steady(300, 0.55, 85, l(locale, "Récupération", "Recovery")),
                     ],
                 ),
-                cycling_cooldown(360, 0.60),
+                cycling_cooldown(360, 0.60, locale),
             ],
         })),
         "vo2max_4x3" => Some(AnyWorkoutSpec::Cycling(WorkoutSpec {
             schema_version: 1,
             sport: Some("cycling".to_owned()),
             name: "VO2max 4x3m".to_owned(),
-            description: "4x3m VO2max @ 115% FTP".to_owned(),
+            description: l(locale, "4x3m VO2max à 115 % FTP", "4x3m VO2max @ 115% FTP"),
             category: WorkoutCategory::Vo2max,
             steps: vec![
-                cycling_warmup(600, 0.75),
+                cycling_warmup(600, 0.75, locale),
                 WorkoutStep::repeat(
-                    Some("VO2max Set".to_owned()),
+                    Some(l(locale, "Série VO2max", "VO2max Set")),
                     4,
                     vec![
-                        steady(180, 1.15, 98, "VO2max"),
-                        steady(180, 0.50, 84, "Recovery"),
+                        steady(180, 1.15, 98, "VO2max".to_owned()),
+                        steady(180, 0.50, 84, l(locale, "Récupération", "Recovery")),
                     ],
                 ),
-                cycling_cooldown(360, 0.60),
+                cycling_cooldown(360, 0.60, locale),
             ],
         })),
         "easy_run_35" => Some(AnyWorkoutSpec::Running(RunWorkoutSpec {
             schema_version: 1,
             sport: "running".to_owned(),
-            name: "Easy Aerobic Run 35m".to_owned(),
-            description: "Easy aerobic run with warmup and cooldown".to_owned(),
+            name: l(locale, "Course aérobie facile 35m", "Easy Aerobic Run 35m"),
+            description: l(
+                locale,
+                "Course aérobie facile avec échauffement et retour au calme",
+                "Easy aerobic run with warmup and cooldown",
+            ),
             category: RunWorkoutCategory::Easy,
             steps: vec![
                 RunWorkoutStep::Atomic(RunAtomicStep {
@@ -248,7 +285,7 @@ pub fn build_template_spec(id: &str) -> Option<AnyWorkoutSpec> {
                     hr_range_bpm: None,
                     rpe: None,
                     open_target: None,
-                    label: Some("Easy Warmup".to_owned()),
+                    label: Some(l(locale, "Échauffement facile", "Easy Warmup")),
                     text_cue: None,
                 }),
                 RunWorkoutStep::Atomic(RunAtomicStep {
@@ -261,7 +298,7 @@ pub fn build_template_spec(id: &str) -> Option<AnyWorkoutSpec> {
                     hr_range_bpm: None,
                     rpe: None,
                     open_target: None,
-                    label: Some("Aerobic Base".to_owned()),
+                    label: Some(l(locale, "Base aérobie", "Aerobic Base")),
                     text_cue: None,
                 }),
                 RunWorkoutStep::Atomic(RunAtomicStep {
@@ -274,7 +311,7 @@ pub fn build_template_spec(id: &str) -> Option<AnyWorkoutSpec> {
                     hr_range_bpm: None,
                     rpe: None,
                     open_target: None,
-                    label: Some("Easy Cooldown".to_owned()),
+                    label: Some(l(locale, "Retour au calme", "Easy Cooldown")),
                     text_cue: None,
                 }),
             ],
@@ -282,32 +319,44 @@ pub fn build_template_spec(id: &str) -> Option<AnyWorkoutSpec> {
         "strength_core" => Some(AnyWorkoutSpec::Strength(StrengthWorkoutSpec {
             schema_version: 1,
             sport: "strength".to_owned(),
-            name: "Cyclist Strength & Core 30m".to_owned(),
-            description: "Functional cycling strength & trunk stability".to_owned(),
+            name: l(
+                locale,
+                "Force & gainage cycliste 30m",
+                "Cyclist Strength & Core 30m",
+            ),
+            description: l(
+                locale,
+                "Force fonctionnelle cycliste et stabilité du tronc",
+                "Functional cycling strength & trunk stability",
+            ),
             category: StrengthWorkoutCategory::CoreStability,
             estimated_duration_min: Some(30),
             blocks: vec![
                 StrengthBlock {
-                    label: "Warmup & Mobility".to_owned(),
+                    label: l(locale, "Échauffement et mobilité", "Warmup & Mobility"),
                     block_type: StrengthBlockType::Warmup,
                     exercises: vec![StrengthExercise {
-                        name: "World's Greatest Stretch".to_owned(),
+                        name: l(
+                            locale,
+                            "Étirement complet (World's Greatest)",
+                            "World's Greatest Stretch",
+                        ),
                         movement_pattern: StrengthMovementPattern::Mobility,
                         sets: 2,
                         reps: StrengthReps::Int(6),
                         target_rpe_or_rir: Some("RPE 5".to_owned()),
-                        load_notes: Some("Bodyweight".to_owned()),
+                        load_notes: Some(l(locale, "Poids du corps", "Bodyweight")),
                         rest_s: 30,
                         tempo: None,
                         notes: None,
                     }],
                 },
                 StrengthBlock {
-                    label: "Strength & Core".to_owned(),
+                    label: l(locale, "Force et gainage", "Strength & Core"),
                     block_type: StrengthBlockType::Main,
                     exercises: vec![
                         StrengthExercise {
-                            name: "Goblet Squat".to_owned(),
+                            name: l(locale, "Squat gobelet", "Goblet Squat"),
                             movement_pattern: StrengthMovementPattern::Squat,
                             sets: 3,
                             reps: StrengthReps::Int(10),
@@ -318,7 +367,7 @@ pub fn build_template_spec(id: &str) -> Option<AnyWorkoutSpec> {
                             notes: None,
                         },
                         StrengthExercise {
-                            name: "Romanian Deadlift".to_owned(),
+                            name: l(locale, "Soulevé de terre roumain", "Romanian Deadlift"),
                             movement_pattern: StrengthMovementPattern::Hinge,
                             sets: 3,
                             reps: StrengthReps::Int(10),
@@ -329,12 +378,12 @@ pub fn build_template_spec(id: &str) -> Option<AnyWorkoutSpec> {
                             notes: None,
                         },
                         StrengthExercise {
-                            name: "Front Plank".to_owned(),
+                            name: l(locale, "Planche frontale", "Front Plank"),
                             movement_pattern: StrengthMovementPattern::Core,
                             sets: 3,
                             reps: StrengthReps::Text("45s".to_owned()),
                             target_rpe_or_rir: Some("RPE 7".to_owned()),
-                            load_notes: Some("Bodyweight".to_owned()),
+                            load_notes: Some(l(locale, "Poids du corps", "Bodyweight")),
                             rest_s: 45,
                             tempo: None,
                             notes: None,
@@ -416,25 +465,27 @@ mod tests {
             ftp_watts: 250,
             ..Default::default()
         };
-        for tpl in quick_templates() {
-            let Some(spec) = build_template_spec(tpl.id) else {
-                panic!("missing template {}", tpl.id);
-            };
-            let guard = validate_any_workout_guardrails(&spec, &ctx);
-            assert!(
-                guard.valid && guard.errors.is_empty(),
-                "template {} failed guardrails: {:?}",
-                tpl.id,
-                guard.errors
-            );
-            if let AnyWorkoutSpec::Cycling(ref c) = spec {
-                let Ok(flat) = flatten_workout(c, 250) else {
-                    panic!("cycling template {} failed flatten", tpl.id);
+        for locale in [Locale::FrCa, Locale::En] {
+            for tpl in quick_templates() {
+                let Some(spec) = build_template_spec(tpl.id, locale) else {
+                    panic!("missing template {}", tpl.id);
                 };
-                assert!(!flat.is_empty());
+                let guard = validate_any_workout_guardrails(&spec, &ctx);
+                assert!(
+                    guard.valid && guard.errors.is_empty(),
+                    "template {} failed guardrails: {:?}",
+                    tpl.id,
+                    guard.errors
+                );
+                if let AnyWorkoutSpec::Cycling(ref c) = spec {
+                    let Ok(flat) = flatten_workout(c, 250) else {
+                        panic!("cycling template {} failed flatten", tpl.id);
+                    };
+                    assert!(!flat.is_empty());
+                }
             }
+            assert!(build_template_spec("nonexistent", locale).is_none());
         }
-        assert!(build_template_spec("nonexistent").is_none());
     }
 
     #[test]

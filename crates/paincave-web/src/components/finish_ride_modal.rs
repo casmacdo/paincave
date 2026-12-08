@@ -5,9 +5,7 @@ use paincave_core::physiology::js_round;
 use paincave_core::protocol::{
     BridgeCommand, RideUploadSummary, UploadStatus, WorkoutExecutionState,
 };
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::spawn_local;
 
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::calendar_templates::rpe_descriptor;
@@ -15,7 +13,7 @@ use crate::chart_math::{build_power_zone_bars, format_mmp_duration};
 use crate::components::live_workout_chart::LiveWorkoutChart;
 use crate::components::maplibre_map::MapLibreMap;
 use crate::i18n::{Locale, tr, tr_status};
-use crate::state_helpers::format_duration_clock;
+use crate::state_helpers::{format_duration_clock, sleep_ms};
 
 #[derive(Debug, Clone, PartialEq)]
 enum FinishPhase {
@@ -27,24 +25,6 @@ enum FinishPhase {
         error: Option<String>,
         strava_status: Option<String>,
     },
-}
-
-async fn sleep_ms_local(ms: i32) {
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        if let Some(win) = web_sys::window() {
-            let cb = Closure::once(move || {
-                let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
-            });
-            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.as_ref().unchecked_ref(),
-                ms,
-            );
-            cb.forget();
-        } else {
-            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
-        }
-    });
-    let _ = JsFuture::from(promise).await;
 }
 
 #[derive(Debug, Clone)]
@@ -228,7 +208,7 @@ pub fn FinishRideModal(
             }
             // Fallback so modal never stalls if uploader api_url is unconfigured locally
             spawn_local(async move {
-                sleep_ms_local(4000).await;
+                sleep_ms(4000).await;
                 if matches!(phase.try_get_untracked(), Some(FinishPhase::Saving)) {
                     let _ = phase.try_set(FinishPhase::Result {
                         ride_uuid: uuid,
@@ -308,7 +288,7 @@ pub fn FinishRideModal(
         save_attempt.set(attempt);
 
         spawn_local(async move {
-            sleep_ms_local(15000).await;
+            sleep_ms(15000).await;
             if save_attempt.try_get_untracked() == Some(attempt)
                 && matches!(phase.try_get_untracked(), Some(FinishPhase::Saving))
                 && pending_saved_uuid.try_get_untracked().flatten().is_none()
@@ -330,13 +310,18 @@ pub fn FinishRideModal(
         } else {
             None
         };
-        bridge.send(BridgeCommand::StopAndSave {
+        if !bridge.send(BridgeCommand::StopAndSave {
             name: (!clean_name.is_empty()).then_some(clean_name),
             rpe: rpe.get_untracked(),
             feel: None,
             notes: None,
             upload_strava,
-        });
+        }) {
+            error_msg.set(Some(
+                tr(locale.get_untracked(), "finish.retry_send_failed").to_owned(),
+            ));
+            phase.set(FinishPhase::Review);
+        }
     };
 
     let on_continue = move |_| {
@@ -380,7 +365,7 @@ pub fn FinishRideModal(
                     <button
                         type="button"
                         class="pc-btn pc-btn-sm"
-                        aria-label="Close"
+                        aria-label=move || tr(locale.get(), "common.close")
                         disabled=move || phase.get() == FinishPhase::Saving
                         on:click=move |_| dismiss_modal()
                     >"×"</button>
@@ -434,7 +419,10 @@ pub fn FinishRideModal(
                                     </div>
                                 </div>
                             }.into_any(),
-                            UploadStatus::Queued | UploadStatus::Failed => view! {
+                            UploadStatus::Queued | UploadStatus::Failed => {
+                                let retry_uuid = ride_uuid.clone();
+                                let retry_strava = strava_status.clone();
+                                view! {
                                 <div class="pc-stack">
                                     <div class="pc-alert pc-alert-warn">
                                         <strong>{tr(loc, "finish.queued_title")}</strong>
@@ -447,8 +435,35 @@ pub fn FinishRideModal(
                                             type="button"
                                             class="pc-btn pc-btn-primary"
                                             on:click=move |_| {
+                                                let loc_now = locale.get_untracked();
+                                                if !bridge.send(BridgeCommand::RetryUploads) {
+                                                    phase.set(FinishPhase::Result {
+                                                        ride_uuid: retry_uuid.clone(),
+                                                        status,
+                                                        error: Some(tr(loc_now, "finish.retry_send_failed").to_owned()),
+                                                        strava_status: retry_strava.clone(),
+                                                    });
+                                                    return;
+                                                }
+                                                let attempt = save_attempt.get_untracked().saturating_add(1);
+                                                save_attempt.set(attempt);
                                                 phase.set(FinishPhase::Saving);
-                                                bridge.send(BridgeCommand::RetryUploads);
+                                                let fallback_uuid = retry_uuid.clone();
+                                                let fallback_strava = retry_strava.clone();
+                                                spawn_local(async move {
+                                                    sleep_ms(15000).await;
+                                                    if save_attempt.try_get_untracked() == Some(attempt)
+                                                        && matches!(phase.try_get_untracked(), Some(FinishPhase::Saving))
+                                                    {
+                                                        let loc_after = locale.try_get_untracked().unwrap_or(Locale::FrCa);
+                                                        let _ = phase.try_set(FinishPhase::Result {
+                                                            ride_uuid: fallback_uuid,
+                                                            status,
+                                                            error: Some(tr(loc_after, "finish.save_timeout").to_owned()),
+                                                            strava_status: fallback_strava,
+                                                        });
+                                                    }
+                                                });
                                             }
                                         >{tr(loc, "finish.retry_upload")}</button>
                                         <button
@@ -461,7 +476,8 @@ pub fn FinishRideModal(
                                         >{tr(loc, "common.close")}</button>
                                     </div>
                                 </div>
-                            }.into_any(),
+                            }.into_any()
+                            }
                         }
                     }
                     FinishPhase::Review => {

@@ -1,6 +1,6 @@
 //! DAG validation and atomic task management for automation/tasks.json.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -26,14 +26,14 @@ pub struct TaskEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
+    pub extra: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TasksFile {
     pub tasks: Vec<TaskEntry>,
     #[serde(flatten)]
-    pub extra: HashMap<String, Value>,
+    pub extra: BTreeMap<String, Value>,
 }
 
 fn load_tasks_from(path: &Path) -> Result<TasksFile> {
@@ -376,7 +376,7 @@ mod tests {
             verify_cmd: "true".into(),
             notes: None,
             updated_at: None,
-            extra: HashMap::new(),
+            extra: BTreeMap::new(),
         }
     }
 

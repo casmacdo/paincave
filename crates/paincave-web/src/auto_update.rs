@@ -33,9 +33,11 @@ pub fn start_version_auto_reloader(bridge: ReadSignal<BridgeClientSnapshot>) {
         let tracker = Rc::clone(&tracker);
         move || {
             let tracker = Rc::clone(&tracker);
-            let is_idle = bridge.with_untracked(|snap| snap.is_workout_idle());
             spawn_local(async move {
                 if let Ok(ver) = get_version().await {
+                    let is_idle = bridge
+                        .try_with_untracked(|snap| snap.is_workout_idle())
+                        .unwrap_or(false);
                     let should_reload = tracker.borrow_mut().observe_sha(&ver.build_sha, is_idle);
                     if should_reload && let Some(win) = web_sys::window() {
                         let _ = win.location().reload();
@@ -52,8 +54,8 @@ pub fn start_version_auto_reloader(bridge: ReadSignal<BridgeClientSnapshot>) {
     {
         let tracker = Rc::clone(&tracker);
         Effect::new(move |_| {
-            let snap = bridge.get();
-            if tracker.borrow().poll_idle_reload(snap.is_workout_idle())
+            let is_idle = bridge.with(|snap| snap.is_workout_idle());
+            if tracker.borrow().poll_idle_reload(is_idle)
                 && let Some(win) = web_sys::window()
             {
                 let _ = win.location().reload();

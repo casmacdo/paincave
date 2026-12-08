@@ -126,7 +126,7 @@ pub fn AnalyticsPage(
         status_msg.set(Some(tr(loc_now, "trends.uploading_fit").to_owned()));
         error_msg.set(None);
         spawn_local(async move {
-            match parse_and_upload_fit_file(&file, th.as_ref()).await {
+            match parse_and_upload_fit_file(&file, th.as_ref(), loc_now).await {
                 Ok(uuid) => {
                     let _ = status_msg.try_set(Some(format!(
                         "{} ({uuid})",
@@ -346,31 +346,29 @@ pub fn AnalyticsPage(
 
             // Embedded In-App Activity & Split Detail Review
             <div class="pc-card">
-                {move || {
-                    let loc = locale.get();
-                    let Some(uuid) = selected_uuid.get() else {
-                        return view! { <p class="pc-muted">{tr(loc, "trends.select_prompt")}</p> }.into_any();
-                    };
-                    let uuid_del = uuid.clone();
-                    let uuid_sig = Signal::derive(move || uuid.clone());
-                    view! {
-                        <ActivityDetailPanel
-                            ride_uuid=uuid_sig
-                            locale=locale
-                            on_changed=Callback::new(move |_| refresh_tick.update(|v| *v += 1))
-                            on_deleted=Callback::new(move |_| {
-                                let mut next_sel = None;
-                                rides.update(|list| {
-                                    list.retain(|r| r.ride_uuid != uuid_del);
-                                    next_sel = list.first().map(|r| r.ride_uuid.clone());
-                                });
-                                selected_uuid.set(next_sel);
-                                refresh_tick.update(|v| *v += 1);
-                            })
-                            on_navigate=on_navigate
-                        />
-                    }.into_any()
-                }}
+                <Show
+                    when=move || selected_uuid.get().is_some()
+                    fallback=move || view! {
+                        <p class="pc-muted">{move || tr(locale.get(), "trends.select_prompt")}</p>
+                    }
+                >
+                    <ActivityDetailPanel
+                        ride_uuid=Signal::derive(move || selected_uuid.get().unwrap_or_default())
+                        locale=locale
+                        on_changed=Callback::new(move |_| refresh_tick.update(|v| *v += 1))
+                        on_deleted=Callback::new(move |_| {
+                            let del = selected_uuid.get_untracked().unwrap_or_default();
+                            let mut next_sel = None;
+                            rides.update(|list| {
+                                list.retain(|r| r.ride_uuid != del);
+                                next_sel = list.first().map(|r| r.ride_uuid.clone());
+                            });
+                            selected_uuid.set(next_sel);
+                            refresh_tick.update(|v| *v += 1);
+                        })
+                        on_navigate=on_navigate
+                    />
+                </Show>
             </div>
         </div>
     }

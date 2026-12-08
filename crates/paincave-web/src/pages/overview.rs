@@ -1,6 +1,6 @@
 //! Apple-like unified dashboard for health, training load, and upcoming work.
 
-use chrono::{Datelike, Utc};
+use chrono::Datelike;
 use leptos::prelude::*;
 use paincave_core::physiology::js_round;
 use wasm_bindgen_futures::spawn_local;
@@ -14,7 +14,9 @@ use crate::bridge_client::wasm::BridgeHandle;
 use crate::components::activity_detail_modal::ActivityDetailModal;
 use crate::i18n::{Locale, tr, tr_sport};
 use crate::pages::shared::launch_workout_on_trainer;
-use crate::state_helpers::{AppRoute, format_duration_clock, format_pace_per_km};
+use crate::state_helpers::{
+    AppRoute, format_duration_clock, format_pace_per_km, local_today_naive,
+};
 
 #[component]
 pub fn OverviewPage(
@@ -34,7 +36,7 @@ pub fn OverviewPage(
     let error_msg = RwSignal::new(Option::<String>::None);
     let refresh_tick = RwSignal::new(0_u32);
     let load_seq = RwSignal::new(0_u64);
-    let today = Utc::now().date_naive();
+    let today = local_today_naive();
     let today_s = today.format("%Y-%m-%d").to_string();
     let today_s_effect = today_s.clone();
     let today_s_train = today_s.clone();
@@ -324,7 +326,7 @@ pub fn OverviewPage(
                                     <strong>{th.as_ref().and_then(|t| t.ftp_watts).unwrap_or(250)}" W"</strong>
                                 </div>
                                 <div class="pc-dashboard-metric">
-                                    <span class="pc-kpi-label">"LTHR"</span>
+                                    <span class="pc-kpi-label">{tr(loc, "overview.lthr")}</span>
                                     <strong>{th.as_ref().and_then(|t| t.lthr_bpm).map_or_else(|| "--".to_owned(), |l| format!("{l} bpm"))}</strong>
                                 </div>
                             </div>
@@ -396,7 +398,11 @@ pub fn OverviewPage(
                     {move || {
                         let loc = locale.get();
                         let list = upcoming.get();
-                        let mut sorted = list.clone();
+                        let mut sorted: Vec<_> = list
+                            .iter()
+                            .filter(|s| !matches!(s.status.as_str(), "completed" | "skipped"))
+                            .cloned()
+                            .collect();
                         sorted.sort_by(|a, b| a.scheduled_date.cmp(&b.scheduled_date));
                         view! {
                             <>

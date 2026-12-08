@@ -18,6 +18,7 @@ pub mod settings;
 pub mod trainer_workspace;
 #[cfg(target_arch = "wasm32")]
 pub mod workouts;
+pub mod workouts_editor;
 
 #[cfg(target_arch = "wasm32")]
 pub mod shared {
@@ -35,7 +36,7 @@ pub mod shared {
     use crate::api::client::{get_default_route, get_flattened_workout, upload_ride_multipart};
     use crate::bridge_client::wasm::BridgeHandle;
     use crate::i18n::{Locale, tr};
-    use crate::state_helpers::AppRoute;
+    use crate::state_helpers::{AppRoute, local_today_naive};
 
     /// Read a browser `File` into bytes cleanly without `FileReader` callbacks.
     pub async fn read_file_bytes(file: &File) -> Result<Vec<u8>, String> {
@@ -52,6 +53,7 @@ pub mod shared {
     pub async fn parse_and_upload_fit_file(
         file: &File,
         thresholds: Option<&AthleteThreshold>,
+        locale: Locale,
     ) -> Result<String, String> {
         let raw_bytes = read_file_bytes(file).await?;
         let fit_bytes = unwrap_fit_zip_bytes_checked(&raw_bytes)?;
@@ -70,7 +72,7 @@ pub mod shared {
         let ride_day = started_at
             .get(..10)
             .map(ToOwned::to_owned)
-            .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+            .unwrap_or_else(|| local_today_naive().format("%Y-%m-%d").to_string());
 
         let base_name = file.name();
         let stem = base_name
@@ -78,14 +80,14 @@ pub mod shared {
             .trim_end_matches(".fit")
             .trim_end_matches(".FIT")
             .trim();
-        let sport_label = match parsed.sport {
-            NormalizedFitSport::Running => "Run",
-            NormalizedFitSport::Strength => "Strength",
-            NormalizedFitSport::Mobility => "Mobility",
-            _ => "Ride",
+        let fallback_label = match parsed.sport {
+            NormalizedFitSport::Running => tr(locale, "activity.outdoor_run"),
+            NormalizedFitSport::Strength => tr(locale, "activity.outdoor_strength"),
+            NormalizedFitSport::Mobility => tr(locale, "activity.outdoor_mobility"),
+            _ => tr(locale, "activity.outdoor_ride"),
         };
         let display_name = if stem.is_empty() {
-            format!("Outdoor {sport_label} ({ride_day})")
+            format!("{fallback_label} ({ride_day})")
         } else {
             stem.to_owned()
         };

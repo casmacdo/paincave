@@ -106,10 +106,11 @@ pub struct BridgeClientSnapshot {
 
 impl BridgeClientSnapshot {
     pub fn is_workout_idle(&self) -> bool {
-        matches!(
-            self.telemetry.as_ref().map(|t| t.state),
-            None | Some(WorkoutExecutionState::Idle)
-        )
+        self.hrv_measurement.phase != HrvMeasurementPhase::Measuring
+            && matches!(
+                self.telemetry.as_ref().map(|t| t.state),
+                None | Some(WorkoutExecutionState::Idle)
+            )
     }
 
     pub fn has_active_ride(&self) -> bool {
@@ -667,12 +668,16 @@ pub mod wasm {
         }
     }
 
+    const SESSION_PERSIST_THROTTLE_MS: f64 = 10_000.0;
+
     struct Inner {
         url: String,
         machine: BridgeStateMachine,
         ws: Option<WebSocket>,
         stopped: bool,
         reconnect_timer: Option<i32>,
+        reconnect_closure: Option<Closure<dyn FnMut()>>,
+        last_persist_ms: f64,
         signal: RwSignal<BridgeClientSnapshot>,
         _closures: Vec<Closure<dyn FnMut()>>,
         _msg_closure: Option<Closure<dyn FnMut(MessageEvent)>>,
@@ -708,7 +713,9 @@ pub mod wasm {
         let Ok(ws) = WebSocket::new(&url) else {
             let (sig, snap) = {
                 let mut inner = rc.borrow_mut();
-                inner.machine.snapshot.last_error = Some("WebSocket unavailable".to_owned());
+                let loc = crate::i18n::load_initial_locale();
+                inner.machine.snapshot.last_error =
+                    Some(crate::i18n::tr(loc, "bridge.ws_unavailable").to_owned());
                 (inner.signal, inner.machine.snapshot.clone())
             };
             sig.set(snap);
@@ -765,11 +772,23 @@ pub mod wasm {
             let (sig, snap) = {
                 let mut inner = rc_msg.borrow_mut();
                 let now_ms = js_sys::Date::now();
+                let prev_state = inner.machine.snapshot.telemetry.as_ref().map(|t| t.state);
+                let prev_workout = inner.machine.snapshot.loaded_workout_name.clone();
+                let is_telemetry = matches!(&event, BridgeEvent::Telemetry { .. });
                 let persist_dirty = inner.machine.apply_event(event, now_ms);
+                let next_state = inner.machine.snapshot.telemetry.as_ref().map(|t| t.state);
+                let state_or_workout_changed = prev_state != next_state
+                    || prev_workout != inner.machine.snapshot.loaded_workout_name;
                 let url_copy = inner.url.clone();
                 let snap = inner.machine.snapshot.clone();
                 if persist_dirty {
-                    write_persisted_session(&url_copy, &snap);
+                    let should_flush = !is_telemetry
+                        || state_or_workout_changed
+                        || (now_ms - inner.last_persist_ms) >= SESSION_PERSIST_THROTTLE_MS;
+                    if should_flush {
+                        inner.last_persist_ms = now_ms;
+                        write_persisted_session(&url_copy, &snap);
+                    }
                 }
                 (inner.signal, snap)
             };
@@ -795,17 +814,29 @@ pub mod wasm {
             sig.set(snap);
 
             if should_reconnect && let Some(win) = web_sys::window() {
+                {
+                    let mut inner = rc_close.borrow_mut();
+                    if let Some(prev_tid) = inner.reconnect_timer.take() {
+                        win.clear_timeout_with_handle(prev_tid);
+                    }
+                    inner.reconnect_closure = None;
+                }
                 let rc_retry = Rc::clone(&rc_close);
                 let cb = Closure::<dyn FnMut()>::once(move || {
+                    {
+                        let mut inner = rc_retry.borrow_mut();
+                        inner.reconnect_timer = None;
+                    }
                     connect_rc(&rc_retry);
                 });
                 if let Ok(tid) = win.set_timeout_with_callback_and_timeout_and_arguments_0(
                     cb.as_ref().unchecked_ref(),
                     delay_ms as i32,
                 ) {
-                    rc_close.borrow_mut().reconnect_timer = Some(tid);
+                    let mut inner = rc_close.borrow_mut();
+                    inner.reconnect_timer = Some(tid);
+                    inner.reconnect_closure = Some(cb);
                 }
-                cb.forget();
             }
         });
 
@@ -816,7 +847,9 @@ pub mod wasm {
             };
             let (sig, snap) = {
                 let mut inner = rc_err.borrow_mut();
-                inner.machine.snapshot.last_error = Some("Bridge connection error".to_owned());
+                let loc = crate::i18n::load_initial_locale();
+                inner.machine.snapshot.last_error =
+                    Some(crate::i18n::tr(loc, "bridge.conn_error").to_owned());
                 (inner.signal, inner.machine.snapshot.clone())
             };
             sig.set(snap);
@@ -838,7 +871,7 @@ pub mod wasm {
     }
 
     impl BridgeHandle {
-        pub fn connect_persistent() -> Self {
+        pub fn new_deferred() -> Self {
             let url = load_saved_bridge_url();
             let persisted = read_persisted_session(&url);
             let machine = BridgeStateMachine::new(persisted);
@@ -849,18 +882,25 @@ pub mod wasm {
                 url,
                 machine,
                 ws: None,
-                stopped: false,
+                stopped: true,
                 reconnect_timer: None,
+                reconnect_closure: None,
+                last_persist_ms: 0.0,
                 signal,
                 _closures: Vec::new(),
                 _msg_closure: None,
             }));
 
-            connect_rc(&rc);
             Self {
                 inner: StoredValue::new_local(rc),
                 snapshot,
             }
+        }
+
+        pub fn connect_persistent() -> Self {
+            let handle = Self::new_deferred();
+            handle.connect();
+            handle
         }
 
         pub fn url(&self) -> String {
@@ -896,6 +936,7 @@ pub mod wasm {
                 {
                     win.clear_timeout_with_handle(tid);
                 }
+                inner.reconnect_closure = None;
                 if let Some(ws) = inner.ws.take() {
                     detach_ws(&ws);
                     let _ = ws.close();
@@ -983,6 +1024,7 @@ pub mod wasm {
                 let url_copy = inner.url.clone();
                 let snap = inner.machine.snapshot.clone();
                 if persist_dirty {
+                    inner.last_persist_ms = now_ms;
                     write_persisted_session(&url_copy, &snap);
                 }
                 (is_open, inner.ws.clone(), snap, inner.signal)
@@ -1046,6 +1088,7 @@ mod tests {
             machine.snapshot.hrv_measurement.phase,
             HrvMeasurementPhase::Measuring
         );
+        assert!(!machine.snapshot.is_workout_idle());
         assert_eq!(machine.snapshot.hrv_measurement.remaining_s, 300);
 
         assert!(machine.prepare_send(&BridgeCommand::CancelHrvMeasurement, true, 1001.0,));
@@ -1053,6 +1096,7 @@ mod tests {
             machine.snapshot.hrv_measurement.phase,
             HrvMeasurementPhase::Cancelled
         );
+        assert!(machine.snapshot.is_workout_idle());
     }
 
     #[test]

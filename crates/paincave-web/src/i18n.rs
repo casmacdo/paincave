@@ -58,23 +58,25 @@ pub fn persist_locale(locale: Locale) {
     }
 }
 
-/// Read stored locale on startup (`fr-CA` default) and clear any legacy theme override.
+/// Read stored locale on startup (`fr-CA` default), sync `<html lang>`, and clear any legacy theme override.
 #[cfg(target_arch = "wasm32")]
 pub fn load_initial_locale() -> Locale {
+    let mut loc = Locale::FrCa;
     if let Some(win) = web_sys::window() {
+        if let Ok(Some(storage)) = win.local_storage() {
+            let _ = storage.remove_item("paincave_theme");
+            if let Ok(Some(val)) = storage.get_item("paincave_locale") {
+                loc = Locale::from_code(&val);
+            }
+        }
         if let Some(doc) = win.document()
             && let Some(el) = doc.document_element()
         {
             let _ = el.class_list().remove_1("dark");
-        }
-        if let Ok(Some(storage)) = win.local_storage() {
-            let _ = storage.remove_item("paincave_theme");
-            if let Ok(Some(val)) = storage.get_item("paincave_locale") {
-                return Locale::from_code(&val);
-            }
+            let _ = el.set_attribute("lang", loc.code());
         }
     }
-    Locale::FrCa
+    loc
 }
 
 /// Translate sport slug (`"cycling"`, `"running"`, `"strength"`, `"mobility"`, `"all"`).
@@ -127,9 +129,34 @@ pub fn tr_source(locale: Locale, source: &str) -> &'static str {
     match source {
         "indoor_bridge" => tr(locale, "activity.source_bridge"),
         "external_sync" => tr(locale, "activity.source_sync"),
-        "fit_upload" => tr(locale, "activity.source_fit"),
+        "fit_upload" | "manual_fit" => tr(locale, "activity.source_fit"),
         "manual" => tr(locale, "activity.source_manual"),
         _ => tr(locale, "activity.source_other"),
+    }
+}
+
+/// Translate athlete memory note categories.
+pub fn tr_note_category(locale: Locale, cat: &str) -> &'static str {
+    match cat {
+        "goal" => tr(locale, "note.cat_goal"),
+        "injury" => tr(locale, "note.cat_injury"),
+        "schedule" => tr(locale, "note.cat_schedule"),
+        "preference" => tr(locale, "note.cat_preference"),
+        "equipment" => tr(locale, "note.cat_equipment"),
+        "health" => tr(locale, "note.cat_health"),
+        "training" => tr(locale, "note.cat_training"),
+        "recovery" => tr(locale, "note.cat_recovery"),
+        _ => tr(locale, "note.cat_general"),
+    }
+}
+
+/// Translate device/MCP API token scopes.
+pub fn tr_token_scope(locale: Locale, scope: &str) -> &'static str {
+    match scope {
+        "importer" => tr(locale, "settings.scope_importer"),
+        "mcp" => tr(locale, "settings.scope_mcp"),
+        "bridge" => tr(locale, "settings.scope_bridge"),
+        _ => tr(locale, "status.other"),
     }
 }
 
@@ -158,6 +185,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "common.close" => ("Fermer", "Close"),
         "common.load" => ("Charger", "Load"),
         "common.clear" => ("Effacer", "Clear"),
+        "common.retry" => ("Réessayer", "Retry"),
         "common.today" => ("Aujourd'hui", "Today"),
         "common.all" => ("Tout", "All"),
         "common.none" => ("Aucun", "None"),
@@ -1065,6 +1093,117 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
             "This local instance is ready. No Google account is required.",
         ),
         "auth.please_wait" => ("Un instant...", "Please wait..."),
+        "bridge.ws_unavailable" => (
+            "WebSocket indisponible pour le pont local",
+            "WebSocket unavailable for local bridge",
+        ),
+        "bridge.conn_error" => (
+            "Erreur de connexion au pont local",
+            "Local bridge connection error",
+        ),
+        "aria.hrv_chart" => ("Graphique VFC", "HRV chart"),
+        "aria.pmc_chart" => (
+            "Graphique de charge d'entraînement (PMC)",
+            "Performance Management Chart (PMC)",
+        ),
+        "aria.mmp_chart" => (
+            "Courbe de puissance maximale moyenne (MMP)",
+            "Mean Maximal Power (MMP) curve",
+        ),
+        "aria.timeseries_chart" => (
+            "Graphique chronologique de la sortie",
+            "Ride time-series chart",
+        ),
+        "aria.workout_chart" => (
+            "Profil d'intensité de l'entraînement",
+            "Workout intensity profile",
+        ),
+        "aria.elevation_profile" => ("Profil d'élévation du parcours", "Route elevation profile"),
+        "aria.gps_route_map" => ("Carte GPS du parcours", "GPS route map"),
+        "finish.retry_send_failed" => (
+            "Impossible de renvoyer la commande au pont local.",
+            "Unable to resend command to local bridge.",
+        ),
+        "mode.slope" => ("Pente", "Slope"),
+        "mode.free" => ("Libre", "Free"),
+        "mode.resistance" => ("Résistance", "Resistance"),
+        "map.unavailable" => (
+            "Carte indisponible pour ce parcours.",
+            "Map unavailable for this route.",
+        ),
+        "calendar.unknown_template" => ("Modèle introuvable.", "Unknown template."),
+        "measurements.stream_hr" => ("FC", "HR"),
+        "activity.outdoor_run" => ("Course extérieure", "Outdoor Run"),
+        "activity.outdoor_strength" => ("Séance de musculation", "Strength Session"),
+        "activity.outdoor_mobility" => ("Séance de mobilité", "Mobility Session"),
+        "activity.outdoor_ride" => ("Sortie extérieure", "Outdoor Ride"),
+        "overview.lthr" => ("FCL", "LTHR"),
+        "settings.token_default_label" => ("Pont maison", "Home Bridge"),
+        "settings.block_event_ph" => (
+            "Événement cible (ex. Gran Fondo)",
+            "Target event (e.g. Gran Fondo)",
+        ),
+        "note.cat_goal" => ("Objectif", "Goal"),
+        "note.cat_injury" => ("Blessure", "Injury"),
+        "note.cat_schedule" => ("Horaire", "Schedule"),
+        "note.cat_preference" => ("Préférence", "Preference"),
+        "note.cat_equipment" => ("Équipement", "Equipment"),
+        "note.cat_health" => ("Santé", "Health"),
+        "note.cat_training" => ("Entraînement", "Training"),
+        "note.cat_recovery" => ("Récupération", "Recovery"),
+        "note.cat_general" => ("Général", "General"),
+        "workouts.editor_err_missing" => (
+            "L'intervalle sélectionné n'existe plus.",
+            "Selected interval no longer exists.",
+        ),
+        "workouts.editor_err_steady_mode" => (
+            "Le mode cible de l'étape constante est invalide.",
+            "The steady-step target mode is invalid.",
+        ),
+        "workouts.editor_err_ftp_range" => (
+            "La cible FTP doit être comprise entre 1 % et 300 %.",
+            "FTP target must be between 1% and 300%.",
+        ),
+        "workouts.editor_err_watts_range" => (
+            "La puissance cible doit être comprise entre 1 et 2500 watts.",
+            "Target power must be between 1 and 2500 watts.",
+        ),
+        "workouts.editor_err_ramp_mode" => (
+            "Le mode cible de la rampe est invalide.",
+            "The ramp-step target mode is invalid.",
+        ),
+        "workouts.editor_err_ramp_ftp_range" => (
+            "Les cibles FTP de la rampe doivent être comprises entre 1 % et 300 %.",
+            "Ramp FTP targets must be between 1% and 300%.",
+        ),
+        "workouts.editor_err_ramp_watts_range" => (
+            "Les puissances cibles de la rampe doivent être comprises entre 1 et 2500 watts.",
+            "Ramp power targets must be between 1 and 2500 watts.",
+        ),
+        "workouts.editor_err_slope_mode" => (
+            "Le mode cible de pente est invalide.",
+            "The slope-step target mode is invalid.",
+        ),
+        "workouts.editor_err_grade_range" => (
+            "La pente doit être comprise entre -10 % et 20 %.",
+            "Grade must be between -10% and 20%.",
+        ),
+        "workouts.editor_err_free_mode" => (
+            "Le mode cible de sortie libre est invalide.",
+            "The free-ride target mode is invalid.",
+        ),
+        "workouts.editor_err_resistance_range" => (
+            "La résistance doit être comprise entre 0 % et 100 %.",
+            "Resistance must be between 0% and 100%.",
+        ),
+        "workouts.editor_err_repeat_missing" => (
+            "L'intervalle répété sélectionné n'existe plus.",
+            "Selected repeat interval no longer exists.",
+        ),
+        "workouts.editor_err_repeat_invalid" => (
+            "L'intervalle répété sélectionné est invalide.",
+            "Selected repeat interval is invalid.",
+        ),
         _ => return "?",
     };
     match locale {

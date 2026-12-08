@@ -1,4 +1,26 @@
-const CACHE_NAME = "paincave-shell-v4";
+const CACHE_NAME = "paincave-shell-v5";
+
+function hashedAssetFamily(pathname) {
+  const match = pathname.match(/^(\/[^/]+?)-[0-9a-f]{8,}(\.(?:js|wasm|css))$/i);
+  return match ? `${match[1]}|${match[2].toLowerCase()}` : null;
+}
+
+async function cacheResponseAndPrune(request, response) {
+  const cache = await caches.open(CACHE_NAME);
+  await cache.put(request, response);
+  const reqPath = new URL(request.url).pathname;
+  const family = hashedAssetFamily(reqPath);
+  if (!family) return;
+  const keys = await cache.keys();
+  await Promise.all(
+    keys
+      .filter((k) => {
+        const p = new URL(k.url).pathname;
+        return p !== reqPath && hashedAssetFamily(p) === family;
+      })
+      .map((k) => cache.delete(k))
+  );
+}
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -9,11 +31,13 @@ self.addEventListener("install", (event) => {
 
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      )
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -34,15 +58,18 @@ self.addEventListener("fetch", (event) => {
       .then((response) => {
         if (response.ok) {
           const copy = response.clone();
-          void caches.open(CACHE_NAME).then((cache) => cache.put(event.request, copy));
+          event.waitUntil(cacheResponseAndPrune(event.request, copy));
         }
         return response;
       })
       .catch(async () => {
         const cached = await caches.match(event.request);
         if (cached) return cached;
-        const fallback = await caches.match("/index.html");
-        return fallback ?? new Response("Offline", { status: 503 });
+        if (event.request.mode === "navigate") {
+          const fallback = await caches.match("/index.html");
+          if (fallback) return fallback;
+        }
+        return new Response("Offline", { status: 503 });
       })
   );
 });

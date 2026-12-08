@@ -35,10 +35,11 @@ pub fn scan_tracked_files(root: &Path, paths: &[String]) -> Result<Vec<String>> 
 
     let mut violations = Vec::new();
     for rel in paths {
-        if rel == "package-lock.json" || rel == "Cargo.lock" || rel.ends_with(".example") {
+        if rel == "package-lock.json" || rel == "Cargo.lock" {
             continue;
         }
-        if forbidden_files.is_match(rel) {
+        let is_example = rel.ends_with(".example");
+        if !is_example && forbidden_files.is_match(rel) {
             violations.push(format!("Forbidden secret file tracked: {rel}"));
             continue;
         }
@@ -52,12 +53,14 @@ pub fn scan_tracked_files(root: &Path, paths: &[String]) -> Result<Vec<String>> 
                     idx + 1
                 ));
             }
-            for pat in &secret_res {
-                if pat.search(line) {
-                    violations.push(format!(
-                        "{rel}:{}: credential/key pattern detected",
-                        idx + 1
-                    ));
+            if !is_example {
+                for pat in &secret_res {
+                    if pat.search(line) {
+                        violations.push(format!(
+                            "{rel}:{}: credential/key pattern detected",
+                            idx + 1
+                        ));
+                    }
                 }
             }
         }
@@ -90,6 +93,7 @@ fn validate_migrations(migrations_dir: &Path) -> Result<usize> {
         );
     }
     let conn = Connection::open_in_memory()?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
     for file in &files {
         let sql = fs::read_to_string(file)?;
         conn.execute_batch(&sql)
@@ -247,15 +251,16 @@ pub fn run(strict: bool) -> Result<()> {
     }
     if strict || have_builders {
         println!("    Building release bundles (trunk + worker-build)...");
-        let trunk_args = if root.join("crates/paincave-web/Cargo.toml").exists()
-            && std::env::var_os("HOME")
-                .map(|h| PathBuf::from(h).join(".cache/trunk").exists())
-                .unwrap_or(false)
-        {
-            vec!["build", "--release", "--offline"]
-        } else {
-            vec!["build", "--release"]
-        };
+        let trunk_cache_populated = std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(".cache/trunk"))
+            .and_then(|dir| fs::read_dir(dir).ok())
+            .is_some_and(|mut entries| entries.next().is_some());
+        let trunk_args =
+            if root.join("crates/paincave-web/Cargo.toml").exists() && trunk_cache_populated {
+                vec!["build", "--release", "--offline"]
+            } else {
+                vec!["build", "--release"]
+            };
         run_cmd(
             &root.join("crates/paincave-web"),
             "trunk",

@@ -9,11 +9,6 @@ use paincave_core::workout::AnyWorkoutSpec;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// URL path to initiate Strava OAuth connection.
-pub fn strava_connect_url() -> &'static str {
-    "/api/strava/connect"
-}
-
 /// URL path to download a cycling workout in Zwift `.zwo` format.
 pub fn workout_export_zwo_url(id: &str) -> String {
     format!("/api/workouts/{}/export.zwo", url_encode_component(id))
@@ -226,10 +221,13 @@ pub struct TrainingBlockRecord {
     pub id: String,
     pub name: String,
     pub phase: String,
+    pub sport: Option<String>,
     pub start_date: String,
     pub end_date: Option<String>,
     pub weekly_hours_target: f64,
-    pub target_event: Option<String>,
+    pub goal_event: Option<String>,
+    pub target_date: Option<String>,
+    pub constraints: Option<String>,
     pub active: bool,
 }
 
@@ -246,7 +244,7 @@ pub struct UpsertBlockPayload {
     pub start_date: String,
     pub end_date: Option<String>,
     pub weekly_hours_target: f64,
-    pub target_event: Option<String>,
+    pub goal_event: Option<String>,
     pub active: Option<bool>,
 }
 
@@ -805,8 +803,8 @@ pub mod client {
     use wasm_bindgen::JsValue;
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
-        Blob, BlobPropertyBag, FormData, Headers, HtmlAnchorElement, Request, RequestCache,
-        RequestCredentials, RequestInit, Response, Url,
+        Blob, BlobPropertyBag, FormData, Headers, Request, RequestCache, RequestCredentials,
+        RequestInit, Response,
     };
 
     const API_GET_CACHE_TTL_MS: f64 = 15_000.0;
@@ -878,31 +876,6 @@ pub mod client {
             .await
             .map_err(|_| "Clipboard write failed".to_owned())?;
         Ok(())
-    }
-
-    /// Trigger a browser file download from raw bytes.
-    pub fn download_bytes(filename: &str, mime: &str, bytes: &[u8]) {
-        let Some(win) = web_sys::window() else { return };
-        let Some(doc) = win.document() else { return };
-        let array = Array::new();
-        let view = Uint8Array::from(bytes);
-        array.push(&view);
-        let opts = BlobPropertyBag::new();
-        opts.set_type(mime);
-        let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&array, &opts) else {
-            return;
-        };
-        let Ok(obj_url) = Url::create_object_url_with_blob(&blob) else {
-            return;
-        };
-        if let Ok(el) = doc.create_element("a")
-            && let Ok(anchor) = el.dyn_into::<HtmlAnchorElement>()
-        {
-            anchor.set_href(&obj_url);
-            anchor.set_download(filename);
-            anchor.click();
-        }
-        let _ = Url::revoke_object_url(&obj_url);
     }
 
     async fn fetch_raw(
@@ -1413,11 +1386,10 @@ pub mod client {
         let (status, status_text, text) =
             fetch_raw("/api/garmin/sync", "POST", Some(&body), None).await?;
         let parsed = serde_json::from_str::<GarminSyncResponse>(&text).ok();
-        if status == 429
-            && let Some(ref resp) = parsed
-            && resp.rate_limited
-        {
-            return Ok(resp.clone());
+        if status == 429 {
+            let mut resp = parsed.unwrap_or_default();
+            resp.rate_limited = true;
+            return Ok(resp);
         }
         if !(200..300).contains(&status) {
             return Err(parsed

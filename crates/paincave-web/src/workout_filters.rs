@@ -2,50 +2,10 @@
 
 use std::cmp::Ordering;
 
-use paincave_core::workout::{AnyWorkoutSpec, WorkoutStep, flatten_workout};
+use paincave_core::workout::{AnyWorkoutSpec, flatten_workout};
 
 use crate::api::WorkoutRecord;
 use crate::calendar_templates::CalendarTemplate;
-
-/// Derive the quick cycling builder controls from an existing cycling workout.
-pub fn derive_cycling_builder_params(workout: &WorkoutRecord, ftp_watts: u16) -> (u32, u32, u32) {
-    let minutes = (workout.duration_s / 60).clamp(15, 240);
-    let mut target_pct = 90_u32;
-
-    if let Some(AnyWorkoutSpec::Cycling(spec)) = workout.parsed_spec()
-        && ftp_watts > 0
-        && let Ok(steps) = flatten_workout(&spec, ftp_watts)
-    {
-        let mut highest_work_pct = 0_u32;
-        for step in steps {
-            if !step.is_work_interval {
-                continue;
-            }
-            let start = step.watts_start.unwrap_or(0);
-            let end = step.watts_end.unwrap_or(start);
-            let avg_watts = u32::from(start.max(end));
-            let pct = ((avg_watts as f64 / f64::from(ftp_watts)) * 100.0).round() as u32;
-            highest_work_pct = highest_work_pct.max(pct);
-        }
-        if highest_work_pct > 0 {
-            target_pct = highest_work_pct.clamp(40, 150);
-        }
-
-        let repeat_count = spec
-            .steps
-            .iter()
-            .filter_map(|step| match step {
-                WorkoutStep::Repeat(rep) => Some(u32::from(rep.count)),
-                WorkoutStep::Atomic(_) => None,
-            })
-            .sum::<u32>();
-        if repeat_count > 0 {
-            return (minutes, target_pct, repeat_count.clamp(1, 12));
-        }
-    }
-
-    (minutes, target_pct, 1)
-}
 
 /// Add a locale-specific copy suffix to an existing workout name.
 pub fn copy_workout_name(name: &str, suffix: &str) -> String {
@@ -428,7 +388,6 @@ pub const SORT_FILTER_OPTIONS: [(&str, &str); 6] = [
 mod tests {
     use super::*;
     use crate::calendar_templates::quick_templates;
-    use paincave_core::workout::{AtomicStep, SteadyStep, WorkoutCategory, WorkoutSpec};
 
     fn sample_workout(
         id: &str,
@@ -557,42 +516,6 @@ mod tests {
             .filter(|t| criteria.matches_template(t))
             .collect();
         assert!(long.is_empty());
-    }
-
-    #[test]
-    fn cycling_builder_params_are_derived_from_existing_workout() {
-        let spec = WorkoutSpec {
-            schema_version: 1,
-            sport: Some("cycling".to_owned()),
-            name: "Seuil 3x8".to_owned(),
-            description: String::new(),
-            category: WorkoutCategory::Threshold,
-            steps: vec![WorkoutStep::repeat(
-                None,
-                3,
-                vec![AtomicStep::Steady(SteadyStep {
-                    duration_s: 480,
-                    target_ftp: Some(0.90),
-                    target_watts: None,
-                    label: Some("Effort".to_owned()),
-                    cadence_rpm: Some(92),
-                    text_cue: None,
-                })],
-            )],
-        };
-        let workout = WorkoutRecord {
-            id: "workout-1".to_owned(),
-            sport: Some("cycling".to_owned()),
-            name: spec.name.clone(),
-            duration_s: 2700,
-            spec: match serde_json::to_value(AnyWorkoutSpec::Cycling(spec)) {
-                Ok(spec) => Some(spec),
-                Err(error) => panic!("failed to serialize workout spec: {error}"),
-            },
-            ..WorkoutRecord::default()
-        };
-
-        assert_eq!(derive_cycling_builder_params(&workout, 250), (45, 90, 3));
     }
 
     #[test]

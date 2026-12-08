@@ -190,10 +190,17 @@ pub fn RoutesPage(
             match read_file_bytes(&file).await {
                 Ok(bytes) => {
                     let xml = String::from_utf8_lossy(&bytes).into_owned();
-                    let fallback = file.name().trim_end_matches(".gpx").to_owned();
+                    let raw_name = file.name();
+                    let fallback =
+                        if raw_name.to_ascii_lowercase().ends_with(".gpx") && raw_name.len() > 4 {
+                            raw_name[..raw_name.len() - 4].to_owned()
+                        } else {
+                            raw_name
+                        };
                     match parse_gpx_route(&xml, &fallback) {
                         Ok(analyzed) => match upload_gpx_route(&xml, Some(&analyzed.name)).await {
                             Ok(detail) => {
+                                let _ = select_seq.try_update(|s| *s = s.wrapping_add(1));
                                 if status_msg
                                     .try_set(Some(format!(
                                         "{} {}",
@@ -257,6 +264,7 @@ pub fn RoutesPage(
         spawn_local(async move {
             match update_route(&id, &payload).await {
                 Ok(updated) => {
+                    let _ = select_seq.try_update(|s| *s = s.wrapping_add(1));
                     let msg_key = if save_as_copy {
                         "routes.copied_saved"
                     } else {
@@ -303,6 +311,7 @@ pub fn RoutesPage(
             .await
             {
                 Ok(duplicated) => {
+                    let _ = select_seq.try_update(|s| *s = s.wrapping_add(1));
                     let _ = status_msg.try_set(Some(format!(
                         "{} {}",
                         tr(loc_now, "routes.copied_saved"),
@@ -633,6 +642,7 @@ pub fn RoutesPage(
                                                         let id = id_def.clone();
                                                         let nm = name_def.clone();
                                                         let loc_now = locale.get_untracked();
+                                                        let req_seq = select_seq.get_untracked();
                                                         spawn_local(async move {
                                                             match set_default_route(&id).await {
                                                                 Ok(()) => {
@@ -642,7 +652,9 @@ pub fn RoutesPage(
                                                                     {
                                                                         return;
                                                                     }
-                                                                    if let Ok(refreshed) = get_route(&id).await {
+                                                                    if let Ok(refreshed) = get_route(&id).await
+                                                                        && select_seq.try_get_untracked() == Some(req_seq)
+                                                                    {
                                                                         let _ = selected.try_set(Some(refreshed));
                                                                     }
                                                                     let _ = refresh_tick.try_update(|v| *v += 1);
@@ -694,28 +706,26 @@ pub fn RoutesPage(
 
                     <Show when=move || edit_open.get() && selected.get().is_some()>
                         {move || {
-                            let loc = locale.get();
                             let det = selected.get()?;
                             let pts = det.points;
                             let n = pts.len();
                             if n < 2 {
                                 return None;
                             }
-                            let cum = cumulative_distances_m(&pts);
-                            let s = edit_trim_start.get().min(n - 2);
-                            let e = edit_trim_end.get().clamp(s + 1, n - 1);
-                            let start_km = cum.get(s).copied().unwrap_or(0.0) / 1000.0;
-                            let end_km = cum.get(e).copied().unwrap_or(0.0) / 1000.0;
-                            let (tdist, tasc, tmaxg) = preview_slice_stats(&pts[s..=e]);
+                            let cum = std::sync::Arc::new(cumulative_distances_m(&pts));
+                            let pts_arc = std::sync::Arc::new(pts);
+                            let cum_start = std::sync::Arc::clone(&cum);
+                            let cum_end = std::sync::Arc::clone(&cum);
+                            let pts_stats = std::sync::Arc::clone(&pts_arc);
                             let is_preset = det.route.is_preset;
                             Some(view! {
                                 <div class="pc-inset pc-stack" style="gap: 0.55rem;">
                                     <div class="pc-muted" style="font-size: 0.78rem;">
-                                        {tr(loc, "routes.trim_hint")}
+                                        {move || tr(locale.get(), "routes.trim_hint")}
                                     </div>
                                     <div class="pc-grid pc-grid-2">
                                         <div>
-                                            <label class="pc-label">{tr(loc, "common.name")}</label>
+                                            <label class="pc-label">{move || tr(locale.get(), "common.name")}</label>
                                             <input
                                                 type="text"
                                                 class="pc-input"
@@ -731,19 +741,25 @@ pub fn RoutesPage(
                                                     prop:checked=move || edit_loop.get()
                                                     on:change=move |ev| edit_loop.set(event_target_checked(&ev))
                                                 />
-                                                <span>{tr(loc, "routes.loop_route_toggle")}</span>
+                                                <span>{move || tr(locale.get(), "routes.loop_route_toggle")}</span>
                                             </label>
                                         </div>
                                     </div>
                                     <div class="pc-grid pc-grid-2">
                                         <div>
-                                            <label class="pc-label">{format!("{} · {start_km:.2} km (#{s})", tr(loc, "routes.trim_start"))}</label>
+                                            <label class="pc-label">
+                                                {move || {
+                                                    let s = edit_trim_start.get().min(n - 2);
+                                                    let start_km = cum_start.get(s).copied().unwrap_or(0.0) / 1000.0;
+                                                    format!("{} · {start_km:.2} km (#{s})", tr(locale.get(), "routes.trim_start"))
+                                                }}
+                                            </label>
                                             <input
                                                 type="range"
                                                 min="0"
                                                 max=(n.saturating_sub(2)).to_string()
                                                 class="pc-input"
-                                                prop:value=move || edit_trim_start.get().to_string()
+                                                prop:value=move || edit_trim_start.get().min(n - 2).to_string()
                                                 on:input=move |ev| {
                                                     if let Ok(v) = event_target_value(&ev).parse::<usize>() {
                                                         let cur_e = edit_trim_end.get_untracked().min(n - 1);
@@ -753,13 +769,23 @@ pub fn RoutesPage(
                                             />
                                         </div>
                                         <div>
-                                            <label class="pc-label">{format!("{} · {end_km:.2} km (#{e})", tr(loc, "routes.trim_end"))}</label>
+                                            <label class="pc-label">
+                                                {move || {
+                                                    let s = edit_trim_start.get().min(n - 2);
+                                                    let e = edit_trim_end.get().clamp(s + 1, n - 1);
+                                                    let end_km = cum_end.get(e).copied().unwrap_or(0.0) / 1000.0;
+                                                    format!("{} · {end_km:.2} km (#{e})", tr(locale.get(), "routes.trim_end"))
+                                                }}
+                                            </label>
                                             <input
                                                 type="range"
                                                 min="1"
                                                 max=(n.saturating_sub(1)).to_string()
                                                 class="pc-input"
-                                                prop:value=move || edit_trim_end.get().to_string()
+                                                prop:value=move || {
+                                                    let s = edit_trim_start.get_untracked().min(n - 2);
+                                                    edit_trim_end.get().clamp(s + 1, n - 1).to_string()
+                                                }
                                                 on:input=move |ev| {
                                                     if let Ok(v) = event_target_value(&ev).parse::<usize>() {
                                                         let cur_s = edit_trim_start.get_untracked();
@@ -770,12 +796,19 @@ pub fn RoutesPage(
                                         </div>
                                     </div>
                                     <div class="pc-between" style="flex-wrap: wrap; gap: 0.45rem;">
-                                        <div class="pc-row" style="font-size: 0.78rem;">
-                                            <span class="pc-pill pc-pill-green">{format!("{:.2} km", tdist / 1000.0)}</span>
-                                            <span class="pc-pill">{format!("+{tasc:.0} m")}</span>
-                                            <span class="pc-pill">{format!("max {tmaxg:.1}%")}</span>
-                                            <span class="pc-muted">{format!("{} pts", e - s + 1)}</span>
-                                        </div>
+                                        {move || {
+                                            let s = edit_trim_start.get().min(n - 2);
+                                            let e = edit_trim_end.get().clamp(s + 1, n - 1);
+                                            let (tdist, tasc, tmaxg) = preview_slice_stats(&pts_stats[s..=e]);
+                                            view! {
+                                                <div class="pc-row" style="font-size: 0.78rem;">
+                                                    <span class="pc-pill pc-pill-green">{format!("{:.2} km", tdist / 1000.0)}</span>
+                                                    <span class="pc-pill">{format!("+{tasc:.0} m")}</span>
+                                                    <span class="pc-pill">{format!("max {tmaxg:.1}%")}</span>
+                                                    <span class="pc-muted">{format!("{} pts", e - s + 1)}</span>
+                                                </div>
+                                            }
+                                        }}
                                         <div class="pc-row">
                                             <button
                                                 type="button"
@@ -784,26 +817,26 @@ pub fn RoutesPage(
                                                     edit_trim_start.set(0);
                                                     edit_trim_end.set(n.saturating_sub(1).max(1));
                                                 }
-                                            >{tr(loc, "routes.reset_trim")}</button>
+                                            >{move || tr(locale.get(), "routes.reset_trim")}</button>
                                             {(!is_preset).then(|| view! {
                                                 <button
                                                     type="button"
                                                     class="pc-btn pc-btn-sm pc-btn-primary"
                                                     disabled=move || saving_edit.get()
                                                     on:click=move |_| on_save_route_edit(false)
-                                                >{tr(loc, "routes.save_edit")}</button>
+                                                >{move || tr(locale.get(), "routes.save_edit")}</button>
                                             })}
                                             <button
                                                 type="button"
                                                 class=if is_preset { "pc-btn pc-btn-sm pc-btn-primary" } else { "pc-btn pc-btn-sm" }
                                                 disabled=move || saving_edit.get()
                                                 on:click=move |_| on_save_route_edit(true)
-                                            >{tr(loc, "routes.save_as_copy")}</button>
+                                            >{move || tr(locale.get(), "routes.save_as_copy")}</button>
                                             <button
                                                 type="button"
                                                 class="pc-btn pc-btn-sm"
                                                 on:click=move |_| edit_open.set(false)
-                                            >{tr(loc, "activity.cancel")}</button>
+                                            >{move || tr(locale.get(), "activity.cancel")}</button>
                                         </div>
                                     </div>
                                 </div>

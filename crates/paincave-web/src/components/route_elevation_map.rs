@@ -34,6 +34,15 @@ pub fn RouteElevationMap(
             .or_else(|| range_sel.get())
     });
 
+    Effect::new(move |_| {
+        points.track();
+        hover_idx.set(None);
+        pinned_idx.set(None);
+        drag_start.set(None);
+        drag_cur.set(None);
+        range_sel.set(None);
+    });
+
     if let Some(cb) = on_hover_point {
         Effect::new(move |_| {
             let pts = points.get();
@@ -134,7 +143,7 @@ pub fn RouteElevationMap(
                                     viewBox="0 0 640 150"
                                     class="pc-svg-responsive"
                                     role="img"
-                                    aria-label="Elevation profile"
+                                    aria-label=move || tr(locale.get(), "aria.elevation_profile")
                                     style="cursor: crosshair; user-select: none; -webkit-user-select: none;"
                                     on:mousedown=move |ev| {
                                         if ev.button() == 0 && let Some(px) = svg_pointer_x(&ev, 640.0) {
@@ -247,7 +256,7 @@ pub fn RouteElevationMap(
                                 </svg>
                             </div>
                             <div>
-                                <svg viewBox="0 0 210 150" class="pc-svg-responsive" role="img" aria-label="GPS Route Map">
+                                <svg viewBox="0 0 210 150" class="pc-svg-responsive" role="img" aria-label=move || tr(locale.get(), "aria.gps_route_map")>
                                     <polyline
                                         points=d.gps_polyline
                                         fill="none"

@@ -125,19 +125,18 @@ pub fn ActivityDetailPanel(
         }
         let uuid = det.ride.ride_uuid;
         spawn_local(async move {
-            if let Ok(ts) = get_ride_timeseries(&uuid, b).await {
-                if detail
+            let is_current = || {
+                detail
                     .try_get_untracked()
                     .flatten()
                     .is_some_and(|cur| cur.ride.ride_uuid == uuid)
-                {
+                    && bucket_s.try_get_untracked() == Some(b)
+            };
+            if let Ok(ts) = get_ride_timeseries(&uuid, b).await {
+                if is_current() {
                     let _ = ts_points.try_set(ts.points);
                 }
-            } else if detail
-                .try_get_untracked()
-                .flatten()
-                .is_some_and(|cur| cur.ride.ride_uuid == uuid)
-            {
+            } else if is_current() {
                 let _ = ts_points.try_set(Vec::new());
             }
         });
@@ -277,19 +276,27 @@ pub fn ActivityDetailPanel(
                                     on:click=move |_| {
                                         let u = uuid_strava.clone();
                                         let loc_now = locale.get_untracked();
-                                        spawn_local(async move {
-                                            match retry_strava_upload(&u).await {
-                                                Ok(r) => {
-                                                    let _ = status_msg.try_set(Some(format!(
-                                                        "Strava: {}",
-                                                        tr_status(loc_now, &r.status)
-                                                    )));
+                                            spawn_local(async move {
+                                                match retry_strava_upload(&u).await {
+                                                    Ok(r) => {
+                                                        if ride_uuid.try_get_untracked().as_deref()
+                                                            == Some(u.as_str())
+                                                        {
+                                                            let _ = status_msg.try_set(Some(format!(
+                                                                "Strava: {}",
+                                                                tr_status(loc_now, &r.status)
+                                                            )));
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        if ride_uuid.try_get_untracked().as_deref()
+                                                            == Some(u.as_str())
+                                                        {
+                                                            let _ = error_msg.try_set(Some(e));
+                                                        }
+                                                    }
                                                 }
-                                                Err(e) => {
-                                                    let _ = error_msg.try_set(Some(e));
-                                                }
-                                            }
-                                        });
+                                            });
                                     }
                                 >{tr(loc, "trends.retry_strava")}</button>
 
@@ -601,6 +608,11 @@ pub fn ActivityDetailPanel(
                                                     };
                                                     match patch_ride(&u, &payload).await {
                                                         Ok(updated) => {
+                                                            if ride_uuid.try_get_untracked().as_deref()
+                                                                != Some(u.as_str())
+                                                            {
+                                                                return;
+                                                            }
                                                             if saving.try_set(false).is_some() {
                                                                 return;
                                                             }
@@ -615,8 +627,12 @@ pub fn ActivityDetailPanel(
                                                             }
                                                         }
                                                         Err(e) => {
-                                                            let _ = saving.try_set(false);
-                                                            let _ = error_msg.try_set(Some(e));
+                                                            if ride_uuid.try_get_untracked().as_deref()
+                                                                == Some(u.as_str())
+                                                            {
+                                                                let _ = saving.try_set(false);
+                                                                let _ = error_msg.try_set(Some(e));
+                                                            }
                                                         }
                                                     }
                                                 });
@@ -658,7 +674,7 @@ pub fn ActivityDetailModal(
             <div class="pc-modal pc-modal-lg" on:click=move |ev| ev.stop_propagation()>
                 <div class="pc-between pc-sec">
                     <span class="pc-kpi-label">{move || tr(locale.get(), "activity.review_title")}</span>
-                    <button type="button" class="pc-btn pc-btn-sm" on:click=move |_| on_close.run(())>"×"</button>
+                    <button type="button" class="pc-btn pc-btn-sm" aria-label=move || tr(locale.get(), "common.close") on:click=move |_| on_close.run(())>"×"</button>
                 </div>
                 <ActivityDetailPanel
                     ride_uuid=ride_uuid

@@ -497,12 +497,16 @@ pub async fn run(worker_url_raw: &str, bridge_url_raw: &str) -> Result<()> {
     let bridge_outcome = run_bridge_workout_session(&ws_url, &flat, &planned_session_id).await?;
     if bridge_outcome.fit_bytes <= 50
         || !bridge_outcome.sent_fault
+        || !bridge_outcome.saw_fault_drop
+        || !bridge_outcome.saw_post_fault_recovery
         || bridge_outcome.max_watts <= 180
     {
         bail!(
-            "Bridge outcome invariant failed: fit_bytes={}, sent_fault={}, max_watts={}",
+            "Bridge outcome invariant failed: fit_bytes={}, sent_fault={}, saw_fault_drop={}, saw_post_fault_recovery={}, max_watts={}",
             bridge_outcome.fit_bytes,
             bridge_outcome.sent_fault,
+            bridge_outcome.saw_fault_drop,
+            bridge_outcome.saw_post_fault_recovery,
             bridge_outcome.max_watts
         );
     }

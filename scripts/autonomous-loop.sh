@@ -24,8 +24,12 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1; shift ;;
     --auto-commit) AUTO_COMMIT=1; shift ;;
-    --max-iterations) MAX_ITERATIONS="$2"; shift 2 ;;
-    --max-failures) MAX_CONSECUTIVE_FAILURES="$2"; shift 2 ;;
+    --max-iterations)
+      if [[ $# -lt 2 ]]; then echo "Missing value for --max-iterations" >&2; exit 1; fi
+      MAX_ITERATIONS="$2"; shift 2 ;;
+    --max-failures)
+      if [[ $# -lt 2 ]]; then echo "Missing value for --max-failures" >&2; exit 1; fi
+      MAX_CONSECUTIVE_FAILURES="$2"; shift 2 ;;
     *) echo "Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
@@ -109,8 +113,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   VERIFY_LOG="automation/logs/verify-${TASK_ID}-attempt-${ATTEMPT}.log"
   set +e
   {
-    ./scripts/verify-task.sh "$TASK_ID"
-    ./scripts/verify.sh
+    ./scripts/verify-task.sh "$TASK_ID" && ./scripts/verify.sh
   } 2>&1 | tee "$VERIFY_LOG"
   VERIFY_RC=${PIPESTATUS[0]}
   set -e
@@ -138,11 +141,15 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
     echo "==> Task $TASK_ID PASSED and recorded."
   else
     CONSECUTIVE_FAILURES=$((CONSECUTIVE_FAILURES + 1))
-    LAST_FAIL_LOG="$VERIFY_LOG"
+    if [[ "$AGENT_RC" -ne 0 ]]; then
+      LAST_FAIL_LOG="$RUN_LOG"
+    else
+      LAST_FAIL_LOG="$VERIFY_LOG"
+    fi
     echo "==> Attempt $ATTEMPT for $TASK_ID FAILED (agent_rc=$AGENT_RC, verify_rc=$VERIFY_RC)."
     if [[ "$CONSECUTIVE_FAILURES" -ge "$MAX_CONSECUTIVE_FAILURES" ]]; then
       echo "==> CIRCUIT BREAKER TRIPPED after $MAX_CONSECUTIVE_FAILURES consecutive failures on $TASK_ID."
-      cargo run -q -p paincave-cli -- update-task "$TASK_ID" blocked --note "Circuit breaker tripped after $MAX_CONSECUTIVE_FAILURES failed attempts. See $VERIFY_LOG"
+      cargo run -q -p paincave-cli -- update-task "$TASK_ID" blocked --note "Circuit breaker tripped after $MAX_CONSECUTIVE_FAILURES failed attempts. See $LAST_FAIL_LOG"
       exit 4
     fi
   fi

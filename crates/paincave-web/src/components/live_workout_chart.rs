@@ -1,31 +1,46 @@
 //! Interactive SVG workout profile & live 1Hz telemetry chart with layered zone gradients & scrub crosshair.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use leptos::prelude::*;
 use paincave_core::protocol::{FlattenedStep, LiveHistoryPoint};
 
 use crate::chart_math::{
-    build_workout_profile_polygons, workout_profile_ftp_y, workout_profile_max_watts,
+    build_workout_profile_polygons_with_max, workout_profile_ftp_y_with_max,
+    workout_profile_max_watts,
 };
 use crate::components::analytics_charts::svg_pointer_x;
 use crate::i18n::{Locale, tr};
 use crate::state_helpers::format_duration_clock;
 
-fn zone_grad_id(fill_hex: &str, hovered: bool) -> &'static str {
-    match (fill_hex, hovered) {
-        ("#8b857a", false) => "url(#pc-z1)",
-        ("#8b857a", true) => "url(#pc-z1-hi)",
-        ("#2e7d9b", false) => "url(#pc-z2)",
-        ("#2e7d9b", true) => "url(#pc-z2-hi)",
-        ("#2d8a5e", false) => "url(#pc-z3)",
-        ("#2d8a5e", true) => "url(#pc-z3-hi)",
-        ("#c9820a", false) => "url(#pc-z4)",
-        ("#c9820a", true) => "url(#pc-z4-hi)",
-        ("#d4502a", false) => "url(#pc-z5)",
-        ("#d4502a", true) => "url(#pc-z5-hi)",
-        ("#b83232", false) => "url(#pc-z6)",
-        ("#b83232", true) => "url(#pc-z6-hi)",
-        (_, false) => "url(#pc-z7)",
-        (_, true) => "url(#pc-z7-hi)",
+static NEXT_WORKOUT_CHART_ID: AtomicU64 = AtomicU64::new(1);
+
+fn zone_grad_url(prefix: &str, fill_hex: &str, hovered: bool) -> String {
+    let slot = match (fill_hex, hovered) {
+        ("#8b857a", false) => "z1",
+        ("#8b857a", true) => "z1-hi",
+        ("#2e7d9b", false) => "z2",
+        ("#2e7d9b", true) => "z2-hi",
+        ("#2d8a5e", false) => "z3",
+        ("#2d8a5e", true) => "z3-hi",
+        ("#c9820a", false) => "z4",
+        ("#c9820a", true) => "z4-hi",
+        ("#d4502a", false) => "z5",
+        ("#d4502a", true) => "z5-hi",
+        ("#b83232", false) => "z6",
+        ("#b83232", true) => "z6-hi",
+        (_, false) => "z7",
+        (_, true) => "z7-hi",
+    };
+    format!("url(#{prefix}-{slot})")
+}
+
+fn localized_step_label(locale: Locale, raw: &'static str) -> &'static str {
+    match raw {
+        "Slope" => tr(locale, "mode.slope"),
+        "Free" => tr(locale, "mode.free"),
+        "Resistance" => tr(locale, "mode.resistance"),
+        other => other,
     }
 }
 
@@ -43,6 +58,13 @@ pub fn LiveWorkoutChart(
     #[prop(default = None)] on_step_click: Option<Callback<usize>>,
     #[prop(into, default = Signal::derive(|| Locale::FrCa))] locale: Signal<Locale>,
 ) -> impl IntoView {
+    let chart_prefix = format!(
+        "pc-lwc-{}",
+        NEXT_WORKOUT_CHART_ID.fetch_add(1, Ordering::Relaxed)
+    );
+    let prefix_for_polys = chart_prefix.clone();
+    let live_area_url = format!("url(#{chart_prefix}-live-area)");
+
     let hover_s = RwSignal::new(Option::<f64>::None);
     let pinned_s = RwSignal::new(Option::<f64>::None);
     let active_s = Signal::derive(move || hover_s.get().or_else(|| pinned_s.get()));
@@ -55,13 +77,29 @@ pub fn LiveWorkoutChart(
         }
     });
 
+    let y_max = Memo::new(move |_| {
+        let step_max = workout_profile_max_watts(&steps.get(), ftp_watts.get().max(50));
+        history
+            .with(|hist| {
+                hist.iter()
+                    .filter_map(|p| p.watts.max(p.target_watts))
+                    .map(f64::from)
+                    .fold(step_max, f64::max)
+            })
+            .max(100.0)
+    });
+
     let profile = Memo::new(move |_| {
-        build_workout_profile_polygons(&steps.get(), ftp_watts.get().max(50), height)
+        build_workout_profile_polygons_with_max(
+            &steps.get(),
+            ftp_watts.get().max(50),
+            height,
+            y_max.get(),
+        )
     });
 
     let live_paths = Memo::new(move |_| {
         let hist = history.get();
-        let st = steps.get();
         let (total_s, _) = profile.get();
         let cur_el = f64::from(workout_cursor_s.get());
         let hist_last = hist.last().map_or(0.0, |p| f64::from(p.t_s));
@@ -70,13 +108,7 @@ pub fn LiveWorkoutChart(
         } else {
             cur_el.max(hist_last).max(60.0)
         };
-        let step_max = workout_profile_max_watts(&st, ftp_watts.get().max(50));
-        let hist_max = hist
-            .iter()
-            .filter_map(|p| p.watts.max(p.target_watts))
-            .map(f64::from)
-            .fold(step_max, f64::max)
-            .max(100.0);
+        let max_watts = y_max.get();
 
         let base_y = height - 6.0;
         let mut watts_path = String::new();
@@ -92,7 +124,7 @@ pub fn LiveWorkoutChart(
         for p in &hist {
             let x = (f64::from(p.t_s) / x_max) * 800.0;
             if let Some(w) = p.watts {
-                let y = height - (f64::from(w) / hist_max) * (height - 16.0) - 6.0;
+                let y = height - (f64::from(w) / max_watts) * (height - 16.0) - 6.0;
                 watts_path.push_str(&format!(
                     "{}{x:.1},{y:.1} ",
                     if first_w { "M" } else { "L" }
@@ -104,7 +136,7 @@ pub fn LiveWorkoutChart(
                 first_w = false;
             }
             if let Some(tw) = p.target_watts {
-                let y = height - (f64::from(tw) / hist_max) * (height - 16.0) - 6.0;
+                let y = height - (f64::from(tw) / max_watts) * (height - 16.0) - 6.0;
                 target_path.push_str(&format!(
                     "{}{x:.1},{y:.1} ",
                     if first_t { "M" } else { "L" }
@@ -150,7 +182,7 @@ pub fn LiveWorkoutChart(
                 viewBox=viewbox
                 class="pc-svg-responsive"
                 role="img"
-                aria-label="Workout profile and telemetry"
+                aria-label=move || tr(locale.get(), "aria.workout_chart")
                 style=if interactive { "cursor: crosshair;" } else { "" }
                 on:mousemove=move |ev| {
                     if interactive && let Some(px) = svg_pointer_x(&ev, 800.0) {
@@ -183,21 +215,21 @@ pub fn LiveWorkoutChart(
                 }
             >
                 <defs>
-                    <linearGradient id="pc-z1" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#8b857a" stop-opacity="0.58" /><stop offset="100%" stop-color="#8b857a" stop-opacity="0.16" /></linearGradient>
-                    <linearGradient id="pc-z1-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#8b857a" stop-opacity="0.88" /><stop offset="100%" stop-color="#8b857a" stop-opacity="0.34" /></linearGradient>
-                    <linearGradient id="pc-z2" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2e7d9b" stop-opacity="0.62" /><stop offset="100%" stop-color="#2e7d9b" stop-opacity="0.18" /></linearGradient>
-                    <linearGradient id="pc-z2-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2e7d9b" stop-opacity="0.90" /><stop offset="100%" stop-color="#2e7d9b" stop-opacity="0.38" /></linearGradient>
-                    <linearGradient id="pc-z3" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2d8a5e" stop-opacity="0.64" /><stop offset="100%" stop-color="#2d8a5e" stop-opacity="0.18" /></linearGradient>
-                    <linearGradient id="pc-z3-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2d8a5e" stop-opacity="0.90" /><stop offset="100%" stop-color="#2d8a5e" stop-opacity="0.38" /></linearGradient>
-                    <linearGradient id="pc-z4" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#c9820a" stop-opacity="0.66" /><stop offset="100%" stop-color="#c9820a" stop-opacity="0.20" /></linearGradient>
-                    <linearGradient id="pc-z4-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#c9820a" stop-opacity="0.92" /><stop offset="100%" stop-color="#c9820a" stop-opacity="0.40" /></linearGradient>
-                    <linearGradient id="pc-z5" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#d4502a" stop-opacity="0.68" /><stop offset="100%" stop-color="#d4502a" stop-opacity="0.22" /></linearGradient>
-                    <linearGradient id="pc-z5-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#d4502a" stop-opacity="0.92" /><stop offset="100%" stop-color="#d4502a" stop-opacity="0.42" /></linearGradient>
-                    <linearGradient id="pc-z6" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#b83232" stop-opacity="0.72" /><stop offset="100%" stop-color="#b83232" stop-opacity="0.24" /></linearGradient>
-                    <linearGradient id="pc-z6-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#b83232" stop-opacity="0.94" /><stop offset="100%" stop-color="#b83232" stop-opacity="0.44" /></linearGradient>
-                    <linearGradient id="pc-z7" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#6e4499" stop-opacity="0.72" /><stop offset="100%" stop-color="#6e4499" stop-opacity="0.24" /></linearGradient>
-                    <linearGradient id="pc-z7-hi" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#6e4499" stop-opacity="0.94" /><stop offset="100%" stop-color="#6e4499" stop-opacity="0.44" /></linearGradient>
-                    <linearGradient id="pc-live-area" x1="0" y1="0" x2="0" y2="1">
+                    <linearGradient id=format!("{chart_prefix}-z1") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#8b857a" stop-opacity="0.58" /><stop offset="100%" stop-color="#8b857a" stop-opacity="0.16" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z1-hi") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#8b857a" stop-opacity="0.88" /><stop offset="100%" stop-color="#8b857a" stop-opacity="0.34" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z2") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2e7d9b" stop-opacity="0.62" /><stop offset="100%" stop-color="#2e7d9b" stop-opacity="0.18" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z2-hi") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2e7d9b" stop-opacity="0.90" /><stop offset="100%" stop-color="#2e7d9b" stop-opacity="0.38" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z3") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2d8a5e" stop-opacity="0.64" /><stop offset="100%" stop-color="#2d8a5e" stop-opacity="0.18" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z3-hi") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#2d8a5e" stop-opacity="0.90" /><stop offset="100%" stop-color="#2d8a5e" stop-opacity="0.38" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z4") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#c9820a" stop-opacity="0.66" /><stop offset="100%" stop-color="#c9820a" stop-opacity="0.20" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z4-hi") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#c9820a" stop-opacity="0.92" /><stop offset="100%" stop-color="#c9820a" stop-opacity="0.40" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z5") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#d4502a" stop-opacity="0.68" /><stop offset="100%" stop-color="#d4502a" stop-opacity="0.22" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z5-hi") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#d4502a" stop-opacity="0.92" /><stop offset="100%" stop-color="#d4502a" stop-opacity="0.42" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z6") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#b83232" stop-opacity="0.72" /><stop offset="100%" stop-color="#b83232" stop-opacity="0.24" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z6-hi") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#b83232" stop-opacity="0.94" /><stop offset="100%" stop-color="#b83232" stop-opacity="0.44" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z7") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#6e4499" stop-opacity="0.72" /><stop offset="100%" stop-color="#6e4499" stop-opacity="0.24" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-z7-hi") x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#6e4499" stop-opacity="0.94" /><stop offset="100%" stop-color="#6e4499" stop-opacity="0.44" /></linearGradient>
+                    <linearGradient id=format!("{chart_prefix}-live-area") x1="0" y1="0" x2="0" y2="1">
                         <stop offset="0%" stop-color="#2d6a4f" stop-opacity="0.32" />
                         <stop offset="100%" stop-color="#2d6a4f" stop-opacity="0.03" />
                     </linearGradient>
@@ -205,7 +237,7 @@ pub fn LiveWorkoutChart(
 
                 // Subtle gridlines + 100% FTP reference line
                 {move || {
-                    let ftp_y = workout_profile_ftp_y(&steps.get(), ftp_watts.get().max(50), height);
+                    let ftp_y = workout_profile_ftp_y_with_max(ftp_watts.get().max(50), height, y_max.get());
                     let mid_y = (height - 6.0) * 0.52;
                     view! {
                         <>
@@ -258,7 +290,7 @@ pub fn LiveWorkoutChart(
                         <>
                             {polys.into_iter().map(|poly| {
                                 let is_hovered = cur_sec.is_some_and(|t| t >= poly.start_s && t <= poly.end_s);
-                                let fill_url = zone_grad_id(poly.fill_hex, is_hovered);
+                                let fill_url = zone_grad_url(&prefix_for_polys, poly.fill_hex, is_hovered);
                                 view! {
                                     <>
                                         <polygon
@@ -312,7 +344,7 @@ pub fn LiveWorkoutChart(
                                 >{tr(loc, "ride.chart_empty_prompt")}</text>
                             })}
                             {(!watts_area.is_empty()).then(|| view! {
-                                <path d=watts_area fill="url(#pc-live-area)" stroke="none" />
+                                <path d=watts_area fill=live_area_url.clone() stroke="none" />
                             })}
                             {(!target_path.is_empty()).then(|| view! {
                                 <path
@@ -393,11 +425,12 @@ pub fn LiveWorkoutChart(
                                             (Some(a), Some(b), _) if a != b => format!("{a} → {b} W"),
                                             (Some(a), _, _) => format!("{a} W"),
                                             (_, _, Some(g)) => format!("{g:.1}%"),
-                                            _ => st.mode_label.to_owned(),
+                                            _ => localized_step_label(loc, st.mode_label).to_owned(),
                                         };
+                                        let zone_lbl = localized_step_label(loc, st.zone_label);
                                         view! {
                                             <>
-                                                <span class="pc-pill" style=format!("border-color: {}; color: {};", st.fill_hex, st.fill_hex)>{st.zone_label}</span>
+                                                <span class="pc-pill" style=format!("border-color: {}; color: {};", st.fill_hex, st.fill_hex)>{zone_lbl}</span>
                                                 <strong>{st.label}</strong>
                                                 <span class="pc-muted">{format!("({})", format_duration_clock(dur))}</span>
                                                 <span>{target_desc}</span>

@@ -12,6 +12,7 @@ use crate::state_helpers::sanitize_return_to;
 pub fn AuthScreen(
     auth_state: ReadSignal<Option<AuthState>>,
     locale: RwSignal<Locale>,
+    on_authenticated: Callback<()>,
 ) -> impl IntoView {
     let busy = RwSignal::new(false);
     let error_msg = RwSignal::new(Option::<String>::None);
@@ -53,7 +54,7 @@ pub fn AuthScreen(
         error_msg.set(None);
         spawn_local(async move {
             match start_local_preview_sign_in().await {
-                Ok(()) => navigate_to("/#workouts"),
+                Ok(()) => on_authenticated.run(()),
                 Err(err) => {
                     let _ = error_msg.try_set(Some(err));
                     let _ = busy.try_set(false);

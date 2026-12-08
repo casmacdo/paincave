@@ -1,6 +1,6 @@
 //! Interactive Drag-and-Drop Training Calendar & Workout Dock Planner.
 
-use chrono::{Datelike, Duration, NaiveDate, Utc};
+use chrono::{Datelike, Duration, NaiveDate};
 use leptos::prelude::*;
 use paincave_core::physiology::js_round;
 use paincave_core::workout::{AnyWorkoutSpec, flatten_run_workout, flatten_workout};
@@ -23,13 +23,13 @@ use crate::calendar_templates::{
 use crate::chart_math::build_workout_profile_polygons;
 use crate::components::activity_detail_modal::ActivityDetailModal;
 use crate::components::live_workout_chart::LiveWorkoutChart;
-use crate::i18n::{Locale, tr, tr_sport, tr_status};
+use crate::i18n::{Locale, tr, tr_category, tr_sport, tr_status};
 use crate::pages::shared::launch_workout_on_trainer;
-use crate::state_helpers::{AppRoute, format_duration_clock};
+use crate::state_helpers::{AppRoute, format_duration_clock, local_today_naive};
 use crate::workout_filters::{
     CATEGORY_FILTER_OPTIONS, DURATION_FILTER_OPTIONS, DurationFilter, INTENSITY_FILTER_OPTIONS,
-    IntensityFilter, WorkoutFilterCriteria, WorkoutSort, estimate_workout_if,
-    template_category_and_if,
+    IntensityFilter, WorkoutFilterCriteria, WorkoutSort, canonical_category_group,
+    estimate_workout_if, template_category_and_if,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,7 +294,7 @@ pub fn CalendarPage(
     bridge: BridgeHandle,
     on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
-    let today = Utc::now().date_naive();
+    let today = local_today_naive();
     let window_start = RwSignal::new(monday_of_week(today - Duration::days(7)));
     let planned = RwSignal::new(Vec::<PlannedSessionRecord>::new());
     let rides = RwSignal::new(Vec::<RideRecord>::new());
@@ -467,9 +467,11 @@ pub fn CalendarPage(
                     }) {
                         existing_w.id.clone()
                     } else {
-                        let Some(spec) = build_template_spec(template_id) else {
-                            let _ =
-                                error_msg.try_set(Some(format!("Unknown template: {template_id}")));
+                        let Some(spec) = build_template_spec(template_id, loc_now) else {
+                            let _ = error_msg.try_set(Some(format!(
+                                "{}: {template_id}",
+                                tr(loc_now, "calendar.unknown_template")
+                            )));
                             return;
                         };
                         match create_workout(&spec, None).await {
@@ -559,6 +561,7 @@ pub fn CalendarPage(
                             }
                             (Err(e), _) | (_, Err(e)) => {
                                 let _ = error_msg.try_set(Some(e));
+                                let _ = refresh_tick.try_update(|v| *v += 1);
                             }
                         }
                     } else {
@@ -837,9 +840,12 @@ pub fn CalendarPage(
                                         let dur = format_compact_mins(w.duration_s);
                                         let tss_lbl = w.predicted_tss.map(|t| format!(" · ~{} TSS", js_round(t) as i64)).unwrap_or_default();
                                         let if_val = estimate_workout_if(&w);
-                                        let cat_lbl = w.category.clone();
+                                        let cat_lbl = tr_category(
+                                            loc,
+                                            canonical_category_group(&w.category, &sport),
+                                        );
                                         let desc_opt = (!w.description.trim().is_empty()).then(|| w.description.clone());
-                                        let launch_wid = is_expanded.then(|| w.id.clone());
+                                        let launch_wid = (is_expanded && sport == "cycling").then(|| w.id.clone());
                                         let base_cls = format!("pc-drag-card {}", sport_accent_class(&sport));
 
                                         view! {
@@ -909,7 +915,7 @@ pub fn CalendarPage(
                                                     ftp_sig,
                                                     loc_sig,
                                                     desc_opt,
-                                                    &cat_lbl,
+                                                    cat_lbl,
                                                     if_val,
                                                     spec_opt,
                                                     stamp_arm_item,
@@ -953,8 +959,9 @@ pub fn CalendarPage(
                                         let key_cmp_drag = drag_key.clone();
                                         let key_expand = drag_key.clone();
                                         let is_expanded = expanded_dock_key.get().as_deref() == Some(drag_key.as_str());
-                                        let spec_opt = build_template_spec(tpl.id);
-                                        let (cat_lbl, if_val) = template_category_and_if(tpl.id);
+                                        let spec_opt = build_template_spec(tpl.id, loc);
+                                        let (cat_slug, if_val) = template_category_and_if(tpl.id);
+                                        let cat_lbl = tr_category(loc, cat_slug);
                                         let base_cls = format!("pc-drag-card {}", sport_accent_class(tpl.sport));
 
                                         view! {
@@ -1347,10 +1354,12 @@ pub fn CalendarPage(
                                               let sid = sid_toggle.clone();
                                               let ns = next_status.to_owned();
                                               spawn_local(async move {
-                                                  let _ = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
+                                                  if let Err(e) = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
                                                       status: Some(ns),
                                                       ..Default::default()
-                                                  }).await;
+                                                  }).await {
+                                                      let _ = error_msg.try_set(Some(e));
+                                                  }
                                                   let _ = refresh_tick.try_update(|v| *v += 1);
                                               });
                                           }
@@ -1376,10 +1385,12 @@ pub fn CalendarPage(
                                                   let next_d = event_target_value(&ev);
                                                   let sid = sid_resched.clone();
                                                   spawn_local(async move {
-                                                      let _ = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
+                                                      if let Err(e) = update_calendar_session(&sid, &UpdateCalendarSessionPayload {
                                                           scheduled_date: Some(next_d),
                                                           ..Default::default()
-                                                      }).await;
+                                                      }).await {
+                                                          let _ = error_msg.try_set(Some(e));
+                                                      }
                                                       let _ = refresh_tick.try_update(|v| *v += 1);
                                                   });
                                               }

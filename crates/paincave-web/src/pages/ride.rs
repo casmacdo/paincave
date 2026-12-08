@@ -1,6 +1,5 @@
 //! Live Indoor Ride HUD: zone-accented telemetry, unified ERG/SIM/RES map physics, default loop route & Finish & Save modal.
 
-use chrono::Utc;
 use leptos::prelude::*;
 use paincave_core::protocol::{
     BridgeCommand, SensorConnectionState, WorkoutExecutionState, WorkoutStepMode,
@@ -8,12 +7,12 @@ use paincave_core::protocol::{
 use paincave_core::routes::haversine_meters;
 use paincave_core::workout::{AnyWorkoutSpec, flatten_workout};
 use wasm_bindgen::JsCast;
-use wasm_bindgen_futures::spawn_local;
+use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use crate::api::client::{
-    get_calendar, get_default_route, get_route, get_routes, get_strava_status, get_workouts,
+    get_default_route, get_route, get_routes, get_strava_status, get_workouts,
 };
-use crate::api::{AthleteThreshold, PlannedSessionRecord, RouteRecord, WorkoutRecord};
+use crate::api::{AthleteThreshold, RouteRecord, WorkoutRecord};
 use crate::audio_cues::{play_countdown_beep, play_transition_chime};
 use crate::bridge_client::wasm::BridgeHandle;
 use crate::chart_math::classify_power_zone;
@@ -34,7 +33,20 @@ use crate::workout_filters::{
     IntensityFilter, SORT_FILTER_OPTIONS, WorkoutFilterCriteria, WorkoutSort,
 };
 
-fn toggle_fullscreen_and_wakelock(want_fs: bool) {
+fn release_wakelock(sentinel_slot: StoredValue<Option<wasm_bindgen::JsValue>, LocalStorage>) {
+    let sentinel = sentinel_slot.try_update_value(|slot| slot.take()).flatten();
+    if let Some(s) = sentinel
+        && let Ok(rel_fn) = js_sys::Reflect::get(&s, &"release".into())
+        && let Ok(f) = rel_fn.dyn_into::<js_sys::Function>()
+    {
+        let _ = f.call0(&s);
+    }
+}
+
+fn toggle_fullscreen_and_wakelock(
+    want_fs: bool,
+    sentinel_slot: StoredValue<Option<wasm_bindgen::JsValue>, LocalStorage>,
+) {
     let Some(win) = web_sys::window() else { return };
     let Some(doc) = win.document() else { return };
     if want_fs {
@@ -48,13 +60,38 @@ fn toggle_fullscreen_and_wakelock(want_fs: bool) {
             && !wl.is_undefined()
             && let Ok(req_fn) = js_sys::Reflect::get(&wl, &"request".into())
             && let Ok(f) = req_fn.dyn_into::<js_sys::Function>()
+            && let Ok(promise_val) = f.call1(&wl, &"screen".into())
+            && let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>()
         {
-            let _ = f.call1(&wl, &"screen".into());
+            spawn_local(async move {
+                if let Ok(sentinel) = JsFuture::from(promise).await {
+                    let stored = sentinel_slot
+                        .try_update_value(|slot| {
+                            if let Some(prev) = slot.replace(sentinel.clone())
+                                && let Ok(rel_fn) = js_sys::Reflect::get(&prev, &"release".into())
+                                && let Ok(rf) = rel_fn.dyn_into::<js_sys::Function>()
+                            {
+                                let _ = rf.call0(&prev);
+                            }
+                        })
+                        .is_some();
+                    if !stored
+                        && let Ok(rel_fn) = js_sys::Reflect::get(&sentinel, &"release".into())
+                        && let Ok(rf) = rel_fn.dyn_into::<js_sys::Function>()
+                    {
+                        let _ = rf.call0(&sentinel);
+                    }
+                }
+            });
         }
-    } else if let Ok(exit_fn) = js_sys::Reflect::get(&doc, &"exitFullscreen".into())
-        && let Ok(f) = exit_fn.dyn_into::<js_sys::Function>()
-    {
-        let _ = f.call0(&doc);
+    } else {
+        release_wakelock(sentinel_slot);
+        if doc.fullscreen_element().is_some()
+            && let Ok(exit_fn) = js_sys::Reflect::get(&doc, &"exitFullscreen".into())
+            && let Ok(f) = exit_fn.dyn_into::<js_sys::Function>()
+        {
+            let _ = f.call0(&doc);
+        }
     }
 }
 
@@ -70,6 +107,7 @@ pub fn RidePage(
     #[prop(default = RwSignal::new(0_u32))] routes_refresh_tick: RwSignal<u32>,
 ) -> impl IntoView {
     let fullscreen_hud = RwSignal::new(false);
+    let wake_lock_sentinel = StoredValue::new_local(Option::<wasm_bindgen::JsValue>::None);
     let manual_watts = RwSignal::new(200_u16);
     let manual_grade = RwSignal::new(2.0_f64);
     let manual_res = RwSignal::new(25.0_f64);
@@ -92,10 +130,8 @@ pub fn RidePage(
     let default_autoloaded = RwSignal::new(false);
 
     let strava_connected = RwSignal::new(false);
-    let today_session = RwSignal::new(Option::<PlannedSessionRecord>::None);
     let cycling_workouts = RwSignal::new(Vec::<WorkoutRecord>::new());
     let avail_routes = RwSignal::new(Vec::<RouteRecord>::new());
-    let quick_workout_id = RwSignal::new(String::new());
     let quick_route_id = RwSignal::new(String::new());
 
     Effect::new(move |_| {
@@ -136,7 +172,7 @@ pub fn RidePage(
                         weight_kg: weight,
                         route: payload,
                     });
-                    mode_override.set(Some(WorkoutStepMode::Slope));
+                    let _ = mode_override.try_set(Some(WorkoutStepMode::Slope));
                 }
                 Err(e) => {
                     let _ = quick_error.try_set(Some(e));
@@ -146,19 +182,9 @@ pub fn RidePage(
     };
 
     Effect::new(move |_| {
-        let today = Utc::now().format("%Y-%m-%d").to_string();
         spawn_local(async move {
             let connected = get_strava_status().await.connected;
             let _ = strava_connected.try_set(connected);
-        });
-        spawn_local(async move {
-            if let Ok(cal) = get_calendar(&today, &today).await {
-                let first_cycling = cal.planned_sessions.into_iter().find(|s| {
-                    s.status == "planned"
-                        && s.workout_sport.as_deref().unwrap_or("cycling") == "cycling"
-                });
-                let _ = today_session.try_set(first_cycling);
-            }
         });
         spawn_local(async move {
             if let Ok(wkts) = get_workouts().await {
@@ -166,13 +192,6 @@ pub fn RidePage(
                     .into_iter()
                     .filter(|w| w.effective_sport() == "cycling")
                     .collect();
-                if quick_workout_id
-                    .try_get_untracked()
-                    .is_some_and(|s| s.is_empty())
-                    && let Some(first) = cycling.first()
-                {
-                    let _ = quick_workout_id.try_set(first.id.clone());
-                }
                 let _ = cycling_workouts.try_set(cycling);
             }
         });
@@ -410,15 +429,63 @@ pub fn RidePage(
             }
             "ArrowUp" => {
                 ev.prevent_default();
-                bridge.send(BridgeCommand::SetErgBias {
-                    bias_pct: bias.saturating_add(5).min(150),
-                });
+                let mode = active_mode_sig.get_untracked();
+                if mode == Some(WorkoutStepMode::Slope) {
+                    if snap.loaded_route.is_some() && !manual_mode_active.get_untracked() {
+                        let next = sim_difficulty
+                            .get_untracked()
+                            .saturating_add(5)
+                            .clamp(10, 100);
+                        sim_difficulty.set(next);
+                        bridge.send(BridgeCommand::SetRouteMode {
+                            sim_mode: true,
+                            trainer_difficulty_pct: Some(next),
+                        });
+                    } else {
+                        let next = (manual_grade.get_untracked() + 0.5).clamp(-10.0, 20.0);
+                        manual_grade.set(next);
+                        bridge.send(BridgeCommand::SetManualTarget {
+                            mode: WorkoutStepMode::Slope,
+                            watts: None,
+                            grade_pct: Some(next),
+                            resistance_pct: None,
+                        });
+                    }
+                } else {
+                    bridge.send(BridgeCommand::SetErgBias {
+                        bias_pct: bias.saturating_add(5).min(150),
+                    });
+                }
             }
             "ArrowDown" => {
                 ev.prevent_default();
-                bridge.send(BridgeCommand::SetErgBias {
-                    bias_pct: bias.saturating_sub(5).max(50),
-                });
+                let mode = active_mode_sig.get_untracked();
+                if mode == Some(WorkoutStepMode::Slope) {
+                    if snap.loaded_route.is_some() && !manual_mode_active.get_untracked() {
+                        let next = sim_difficulty
+                            .get_untracked()
+                            .saturating_sub(5)
+                            .clamp(10, 100);
+                        sim_difficulty.set(next);
+                        bridge.send(BridgeCommand::SetRouteMode {
+                            sim_mode: true,
+                            trainer_difficulty_pct: Some(next),
+                        });
+                    } else {
+                        let next = (manual_grade.get_untracked() - 0.5).clamp(-10.0, 20.0);
+                        manual_grade.set(next);
+                        bridge.send(BridgeCommand::SetManualTarget {
+                            mode: WorkoutStepMode::Slope,
+                            watts: None,
+                            grade_pct: Some(next),
+                            resistance_pct: None,
+                        });
+                    }
+                } else {
+                    bridge.send(BridgeCommand::SetErgBias {
+                        bias_pct: bias.saturating_sub(5).max(50),
+                    });
+                }
             }
             "ArrowRight" => {
                 ev.prevent_default();
@@ -430,18 +497,31 @@ pub fn RidePage(
             "f" | "F" => {
                 let next = !fullscreen_hud.get_untracked();
                 fullscreen_hud.set(next);
-                toggle_fullscreen_and_wakelock(next);
+                toggle_fullscreen_and_wakelock(next, wake_lock_sentinel);
             }
             "Escape" if fullscreen_hud.get_untracked() => {
                 fullscreen_hud.set(false);
-                toggle_fullscreen_and_wakelock(false);
+                toggle_fullscreen_and_wakelock(false, wake_lock_sentinel);
             }
             _ => {}
         }
     };
 
     let keys = window_event_listener(leptos::ev::keydown, on_keydown);
-    on_cleanup(move || keys.remove());
+    let fs_change = window_event_listener(leptos::ev::fullscreenchange, move |_| {
+        let is_fs = web_sys::window()
+            .and_then(|w| w.document())
+            .is_some_and(|d| d.fullscreen_element().is_some());
+        if !is_fs && fullscreen_hud.try_get_untracked() == Some(true) {
+            let _ = fullscreen_hud.try_set(false);
+            release_wakelock(wake_lock_sentinel);
+        }
+    });
+    on_cleanup(move || {
+        keys.remove();
+        fs_change.remove();
+        release_wakelock(wake_lock_sentinel);
+    });
 
     view! {
         <div
@@ -638,7 +718,7 @@ pub fn RidePage(
                                 on:click=move |_| {
                                     let next = !fullscreen_hud.get();
                                     fullscreen_hud.set(next);
-                                    toggle_fullscreen_and_wakelock(next);
+                                    toggle_fullscreen_and_wakelock(next, wake_lock_sentinel);
                                 }
                             >
                                 {move || {
@@ -1021,7 +1101,6 @@ pub fn RidePage(
                                                     }
                                                     on:click=move |_| {
                                                         selected_workout_id.set(Some(wid.clone()));
-                                                        quick_workout_id.set(wid_launch.clone());
                                                         quick_error.set(None);
                                                         manual_mode_active.set(false);
                                                         mode_override.set(Some(WorkoutStepMode::Erg));

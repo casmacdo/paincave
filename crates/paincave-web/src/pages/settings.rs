@@ -1,11 +1,8 @@
 //! Athlete Settings, Dated Thresholds, Training Blocks, Strava/Garmin Backfill, Tokens & Sign Out.
 
-use chrono::Utc;
 use leptos::prelude::*;
 use std::collections::HashSet;
-use wasm_bindgen::JsCast;
-use wasm_bindgen::closure::Closure;
-use wasm_bindgen_futures::{JsFuture, spawn_local};
+use wasm_bindgen_futures::spawn_local;
 
 use crate::api::client::{
     archive_note, browser_origin, connect_garmin, copy_to_clipboard, create_block,
@@ -18,29 +15,11 @@ use crate::api::{
     GarminStatusResponse, StravaStatusResponse, TrainingBlockRecord, UpdateProfilePayload,
     UpsertBlockPayload,
 };
-use crate::i18n::{Locale, persist_locale, tr, tr_phase};
+use crate::i18n::{Locale, persist_locale, tr, tr_note_category, tr_phase, tr_token_scope};
 use crate::state_helpers::{
     AppRoute, build_date_chunks, display_weight_to_kg, format_pace_for_units, kg_to_display_weight,
-    pace_s_per_display_to_km, pace_s_per_km_to_display,
+    local_today_naive, pace_s_per_display_to_km, pace_s_per_km_to_display, sleep_ms,
 };
-
-async fn sleep_ms(ms: i32) {
-    let promise = js_sys::Promise::new(&mut |resolve, _| {
-        if let Some(win) = web_sys::window() {
-            let cb = Closure::once(move || {
-                let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
-            });
-            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(
-                cb.as_ref().unchecked_ref(),
-                ms,
-            );
-            cb.forget();
-        } else {
-            let _ = resolve.call0(&wasm_bindgen::JsValue::NULL);
-        }
-    });
-    let _ = JsFuture::from(promise).await;
-}
 
 #[component]
 pub fn SettingsPage(
@@ -48,7 +27,7 @@ pub fn SettingsPage(
     on_profile_refresh: Callback<()>,
     on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
-    let today = Utc::now().date_naive();
+    let today = local_today_naive();
     let default_from = (today - chrono::Duration::days(60))
         .format("%Y-%m-%d")
         .to_string();
@@ -60,6 +39,8 @@ pub fn SettingsPage(
     let saved_display_name = RwSignal::new(String::new());
     let saved_timezone = RwSignal::new("UTC".to_owned());
     let units = RwSignal::new("metric".to_owned());
+    let profile_initialized = RwSignal::new(false);
+    let thresholds_dirty = RwSignal::new(false);
     let profile_dirty = Memo::new(move |_| {
         display_name.get().trim() != saved_display_name.get().trim()
             || timezone.get().trim() != saved_timezone.get().trim()
@@ -96,7 +77,8 @@ pub fn SettingsPage(
 
     // Tokens
     let tokens = RwSignal::new(Vec::<DeviceTokenRecord>::new());
-    let tok_label = RwSignal::new("Local CLI".to_owned());
+    let tok_label =
+        RwSignal::new(tr(locale.get_untracked(), "settings.token_default_label").to_owned());
     let tok_scope = RwSignal::new("importer".to_owned());
     let newly_created_token = RwSignal::new(Option::<String>::None);
 
@@ -120,17 +102,23 @@ pub fn SettingsPage(
                 && load_seq.try_get_untracked() == Some(seq)
             {
                 let units_val = p.profile.units;
-                if display_name
+                let was_init = profile_initialized.try_get_untracked().unwrap_or(true);
+                let is_profile_dirty =
+                    was_init && profile_dirty.try_get_untracked().unwrap_or(true);
+                let is_th_dirty = was_init && thresholds_dirty.try_get_untracked().unwrap_or(true);
+                if saved_display_name
                     .try_set(p.profile.display_name.clone())
                     .is_some()
                 {
                     return;
                 }
-                let _ = saved_display_name.try_set(p.profile.display_name);
-                let _ = timezone.try_set(p.profile.timezone.clone());
-                let _ = saved_timezone.try_set(p.profile.timezone);
+                let _ = saved_timezone.try_set(p.profile.timezone.clone());
+                if !is_profile_dirty {
+                    let _ = display_name.try_set(p.profile.display_name);
+                    let _ = timezone.try_set(p.profile.timezone);
+                }
                 let _ = units.try_set(units_val.clone());
-                if let Some(lt) = p.latest_thresholds {
+                if !is_th_dirty && let Some(lt) = p.latest_thresholds {
                     if let Some(f) = lt.ftp_watts {
                         let _ = th_ftp.try_set(f.to_string());
                     }
@@ -153,6 +141,7 @@ pub fn SettingsPage(
                         ));
                     }
                 }
+                let _ = profile_initialized.try_set(true);
             }
         });
         spawn_local(async move {
@@ -277,6 +266,7 @@ pub fn SettingsPage(
             match create_threshold(&payload).await {
                 Ok(_) => {
                     if th_notes.try_set(String::new()).is_none() {
+                        let _ = thresholds_dirty.try_set(false);
                         let _ = status_msg.try_set(Some(tr(loc_now, "workouts.saved").to_owned()));
                         let _ = refresh_tick.try_update(|v| *v += 1);
                         on_profile_refresh.run(());
@@ -304,7 +294,7 @@ pub fn SettingsPage(
             start_date: blk_start.get(),
             end_date: None,
             weekly_hours_target: hours,
-            target_event: {
+            goal_event: {
                 let ev_s = blk_event.get().trim().to_owned();
                 if ev_s.is_empty() { None } else { Some(ev_s) }
             },
@@ -390,6 +380,7 @@ pub fn SettingsPage(
                 }
 
                 let mut attempt = 0_u32;
+                let mut chunk_pages = 0_u32;
                 loop {
                     let Some(canceled) = backfill_cancel.try_get_untracked() else {
                         return;
@@ -415,6 +406,19 @@ pub fn SettingsPage(
                         }
                         Ok(res) => {
                             imported_total += res.activities_imported;
+                            chunk_pages += 1;
+                            if res.has_more == Some(true) && chunk_pages < 10 {
+                                attempt = 0;
+                                let _ = backfill_status.try_set(Some(format!(
+                                    "{}/{}: {} → {} ({imported_total}, p.{})...",
+                                    idx + 1,
+                                    total,
+                                    start_d,
+                                    end_d,
+                                    chunk_pages + 1
+                                )));
+                                continue;
+                            }
                             break;
                         }
                         Err(e) => {
@@ -642,7 +646,7 @@ pub fn SettingsPage(
                                 <div class="pc-inset pc-between">
                                     <div>
                                         <span class="pc-pill" style="margin-right: 0.45rem;">
-                                            {n.category.clone()}
+                                            {tr_note_category(loc, &n.category)}
                                         </span>
                                         <span>{n.content.clone()}</span>
                                     </div>
@@ -700,7 +704,7 @@ pub fn SettingsPage(
                 </div>
                 <div>
                     <label class="pc-label">{move || tr(locale.get(), "settings.ftp_w")}</label>
-                    <input type="number" class="pc-input" prop:value=move || th_ftp.get() on:input=move |ev| th_ftp.set(event_target_value(&ev)) />
+                    <input type="number" class="pc-input" prop:value=move || th_ftp.get() on:input=move |ev| { thresholds_dirty.set(true); th_ftp.set(event_target_value(&ev)); } />
                 </div>
                 <div>
                     <label class="pc-label">
@@ -713,18 +717,18 @@ pub fn SettingsPage(
                             })
                         }}
                     </label>
-                    <input type="number" class="pc-input" prop:value=move || th_pace.get() on:input=move |ev| th_pace.set(event_target_value(&ev)) />
+                    <input type="number" class="pc-input" prop:value=move || th_pace.get() on:input=move |ev| { thresholds_dirty.set(true); th_pace.set(event_target_value(&ev)); } />
                 </div>
                 <div>
                     <label class="pc-label">{move || tr(locale.get(), "settings.lthr_hrmax")}</label>
                     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 0.4rem;">
-                        <input type="number" class="pc-input" placeholder="LTHR" prop:value=move || th_lthr.get() on:input=move |ev| th_lthr.set(event_target_value(&ev)) />
-                        <input type="number" class="pc-input" placeholder="Max" prop:value=move || th_hrmax.get() on:input=move |ev| th_hrmax.set(event_target_value(&ev)) />
+                        <input type="number" class="pc-input" placeholder=move || tr(locale.get(), "overview.lthr") prop:value=move || th_lthr.get() on:input=move |ev| { thresholds_dirty.set(true); th_lthr.set(event_target_value(&ev)); } />
+                        <input type="number" class="pc-input" placeholder="Max" prop:value=move || th_hrmax.get() on:input=move |ev| { thresholds_dirty.set(true); th_hrmax.set(event_target_value(&ev)); } />
                     </div>
                 </div>
                 <div>
                     <label class="pc-label">{move || tr(locale.get(), if units.get() == "imperial" { "settings.weight_lb" } else { "settings.weight_kg" })}</label>
-                    <input type="number" step="0.1" class="pc-input" prop:value=move || th_weight.get() on:input=move |ev| th_weight.set(event_target_value(&ev)) />
+                    <input type="number" step="0.1" class="pc-input" prop:value=move || th_weight.get() on:input=move |ev| { thresholds_dirty.set(true); th_weight.set(event_target_value(&ev)); } />
                 </div>
                 <div style="grid-column: 1 / -1;" class="pc-between">
                     <input
@@ -747,7 +751,7 @@ pub fn SettingsPage(
                             <th>{move || tr(locale.get(), "settings.effective_col")}</th>
                             <th>"FTP"</th>
                             <th>{move || tr(locale.get(), "common.pace")}</th>
-                            <th>"LTHR"</th>
+                            <th>{move || tr(locale.get(), "overview.lthr")}</th>
                             <th>{move || tr(locale.get(), "settings.hrmax_col")}</th>
                             <th>{move || tr(locale.get(), if units.get() == "imperial" { "settings.weight_lb" } else { "settings.weight_kg" })}</th>
                             <th>{move || tr(locale.get(), "common.actions")}</th>
@@ -852,7 +856,7 @@ pub fn SettingsPage(
         // Training Blocks & Goals
         <div class="pc-card pc-sec pc-stack">
             <h2 class="pc-h2">{move || tr(locale.get(), "settings.blocks_title")}</h2>
-            <form class="pc-grid pc-grid-5" on:submit=on_add_block>
+            <form class="pc-grid pc-grid-6" on:submit=on_add_block>
                 <input class="pc-input" placeholder=move || tr(locale.get(), "settings.block_name_ph") prop:value=move || blk_name.get() on:input=move |ev| blk_name.set(event_target_value(&ev)) />
                 <select class="pc-select" prop:value=move || blk_phase.get() on:change=move |ev| blk_phase.set(event_target_value(&ev))>
                     <option value="base">{move || tr_phase(locale.get(), "base")}</option>
@@ -863,6 +867,7 @@ pub fn SettingsPage(
                 </select>
                 <input type="date" class="pc-input" prop:value=move || blk_start.get() on:input=move |ev| blk_start.set(event_target_value(&ev)) />
                 <input type="number" step="0.5" class="pc-input" placeholder=move || tr(locale.get(), "settings.hours_wk_ph") prop:value=move || blk_hours.get() on:input=move |ev| blk_hours.set(event_target_value(&ev)) />
+                <input class="pc-input" placeholder=move || tr(locale.get(), "settings.block_event_ph") prop:value=move || blk_event.get() on:input=move |ev| blk_event.set(event_target_value(&ev)) />
                 <button type="submit" class="pc-btn pc-btn-primary">{move || tr(locale.get(), "settings.add_block")}</button>
             </form>
             {move || {
@@ -872,6 +877,9 @@ pub fn SettingsPage(
                         <div>
                             <strong>{b.name}</strong>
                             <span class="pc-pill" style="margin-left: 0.45rem;">{tr_phase(loc, &b.phase)}</span>
+                            {b.goal_event.filter(|g| !g.trim().is_empty()).map(|g| view! {
+                                <span class="pc-muted" style="margin-left: 0.45rem; font-size: 0.82rem;">{g}</span>
+                            })}
                         </div>
                         <span class="pc-muted">{format!("{} · {:.1} h/{}", b.start_date, b.weekly_hours_target, tr(loc, "chart.week_short"))}</span>
                     </div>
@@ -1077,7 +1085,7 @@ pub fn SettingsPage(
                         <div class="pc-inset pc-between">
                             <div>
                                 <strong>{tok.label}</strong>
-                                <span class="pc-pill" style="margin-left: 0.45rem;">{tok.scope}</span>
+                                <span class="pc-pill" style="margin-left: 0.45rem;">{tr_token_scope(loc, &tok.scope)}</span>
                                 <span class="pc-muted" style="margin-left: 0.5rem; font-size: 0.78rem;">
                                     {format!("{} {}", tr(loc, "common.created"), tok.created_at)}
                                 </span>

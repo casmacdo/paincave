@@ -104,9 +104,15 @@ pub fn workout_profile_max_watts(steps: &[FlattenedStep], ftp_watts: u16) -> f64
 
 /// Y coordinate of the 100% FTP horizontal reference line inside `LiveWorkoutChart`.
 pub fn workout_profile_ftp_y(steps: &[FlattenedStep], ftp_watts: u16, height: f64) -> f64 {
-    let ftp_f = f64::from(ftp_watts.max(50));
     let max_watts = workout_profile_max_watts(steps, ftp_watts);
-    height - (ftp_f / max_watts) * (height - 16.0) - 6.0
+    workout_profile_ftp_y_with_max(ftp_watts, height, max_watts)
+}
+
+/// Y coordinate of the 100% FTP horizontal reference line for a unified `max_watts` ceiling.
+pub fn workout_profile_ftp_y_with_max(ftp_watts: u16, height: f64, max_watts: f64) -> f64 {
+    let ftp_f = f64::from(ftp_watts.max(50));
+    let denom = max_watts.max(100.0);
+    height - (ftp_f / denom) * (height - 16.0) - 6.0
 }
 
 /// Build SVG polygons (`800 × height`) for structured workout visualization & hover inspection.
@@ -114,6 +120,17 @@ pub fn build_workout_profile_polygons(
     steps: &[FlattenedStep],
     ftp_watts: u16,
     height: f64,
+) -> (f64, Vec<WorkoutStepPolygon>) {
+    let max_watts = workout_profile_max_watts(steps, ftp_watts);
+    build_workout_profile_polygons_with_max(steps, ftp_watts, height, max_watts)
+}
+
+/// Build SVG polygons (`800 × height`) using an explicit Y-axis ceiling `max_watts`.
+pub fn build_workout_profile_polygons_with_max(
+    steps: &[FlattenedStep],
+    ftp_watts: u16,
+    height: f64,
+    max_watts: f64,
 ) -> (f64, Vec<WorkoutStepPolygon>) {
     let finite_steps: Vec<&FlattenedStep> = steps
         .iter()
@@ -128,7 +145,7 @@ pub fn build_workout_profile_polygons(
         .fold(0_u32, |acc, s| acc.saturating_add(s.duration_s))
         .max(1);
     let ftp_f = f64::from(ftp_watts.max(50));
-    let max_watts = workout_profile_max_watts(steps, ftp_watts);
+    let max_watts = max_watts.max(100.0);
     let base_y = height - 6.0;
 
     let mut out = Vec::with_capacity(finite_steps.len());
@@ -443,23 +460,30 @@ pub fn build_route_svg_data(
         .collect::<Vec<String>>()
         .join(" ");
 
-    let (rider_profile_pos, rider_map_pos) = if let Some(rd) = rider_distance_m {
-        let target = rd.rem_euclid(total_dist);
-        let idx = cum_dist
-            .partition_point(|&d| d < target)
-            .min(points.len() - 1)
-            .max(1);
-        let seg_start = cum_dist[idx - 1];
-        let seg_len = (cum_dist[idx] - seg_start).max(1e-6);
-        let t = ((target - seg_start) / seg_len).clamp(0.0, 1.0);
-        let elev = points[idx - 1].elevation_m
-            + (points[idx].elevation_m - points[idx - 1].elevation_m) * t;
-        let lat = points[idx - 1].lat_deg + (points[idx].lat_deg - points[idx - 1].lat_deg) * t;
-        let lon = points[idx - 1].lon_deg + (points[idx].lon_deg - points[idx - 1].lon_deg) * t;
-        (Some((px_x(target), px_y(elev))), Some(map_xy(lat, lon)))
-    } else {
-        (None, None)
-    };
+    let is_loop =
+        points.len() >= 3 && haversine_meters(&points[0], &points[points.len() - 1]) <= 150.0;
+    let (rider_profile_pos, rider_map_pos) =
+        if let Some(rd) = rider_distance_m.filter(|d| d.is_finite()) {
+            let target = if is_loop {
+                rd.rem_euclid(total_dist)
+            } else {
+                rd.clamp(0.0, total_dist)
+            };
+            let idx = cum_dist
+                .partition_point(|&d| d < target)
+                .min(points.len() - 1)
+                .max(1);
+            let seg_start = cum_dist[idx - 1];
+            let seg_len = (cum_dist[idx] - seg_start).max(1e-6);
+            let t = ((target - seg_start) / seg_len).clamp(0.0, 1.0);
+            let elev = points[idx - 1].elevation_m
+                + (points[idx].elevation_m - points[idx - 1].elevation_m) * t;
+            let lat = points[idx - 1].lat_deg + (points[idx].lat_deg - points[idx - 1].lat_deg) * t;
+            let lon = points[idx - 1].lon_deg + (points[idx].lon_deg - points[idx - 1].lon_deg) * t;
+            (Some((px_x(target), px_y(elev))), Some(map_xy(lat, lon)))
+        } else {
+            (None, None)
+        };
 
     RouteSvgData {
         profile_strips: strips,

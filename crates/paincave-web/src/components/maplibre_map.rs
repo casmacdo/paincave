@@ -24,10 +24,20 @@ fn cleanup_map(map_state: StoredValue<MapInstance, LocalStorage>) {
         st.loaded = false;
         st.last_points.clear();
         st.pending_points = None;
+        let old_on_load = st.on_load.take();
         if let Some(old_map) = st.map.take() {
+            if let Some(ref cb) = old_on_load {
+                let _ = call_map_method(
+                    &old_map,
+                    "off",
+                    &[
+                        JsValue::from_str("load"),
+                        cb.as_ref().unchecked_ref::<JsValue>().clone(),
+                    ],
+                );
+            }
             let _ = call_map_method(&old_map, "remove", &[]);
         }
-        st.on_load = None;
     });
 }
 
@@ -193,6 +203,7 @@ pub fn MapLibreMap(
     );
     let map_id_for_effect = map_id.clone();
     let map_state = StoredValue::new_local(MapInstance::default());
+    let map_unavailable = RwSignal::new(false);
 
     on_cleanup(move || {
         cleanup_map(map_state);
@@ -242,17 +253,22 @@ pub fn MapLibreMap(
 
         let global = js_sys::global();
         let Ok(maplibre) = Reflect::get(&global, &JsValue::from_str("maplibregl")) else {
+            let _ = map_unavailable.try_set(true);
             return;
         };
         if maplibre.is_undefined() || maplibre.is_null() {
+            let _ = map_unavailable.try_set(true);
             return;
         }
         let Ok(map_constructor) = Reflect::get(&maplibre, &JsValue::from_str("Map")) else {
+            let _ = map_unavailable.try_set(true);
             return;
         };
         let Some(map_constructor) = map_constructor.dyn_ref::<Function>() else {
+            let _ = map_unavailable.try_set(true);
             return;
         };
+        let _ = map_unavailable.try_set(false);
 
         let first = route_points.first().copied().unwrap_or((0.0, 0.0));
         let options = Object::new();
@@ -470,7 +486,7 @@ pub fn MapLibreMap(
                 id=map_id
                 class="pc-maplibre"
                 style=move || {
-                    if has_points.get() {
+                    if has_points.get() && !map_unavailable.get() {
                         format!("height: {height:.0}px;")
                     } else {
                         "display: none;".to_owned()
@@ -480,6 +496,11 @@ pub fn MapLibreMap(
             <Show when=move || !has_points.get()>
                 <p class="pc-muted" style="margin: 0.5rem;">
                     {move || tr(locale.get(), "map.no_location")}
+                </p>
+            </Show>
+            <Show when=move || has_points.get() && map_unavailable.get()>
+                <p class="pc-muted" style="margin: 0.5rem;">
+                    {move || tr(locale.get(), "map.unavailable")}
                 </p>
             </Show>
         </div>

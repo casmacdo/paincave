@@ -27,11 +27,41 @@ fn read_current_hash() -> String {
 }
 
 fn write_current_hash(route: AppRoute) {
+    let target = route.to_hash();
+    if read_current_hash() == target {
+        return;
+    }
     if let Some(win) = web_sys::window()
         && let Ok(hist) = win.history()
     {
-        let _ =
-            hist.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(route.to_hash()));
+        let _ = hist.push_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(target));
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageGroup {
+    Overview,
+    Calendar,
+    Workouts,
+    Trends,
+    Measurements,
+    Settings,
+    Trainer,
+}
+
+impl From<AppRoute> for PageGroup {
+    fn from(route: AppRoute) -> Self {
+        match route {
+            AppRoute::Overview => Self::Overview,
+            AppRoute::Calendar => Self::Calendar,
+            AppRoute::Workouts => Self::Workouts,
+            AppRoute::Trends => Self::Trends,
+            AppRoute::Measurements => Self::Measurements,
+            AppRoute::Settings => Self::Settings,
+            AppRoute::TrainerRide | AppRoute::TrainerRoutes | AppRoute::TrainerBridge => {
+                Self::Trainer
+            }
+        }
     }
 }
 
@@ -44,17 +74,18 @@ pub fn App() -> impl IntoView {
     let profile_data = RwSignal::new(Option::<ProfileResponse>::None);
     let audio_enabled = RwSignal::new(true);
 
-    // Persistent bridge WebSocket & safe auto-update checker live at app root
-    let bridge = BridgeHandle::connect_persistent();
+    // Persistent bridge WebSocket (connected after auth) & safe auto-update checker live at app root
+    let bridge = BridgeHandle::new_deferred();
     start_version_auto_reloader(bridge.snapshot);
 
-    // Sync hashchange events into route signal
+    // Sync hashchange and popstate events into route signal
     if let Some(win) = web_sys::window() {
         let on_hash = Closure::<dyn FnMut()>::new(move || {
             route.set(AppRoute::from_hash(&read_current_hash()));
         });
         let _ =
             win.add_event_listener_with_callback("hashchange", on_hash.as_ref().unchecked_ref());
+        let _ = win.add_event_listener_with_callback("popstate", on_hash.as_ref().unchecked_ref());
         std::mem::forget(on_hash);
     }
 
@@ -96,9 +127,16 @@ pub fn App() -> impl IntoView {
     });
 
     let handle_signed_out = Callback::new(move |_| {
+        bridge.disconnect();
         clear_api_get_cache();
         auth_state.set(Some(AuthState::default()));
         profile_data.set(None);
+    });
+
+    let handle_authenticated = Callback::new(move |_| {
+        route.set(AppRoute::Workouts);
+        write_current_hash(AppRoute::Workouts);
+        load_session();
     });
 
     let indoor_trainer_enabled = Signal::derive(move || {
@@ -118,6 +156,15 @@ pub fn App() -> impl IntoView {
         )
     });
 
+    Effect::new(move |_| {
+        let (loaded, is_authed) = auth_gate.get();
+        if loaded && is_authed {
+            bridge.connect();
+        }
+    });
+
+    let page_group = Memo::new(move |_| PageGroup::from(route.get()));
+
     view! {
         {move || {
             let (loaded, is_authed) = auth_gate.get();
@@ -131,15 +178,19 @@ pub fn App() -> impl IntoView {
 
             if !is_authed {
                 return view! {
-                    <AuthScreen auth_state=auth_state.read_only() locale=locale />
+                    <AuthScreen
+                        auth_state=auth_state.read_only()
+                        locale=locale
+                        on_authenticated=handle_authenticated
+                    />
                 }.into_any();
             }
 
             view! {
                 <div class="pc-shell">
                     <main class="pc-main">
-                        {move || match route.get() {
-                            AppRoute::Overview => view! {
+                        {move || match page_group.get() {
+                            PageGroup::Overview => view! {
                                 <OverviewPage
                                     locale=locale
                                     indoor_trainer_enabled=indoor_trainer_enabled
@@ -149,7 +200,7 @@ pub fn App() -> impl IntoView {
                                     on_signed_out=handle_signed_out
                                 />
                             }.into_any(),
-                            AppRoute::Calendar => view! {
+                            PageGroup::Calendar => view! {
                                 <CalendarPage
                                     locale=locale
                                     indoor_trainer_enabled=indoor_trainer_enabled
@@ -158,7 +209,7 @@ pub fn App() -> impl IntoView {
                                     on_navigate=navigate
                                 />
                             }.into_any(),
-                            AppRoute::Workouts => view! {
+                            PageGroup::Workouts => view! {
                                 <WorkoutsPage
                                     locale=locale
                                     indoor_trainer_enabled=indoor_trainer_enabled
@@ -167,28 +218,28 @@ pub fn App() -> impl IntoView {
                                     on_navigate=navigate
                                 />
                             }.into_any(),
-                            AppRoute::Trends => view! {
+                            PageGroup::Trends => view! {
                                 <AnalyticsPage
                                     locale=locale
                                     latest_thresholds=latest_thresholds
                                     on_navigate=navigate
                                 />
                             }.into_any(),
-                            AppRoute::Measurements => view! {
+                            PageGroup::Measurements => view! {
                                 <MeasurementsPage
                                     locale=locale
                                     bridge=bridge
                                     on_navigate=navigate
                                 />
                             }.into_any(),
-                            AppRoute::Settings => view! {
+                            PageGroup::Settings => view! {
                                 <SettingsPage
                                     locale=locale
                                     on_profile_refresh=refresh_profile
                                     on_navigate=navigate
                                 />
                             }.into_any(),
-                            AppRoute::TrainerRide | AppRoute::TrainerRoutes | AppRoute::TrainerBridge => view! {
+                            PageGroup::Trainer => view! {
                                 <TrainerWorkspacePage
                                     locale=locale
                                     route=route

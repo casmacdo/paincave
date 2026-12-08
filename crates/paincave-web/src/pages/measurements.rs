@@ -1,6 +1,5 @@
 //! Live Polar H10 HR/RR/ECG measurements and resting-HRV capture.
 
-use chrono::Utc;
 use leptos::prelude::*;
 use paincave_core::protocol::{BridgeCommand, HrvMeasurementPhase, LiveStreamKind};
 use wasm_bindgen::JsCast;
@@ -75,7 +74,7 @@ fn LiveLineChart(
                         viewBox="0 0 760 210"
                         class="pc-svg-responsive"
                         role="img"
-                        aria-label=title_key
+                        aria-label=move || tr(locale.get(), title_key)
                         on:mousemove=move |ev| {
                             let Some(target) = ev.current_target() else {
                                 return;
@@ -97,14 +96,14 @@ fn LiveLineChart(
                         }
                         on:mouseleave=move |_| hover_idx.set(None)
                     >
-                        <text x="38" y="10" fill="var(--pc-muted)" font-size="10">{unit}</text>
+                        <text x="38" y="10" fill="var(--pc-chart-axis)" font-size="10">{unit}</text>
                         <line x1="36" y1="14" x2="748" y2="14" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="102" x2="748" y2="102" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="190" x2="748" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="14" x2="36" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
-                        <text x="38" y="27" fill="var(--pc-muted)" font-size="9">{format!("{max_val:.0}")}</text>
-                        <text x="38" y="188" fill="var(--pc-muted)" font-size="9">{format!("{min_val:.0}")}</text>
-                        <text x="392" y="208" fill="var(--pc-muted)" font-size="10" text-anchor="middle">{tr(loc, "measurements.recent_samples")}</text>
+                        <text x="38" y="27" fill="var(--pc-chart-axis)" font-size="9">{format!("{max_val:.0}")}</text>
+                        <text x="38" y="188" fill="var(--pc-chart-axis)" font-size="9">{format!("{min_val:.0}")}</text>
+                        <text x="392" y="208" fill="var(--pc-chart-axis)" font-size="10" text-anchor="middle">{tr(loc, "measurements.recent_samples")}</text>
                         <path d=path fill="none" stroke=color stroke-width="2.2" />
                     </svg>
                     <div class="pc-hover-bar">
@@ -129,7 +128,9 @@ pub fn MeasurementsPage(
     bridge: BridgeHandle,
     on_navigate: Callback<AppRoute>,
 ) -> impl IntoView {
-    let polar_hrv_saved = RwSignal::new(false);
+    let polar_hrv_run_id = RwSignal::new(0_u64);
+    let polar_hrv_attempted_key = RwSignal::new(Option::<(u64, u32, u32, u32)>::None);
+    let polar_hrv_saving = RwSignal::new(false);
     let polar_hrv_save_error = RwSignal::new(Option::<String>::None);
     let polar_hrv_duration_s = RwSignal::new(300_u32);
     let stream_hr = RwSignal::new(true);
@@ -198,38 +199,52 @@ pub fn MeasurementsPage(
             .collect::<Vec<_>>()
     });
 
-    Effect::new(move |_| {
-        let status = bridge.snapshot.get().hrv_measurement;
-        if status.phase == HrvMeasurementPhase::Complete
-            && status.rmssd_ms.is_some()
-            && !polar_hrv_saved.get_untracked()
-        {
-            polar_hrv_saved.set(true);
-            polar_hrv_save_error.set(None);
-            let rmssd_ms = status.rmssd_ms.unwrap_or_default();
-            let average_hr_bpm = status.average_hr_bpm;
-            let rr_count = status.rr_count;
-            let duration_s = status.elapsed_s;
-            let day = Utc::now().date_naive().format("%Y-%m-%d").to_string();
-            spawn_local(async move {
-                match save_polar_hrv(
-                    Some(day.as_str()),
-                    rmssd_ms,
-                    average_hr_bpm,
-                    rr_count,
-                    duration_s,
-                )
-                .await
-                {
-                    Ok(()) => {
-                        let _ = polar_hrv_save_error.try_set(None);
-                    }
-                    Err(error) => {
-                        polar_hrv_saved.set(false);
-                        let _ = polar_hrv_save_error.try_set(Some(error));
-                    }
+    let trigger_save_hrv = move |status: paincave_core::protocol::HrvMeasurementStatus| {
+        let Some(rmssd_ms) = status.rmssd_ms else {
+            return;
+        };
+        let key = (
+            polar_hrv_run_id.get_untracked(),
+            status.elapsed_s,
+            status.rr_count,
+            rmssd_ms,
+        );
+        polar_hrv_attempted_key.set(Some(key));
+        polar_hrv_saving.set(true);
+        polar_hrv_save_error.set(None);
+        let average_hr_bpm = status.average_hr_bpm;
+        let rr_count = status.rr_count;
+        let duration_s = status.elapsed_s;
+        spawn_local(async move {
+            let res = save_polar_hrv(None, rmssd_ms, average_hr_bpm, rr_count, duration_s).await;
+            if polar_hrv_saving.try_set(false).is_some() {
+                return;
+            }
+            match res {
+                Ok(()) => {
+                    let _ = polar_hrv_save_error.try_set(None);
                 }
-            });
+                Err(error) => {
+                    let _ = polar_hrv_save_error.try_set(Some(error));
+                }
+            }
+        });
+    };
+
+    Effect::new(move |_| {
+        let status = bridge.snapshot.with(|s| s.hrv_measurement.clone());
+        if status.phase == HrvMeasurementPhase::Complete
+            && let Some(rmssd_ms) = status.rmssd_ms
+        {
+            let key = (
+                polar_hrv_run_id.get_untracked(),
+                status.elapsed_s,
+                status.rr_count,
+                rmssd_ms,
+            );
+            if polar_hrv_attempted_key.get_untracked() != Some(key) {
+                trigger_save_hrv(status);
+            }
         }
     });
 
@@ -319,7 +334,7 @@ pub fn MeasurementsPage(
                 </select>
                 <label class="pc-row" style="gap: 0.35rem;">
                     <input type="checkbox" prop:checked=move || stream_hr.get() on:change=move |ev| stream_hr.set(event_target_checked(&ev)) />
-                    <span class="pc-muted" style="font-size: 0.78rem;">"HR"</span>
+                    <span class="pc-muted" style="font-size: 0.78rem;">{move || tr(locale.get(), "measurements.stream_hr")}</span>
                 </label>
                 <label class="pc-row" style="gap: 0.35rem;">
                     <input type="checkbox" prop:checked=move || stream_rr.get() on:change=move |ev| stream_rr.set(event_target_checked(&ev)) />
@@ -335,6 +350,7 @@ pub fn MeasurementsPage(
                 </label>
                 <button
                     class="pc-btn"
+                    disabled=move || !(stream_hr.get() || stream_rr.get() || stream_ecg.get() || stream_acc.get())
                     on:click=move |_| {
                         let mut streams = Vec::new();
                         if stream_hr.get_untracked() { streams.push(LiveStreamKind::HeartRate); }
@@ -346,6 +362,7 @@ pub fn MeasurementsPage(
                 >{move || tr(locale.get(), "measurements.stream_selected")}</button>
                 <button
                     class="pc-btn"
+                    disabled=move || !(stream_hr.get() || stream_rr.get() || stream_ecg.get() || stream_acc.get())
                     on:click=move |_| {
                         let streams = vec![
                             LiveStreamKind::HeartRate,
@@ -378,7 +395,8 @@ pub fn MeasurementsPage(
                             <button
                                 class="pc-btn pc-btn-primary"
                                 on:click=move |_| {
-                                    polar_hrv_saved.set(false);
+                                    polar_hrv_run_id.update(|id| *id = id.wrapping_add(1));
+                                    polar_hrv_attempted_key.set(None);
                                     polar_hrv_save_error.set(None);
                                     let duration = polar_hrv_duration_s.get_untracked();
                                     let _ = bridge.send(BridgeCommand::StartHrvMeasurement { duration_s: duration });
@@ -390,7 +408,18 @@ pub fn MeasurementsPage(
             </div>
 
             {move || polar_hrv_save_error.get().map(|error| view! {
-                <div class="pc-alert pc-alert-error">{error}</div>
+                <div class="pc-alert pc-alert-error pc-between">
+                    <span>{error}</span>
+                    <button
+                        type="button"
+                        class="pc-btn pc-btn-sm"
+                        disabled=move || polar_hrv_saving.get()
+                        on:click=move |_| {
+                            let status = bridge.snapshot.with_untracked(|s| s.hrv_measurement.clone());
+                            trigger_save_hrv(status);
+                        }
+                    >{move || tr(locale.get(), "common.retry")}</button>
+                </div>
             })}
         </div>
 

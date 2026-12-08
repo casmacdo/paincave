@@ -111,7 +111,7 @@ pub fn HrvChart(
                         viewBox="0 0 760 210"
                         class="pc-svg-responsive"
                         role="img"
-                        aria-label="RMSSD HRV Trend"
+                        aria-label=move || tr(locale.get(), "aria.hrv_chart")
                         on:mousemove=move |ev| {
                             if let Some(px) = svg_pointer_x(&ev, 760.0) {
                                 hover_idx.set(find_nearest_x_index(&xs_move, px));
@@ -119,16 +119,16 @@ pub fn HrvChart(
                         }
                         on:mouseleave=move |_| hover_idx.set(None)
                     >
-                        <text x="38" y="10" fill="var(--pc-muted)" font-size="10">{tr(loc, "chart.hrv_axis")}</text>
+                        <text x="38" y="10" fill="var(--pc-chart-axis)" font-size="10">{tr(loc, "chart.hrv_axis")}</text>
                         <line x1="36" y1="14" x2="748" y2="14" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="102" x2="748" y2="102" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="190" x2="748" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
                         <line x1="36" y1="14" x2="36" y2="190" stroke="var(--pc-chart-grid)" stroke-width="1" />
-                        <text x="38" y="27" fill="var(--pc-muted)" font-size="9">{format!("{max_val:.0}")}</text>
-                        <text x="38" y="188" fill="var(--pc-muted)" font-size="9">{format!("{min_val:.0}")}</text>
-                        <text x="38" y="208" fill="var(--pc-muted)" font-size="11">{first_day}</text>
-                        <text x="392" y="208" fill="var(--pc-muted)" font-size="11" text-anchor="middle">{mid_day}</text>
-                        <text x="748" y="208" fill="var(--pc-muted)" font-size="11" text-anchor="end">{last_day}</text>
+                        <text x="38" y="27" fill="var(--pc-chart-axis)" font-size="9">{format!("{max_val:.0}")}</text>
+                        <text x="38" y="188" fill="var(--pc-chart-axis)" font-size="9">{format!("{min_val:.0}")}</text>
+                        <text x="38" y="208" fill="var(--pc-chart-axis)" font-size="11">{first_day}</text>
+                        <text x="392" y="208" fill="var(--pc-chart-axis)" font-size="11" text-anchor="middle">{mid_day}</text>
+                        <text x="748" y="208" fill="var(--pc-chart-axis)" font-size="11" text-anchor="end">{last_day}</text>
                         <path d=path fill="none" stroke="var(--pc-accent)" stroke-width="2.4" />
                         {coords.into_iter().map(|(day, x, y, value, source)| {
                             let fill = if source.as_deref() == Some("polar_h10") {
@@ -156,7 +156,7 @@ pub fn HrvChart(
                                 <div class="pc-row">
                                     <strong>{day}</strong>
                                     <span class="pc-pill pc-pill-green">{format!("{value:.0} ms")}</span>
-                                    <span class="pc-muted">{if source.as_deref() == Some("polar_h10") { "Polar H10" } else { "Garmin / Other" }}</span>
+                                    <span class="pc-muted">{if source.as_deref() == Some("polar_h10") { tr(loc, "chart.hrv_source_polar") } else { tr(loc, "chart.hrv_source_other") }}</span>
                                 </div>
                             }.into_any(),
                             None => view! {
@@ -207,6 +207,15 @@ pub fn PmcChart(
             .map(|(a, b)| (a.min(b), a.max(b)))
             .filter(|(a, b)| a != b)
             .or_else(|| range_sel.get())
+    });
+
+    Effect::new(move |_| {
+        points.track();
+        hover_idx.set(None);
+        pinned_idx.set(None);
+        drag_start.set(None);
+        drag_cur.set(None);
+        range_sel.set(None);
     });
 
     view! {
@@ -295,7 +304,7 @@ pub fn PmcChart(
                             viewBox="0 0 760 210"
                             class="pc-svg-responsive"
                             role="img"
-                            aria-label="PMC Chart"
+                            aria-label=move || tr(locale.get(), "aria.pmc_chart")
                             style="cursor: crosshair; user-select: none; -webkit-user-select: none;"
                             on:mousedown=move |ev| {
                                 if ev.button() == 0 && let Some(px) = svg_pointer_x(&ev, 760.0) {
@@ -489,6 +498,16 @@ pub fn MmpChart(
             .or_else(|| range_sel.get())
     });
 
+    Effect::new(move |_| {
+        mmp_42d.track();
+        mmp_90d.track();
+        hover_idx.set(None);
+        pinned_idx.set(None);
+        drag_start.set(None);
+        drag_cur.set(None);
+        range_sel.set(None);
+    });
+
     view! {
         <div
             class="pc-chart-wrap"
@@ -531,7 +550,13 @@ pub fn MmpChart(
                 let in_90 = to_inputs(&p90);
                 let c42 = build_mmp_svg_path(&in_42, max_w);
                 let c90 = build_mmp_svg_path(&in_90, max_w);
-                let ref_coords = if !c42.is_empty() { c42.clone() } else { c90.clone() };
+                let mut ref_coords: Vec<(f64, u32)> = Vec::new();
+                for (x, _, pt) in c42.iter().chain(c90.iter()) {
+                    if !ref_coords.iter().any(|(_, d)| *d == pt.duration_s) {
+                        ref_coords.push((*x, pt.duration_s));
+                    }
+                }
+                ref_coords.sort_by_key(|(_, d)| *d);
                 let xs: Vec<f64> = ref_coords.iter().map(|c| c.0).collect();
                 let xs_down = xs.clone();
                 let xs_move = xs.clone();
@@ -551,8 +576,8 @@ pub fn MmpChart(
 
                 let valid_range = active_range.get().filter(|&(a, b)| a < b && b < ref_coords.len());
                 let range_stats = valid_range.and_then(|(lo, hi)| {
-                    let d0 = ref_coords.get(lo)?.2.duration_s;
-                    let d1 = ref_coords.get(hi)?.2.duration_s;
+                    let d0 = ref_coords.get(lo)?.1;
+                    let d1 = ref_coords.get(hi)?.1;
                     compute_mmp_range_stats(&in_42, &in_90, d0, d1)
                 });
                 let range_rect = valid_range.and_then(|(lo, hi)| {
@@ -567,7 +592,7 @@ pub fn MmpChart(
                     None
                 };
                 let sel_x = sel_idx.and_then(|i| ref_coords.get(i).map(|c| c.0));
-                let sel_dur = sel_idx.and_then(|i| ref_coords.get(i).map(|c| c.2.duration_s));
+                let sel_dur = sel_idx.and_then(|i| ref_coords.get(i).map(|c| c.1));
                 let pt42 = sel_dur.and_then(|d| c42.iter().find(|c| c.2.duration_s == d).cloned());
                 let pt90 = sel_dur.and_then(|d| c90.iter().find(|c| c.2.duration_s == d).cloned());
 
@@ -584,7 +609,7 @@ pub fn MmpChart(
                             viewBox="0 0 560 200"
                             class="pc-svg-responsive"
                             role="img"
-                            aria-label="MMP Curve"
+                            aria-label=move || tr(locale.get(), "aria.mmp_chart")
                             style="cursor: crosshair; user-select: none; -webkit-user-select: none;"
                             on:mousedown=move |ev| {
                                 if ev.button() == 0 && let Some(px) = svg_pointer_x(&ev, 560.0) {
@@ -664,18 +689,18 @@ pub fn MmpChart(
                             {c42.iter().map(|(x, y, pt)| {
                                 let is_sel = sel_dur == Some(pt.duration_s);
                                 view! {
-                                    <>
-                                        <circle
-                                            cx=format!("{x:.1}")
-                                            cy=format!("{y:.1}")
-                                            r=if is_sel { "5" } else { "2.8" }
-                                            fill="var(--pc-accent)"
-                                        />
-                                        <text x=format!("{:.1}", x - 8.0) y="194" font-size="9.5" fill="var(--pc-chart-axis)">
-                                            {format_mmp_duration(pt.duration_s)}
-                                        </text>
-                                    </>
+                                    <circle
+                                        cx=format!("{x:.1}")
+                                        cy=format!("{y:.1}")
+                                        r=if is_sel { "5" } else { "2.8" }
+                                        fill="var(--pc-accent)"
+                                    />
                                 }
+                            }).collect_view()}
+                            {ref_coords.iter().map(|(x, dur)| view! {
+                                <text x=format!("{:.1}", x - 8.0) y="194" font-size="9.5" fill="var(--pc-chart-axis)">
+                                    {format_mmp_duration(*dur)}
+                                </text>
                             }).collect_view()}
                             {sel_x.map(|cx| view! {
                                 <line
@@ -894,6 +919,15 @@ pub fn RideTimeseriesChart(
             .or_else(|| range_sel.get())
     });
 
+    Effect::new(move |_| {
+        points.track();
+        hover_idx.set(None);
+        pinned_idx.set(None);
+        drag_start.set(None);
+        drag_cur.set(None);
+        range_sel.set(None);
+    });
+
     if let Some(cb) = on_hover_point {
         Effect::new(move |_| {
             let pts = points.get();
@@ -956,7 +990,7 @@ pub fn RideTimeseriesChart(
 
                 let x_of = |t: u32| -> f64 { 26.0 + (f64::from(t) / max_t) * 714.0 };
                 let y_w = |w: f64| -> f64 { 165.0 - (w / max_w) * 145.0 };
-                let y_hr = |hr: f64| -> f64 { 165.0 - ((hr - min_hr) / hr_span) * 145.0 };
+                let y_hr = |hr: f64| -> f64 { 165.0 - (((hr - min_hr) / hr_span).clamp(0.0, 1.0)) * 145.0 };
                 let y_cad = |c: f64| -> f64 { 165.0 - (c / max_cad) * 145.0 };
                 let y_spd = |s: f64| -> f64 { 165.0 - (s / max_spd) * 145.0 };
 
@@ -1057,7 +1091,7 @@ pub fn RideTimeseriesChart(
                             viewBox="0 0 760 190"
                             class="pc-svg-responsive"
                             role="img"
-                            aria-label="Activity Timeseries"
+                            aria-label=move || tr(locale.get(), "aria.timeseries_chart")
                             style="cursor: crosshair; user-select: none; -webkit-user-select: none;"
                             on:mousedown=move |ev| {
                                 if ev.button() == 0 && let Some(px) = svg_pointer_x(&ev, 760.0) {
@@ -1109,8 +1143,12 @@ pub fn RideTimeseriesChart(
                             <line x1="26" y1="20" x2="740" y2="20" stroke="var(--pc-chart-grid)" stroke-width="1" />
                             <line x1="26" y1="92" x2="740" y2="92" stroke="var(--pc-chart-grid)" stroke-width="1" />
                             <line x1="26" y1="165" x2="740" y2="165" stroke="var(--pc-chart-zero)" stroke-width="1" />
-                            <text x="2" y="24" font-size="9.5" fill="var(--pc-chart-axis)">{format!("{:.0}W", max_w)}</text>
-                            <text x="2" y="96" font-size="9.5" fill="var(--pc-chart-axis)">{format!("{:.0}W", max_w * 0.5)}</text>
+                            {has_w.then(|| view! {
+                                <>
+                                    <text x="2" y="24" font-size="9.5" fill="var(--pc-chart-axis)">{format!("{:.0}W", max_w)}</text>
+                                    <text x="2" y="96" font-size="9.5" fill="var(--pc-chart-axis)">{format!("{:.0}W", max_w * 0.5)}</text>
+                                </>
+                            })}
                             <text x="26" y="182" font-size="9.5" fill="var(--pc-chart-axis)">"0:00"</text>
                             <text x="368" y="182" font-size="9.5" fill="var(--pc-chart-axis)">{format_duration_clock(mid_t)}</text>
                             <text x="708" y="182" font-size="9.5" fill="var(--pc-chart-axis)">{format_duration_clock(end_t)}</text>

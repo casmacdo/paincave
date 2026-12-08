@@ -59,12 +59,48 @@ impl AppRoute {
     }
 }
 
-/// Sanitize `returnTo` query parameter so open-redirects (`//evil`) are blocked.
+/// Sanitize `returnTo` query parameter so open-redirects (`//evil`, `/\evil`, control chars) are blocked.
 pub fn sanitize_return_to(raw: Option<&str>) -> String {
     match raw {
-        Some(s) if s.starts_with('/') && !s.starts_with("//") => s.to_owned(),
+        Some(s)
+            if s.starts_with('/')
+                && !s.starts_with("//")
+                && !s.starts_with("/\\")
+                && !s.chars().any(char::is_control) =>
+        {
+            s.to_owned()
+        }
         _ => "/".to_owned(),
     }
+}
+
+/// Current local calendar date (uses browser local `Date` on wasm32, `chrono::Local` natively).
+pub fn local_today_naive() -> NaiveDate {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let now = js_sys::Date::new_0();
+        let year = now.get_full_year() as i32;
+        let month = now.get_month() + 1;
+        let day = now.get_date();
+        NaiveDate::from_ymd_opt(year, month, day).unwrap_or_else(|| chrono::Utc::now().date_naive())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Local::now().date_naive()
+    }
+}
+
+/// Async sleep helper for wasm32 UI tasks (deduplicated across settings & modals).
+#[cfg(target_arch = "wasm32")]
+pub async fn sleep_ms(ms: i32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _reject| {
+        if let Some(win) = web_sys::window() {
+            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+        } else {
+            let _ = resolve.call0(&wasm_bindgen::JsValue::UNDEFINED);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 /// Suppress redundant SIM mode text banners (`"SIM Mode (N% difficulty)"`).
@@ -267,6 +303,8 @@ mod tests {
             "/oauth/authorize?a=1"
         );
         assert_eq!(sanitize_return_to(Some("//evil.test")), "/");
+        assert_eq!(sanitize_return_to(Some("/\\evil.test")), "/");
+        assert_eq!(sanitize_return_to(Some("/ok\nheader")), "/");
 
         assert!(is_synthetic_sim_cue("SIM Mode (75% difficulty)"));
         assert!(!is_synthetic_sim_cue("Hold 95 rpm"));
