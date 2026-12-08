@@ -1858,6 +1858,12 @@ export class UserVaultDO extends DurableObject<Env> {
           if (table === "athlete_profile") {
             normalized.id = 1;
           }
+          if (
+            table === "provider_connections" &&
+            typeof normalized.credentials_encrypted !== "string"
+          ) {
+            normalized.credentials_encrypted = "";
+          }
           const cols = Object.keys(normalized);
           if (cols.length === 0) continue;
           const colList = cols.map((col) => `"${col}"`).join(", ");
@@ -1880,7 +1886,7 @@ export class UserVaultDO extends DurableObject<Env> {
     return { upserted };
   }
 
-  async getMigrationSnapshot(): Promise<{
+  async getMigrationSnapshot(requestedTables?: string[]): Promise<{
     tables: Record<string, VaultJsonObject[]>;
   }> {
     await this.ready();
@@ -1900,9 +1906,28 @@ export class UserVaultDO extends DurableObject<Env> {
       "routes",
       "provider_connections",
     ] as const;
+    const filter =
+      requestedTables && requestedTables.length > 0
+        ? new Set<string>(requestedTables)
+        : null;
     const tables: Record<string, VaultJsonObject[]> = {};
     for (const table of tableNames) {
-      tables[table] = this.rows(`SELECT * FROM "${table}"`).map(formatRow);
+      if (filter && !filter.has(table)) continue;
+      const rawRows = this.rows(`SELECT * FROM "${table}"`);
+      tables[table] = rawRows.map((row) => {
+        const plain: VaultJsonObject = {};
+        for (const [key, value] of Object.entries(row)) {
+          if (table === "athlete_profile" && key === "id") continue;
+          if (
+            value === null ||
+            typeof value === "string" ||
+            typeof value === "number"
+          ) {
+            plain[key] = value;
+          }
+        }
+        return plain;
+      });
     }
     return { tables };
   }

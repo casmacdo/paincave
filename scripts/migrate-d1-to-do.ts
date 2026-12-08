@@ -286,10 +286,25 @@ function getUsers(options: CliOptions, tableNames: Set<string>): string[] {
   return ["default_owner"];
 }
 
-function copyRow(row: JsonRow): JsonRow {
+const LEGACY_DROPPED_COLUMNS: Partial<Record<MigratableTable, ReadonlySet<string>>> = {
+  athlete_profile: new Set(["id"]),
+  rides: new Set(["tss_source"]),
+  routes: new Set(["loop_route"]),
+  provider_connections: new Set(["access_token", "refresh_token"]),
+};
+
+function copyRowForTable(table: MigratableTable, row: JsonRow): JsonRow {
+  const dropped = LEGACY_DROPPED_COLUMNS[table];
   const copy: JsonRow = {};
   for (const [key, value] of Object.entries(row)) {
-    if (key !== "user_id") copy[key] = value;
+    if (key === "user_id" || dropped?.has(key)) continue;
+    copy[key] = value;
+  }
+  if (
+    table === "provider_connections" &&
+    typeof copy.credentials_encrypted !== "string"
+  ) {
+    copy.credentials_encrypted = "";
   }
   return copy;
 }
@@ -354,17 +369,20 @@ async function verifyDestination(
   }
   const verifyUrl = options.verifyUrl
     ?? `${options.appUrl.replace(/\/+$/, "")}/api/admin/migration/verify`;
-  const response = await postJson(verifyUrl, options.migrationSecret, {
-    schema_version: 1,
-    source: report,
-  });
-  if (response.ok !== true) throw new Error("Destination verification returned ok=false");
-  const counts = readEndpointMap(response, "table_counts", "tableCounts");
-  const checksums = readEndpointMap(response, "table_checksums", "tableChecksums");
-  if (!counts || !checksums) {
-    throw new Error("Destination verification omitted table counts or checksums");
-  }
   for (const table of report.tables) {
+    const response = await postJson(verifyUrl, options.migrationSecret, {
+      schema_version: 1,
+      source: {
+        users: report.users,
+        tables: [table],
+      },
+    });
+    if (response.ok !== true) throw new Error(`Destination verification returned ok=false for ${table.table}`);
+    const counts = readEndpointMap(response, "table_counts", "tableCounts");
+    const checksums = readEndpointMap(response, "table_checksums", "tableChecksums");
+    if (!counts || !checksums) {
+      throw new Error(`Destination verification omitted table counts or checksums for ${table.table}`);
+    }
     if (counts[table.table] !== table.count) {
       throw new Error(
         `Row-count mismatch for ${table.table}: source=${table.count}, destination=${String(counts[table.table])}`,
@@ -375,9 +393,9 @@ async function verifyDestination(
         `Checksum mismatch for ${table.table}: source=${table.checksum}, destination=${String(checksums[table.table])}`,
       );
     }
+    const r2 = response.r2_keys_unchanged ?? response.r2ObjectKeysUnchanged;
+    if (r2 !== true) throw new Error(`Destination verification did not confirm unchanged R2 object keys for ${table.table}`);
   }
-  const r2 = response.r2_keys_unchanged ?? response.r2ObjectKeysUnchanged;
-  if (r2 !== true) throw new Error("Destination verification did not confirm unchanged R2 object keys");
 }
 
 async function migrate(options: CliOptions, report: MigrationReport): Promise<void> {
@@ -444,7 +462,7 @@ function buildReport(options: CliOptions): MigrationReport {
         allRideRows.push(...selected);
       }
       if (table === "routes") routesByUser.set(userId, selected);
-      const normalized = selected.map(copyRow);
+      const normalized = selected.map((row) => copyRowForTable(table, row));
       migrationRows.set(table, [
         ...(migrationRows.get(table) ?? []),
         ...normalized,
@@ -500,8 +518,8 @@ function buildReport(options: CliOptions): MigrationReport {
     database: options.database,
     users,
     tables: tableReports,
-    latestRideChecksum: latestRide ? rowsChecksum([copyRow(latestRide)]) : null,
-    latestPmcChecksum: latestPmc ? rowsChecksum([copyRow(latestPmc)]) : null,
+    latestRideChecksum: latestRide ? rowsChecksum([copyRowForTable("rides", latestRide)]) : null,
+    latestPmcChecksum: latestPmc ? rowsChecksum([copyRowForTable("daily_pmc", latestPmc)]) : null,
     r2ObjectKeys: {
       rideKeys,
       routeKeys,

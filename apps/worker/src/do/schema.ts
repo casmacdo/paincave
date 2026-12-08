@@ -26,7 +26,7 @@ export const USER_VAULT_SCHEMA_STATEMENTS: readonly string[] = [
     threshold_pace_s_per_km REAL CHECK (threshold_pace_s_per_km IS NULL OR threshold_pace_s_per_km BETWEEN 120 AND 900),
     lthr_bpm INTEGER CHECK (lthr_bpm IS NULL OR lthr_bpm BETWEEN 100 AND 230),
     hrmax_bpm INTEGER CHECK (hrmax_bpm IS NULL OR hrmax_bpm BETWEEN 120 AND 240),
-    hrrest_bpm INTEGER CHECK (hrrest_bpm IS NULL OR hrrest_bpm BETWEEN 30 AND 120),
+    hrrest_bpm INTEGER CHECK (hrrest_bpm IS NULL OR hrrest_bpm BETWEEN 25 AND 120),
     cp_watts INTEGER CHECK (cp_watts IS NULL OR cp_watts BETWEEN 50 AND 600),
     w_prime_j INTEGER CHECK (w_prime_j IS NULL OR w_prime_j BETWEEN 2000 AND 60000),
     weight_kg REAL CHECK (weight_kg IS NULL OR weight_kg BETWEEN 35 AND 200),

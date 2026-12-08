@@ -129,7 +129,7 @@ export function registerMigrationRoutes(
     let r2KeysUnchanged = true;
     for (const userId of users) {
       const stub = env.USER_VAULT.get(env.USER_VAULT.idFromName(userId));
-      const snapshot = await stub.getMigrationSnapshot();
+      const snapshot = await stub.getMigrationSnapshot(requestedTables);
       for (const table of requestedTables) {
         const rows = snapshot.tables[table] ?? [];
         const bucket = aggregated.get(table) ?? [];

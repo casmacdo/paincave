@@ -91,4 +91,90 @@ describe("D1 to UserVaultDO migration admin endpoints", () => {
     expect(body.table_checksums.daily_pmc).toMatch(/^[a-f0-9]{64}$/);
     expect(body.r2_keys_unchanged).toBe(true);
   });
+
+  it("handles nullable legacy provider credentials and omits synthetic athlete_profile id in verify", async () => {
+    const profileUpsert = await exports.default.fetch(
+      new Request("https://paincave.test/api/admin/migration/upsert", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${MIGRATION_SECRET}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          user_id: "mig-legacy-user",
+          table: "athlete_profile",
+          rows: [
+            {
+              display_name: "Legacy Athlete",
+              timezone: "America/Toronto",
+              units: "metric",
+              primary_sports_json: '["cycling"]',
+              features_json: '{"indoor_trainer":true}',
+              default_route_id: null,
+              created_at: "2026-12-01T00:00:00Z",
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          ],
+        }),
+      }),
+    );
+    expect(profileUpsert.status).toBe(200);
+
+    const providerUpsert = await exports.default.fetch(
+      new Request("https://paincave.test/api/admin/migration/upsert", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${MIGRATION_SECRET}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          user_id: "mig-legacy-user",
+          table: "provider_connections",
+          rows: [
+            {
+              provider: "strava",
+              credentials_encrypted: null,
+              access_token: "legacy-token",
+              refresh_token: "legacy-refresh",
+              expires_at: 1790000000,
+              scope: "activity:write read",
+              external_athlete_id: "12345",
+              last_sync_at: null,
+              sync_cursor: null,
+              last_error: null,
+              updated_at: "2026-12-01T00:00:00Z",
+            },
+          ],
+        }),
+      }),
+    );
+    expect(providerUpsert.status).toBe(200);
+    expect(await providerUpsert.json()).toMatchObject({ ok: true, upserted: 1 });
+
+    const verify = await exports.default.fetch(
+      new Request("https://paincave.test/api/admin/migration/verify", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${MIGRATION_SECRET}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          source: {
+            users: ["mig-legacy-user"],
+            tables: [
+              { table: "athlete_profile", count: 1, checksum: "" },
+              { table: "provider_connections", count: 1, checksum: "" },
+            ],
+          },
+        }),
+      }),
+    );
+    expect(verify.status).toBe(200);
+    const body = await verify.json<VerifyResponse>();
+    expect(body.ok).toBe(true);
+    expect(body.table_counts.athlete_profile).toBe(1);
+    expect(body.table_counts.provider_connections).toBe(1);
+    expect(body.table_checksums.athlete_profile).toMatch(/^[a-f0-9]{64}$/);
+    expect(body.table_checksums.provider_connections).toMatch(/^[a-f0-9]{64}$/);
+  });
 });
