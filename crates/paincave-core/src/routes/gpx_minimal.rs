@@ -35,21 +35,36 @@ pub fn haversine_meters(a: &RoutePoint, b: &RoutePoint) -> f64 {
     2.0 * EARTH_RADIUS_M * h.sqrt().min(1.0).asin()
 }
 
-fn ascii_lower(text: &str) -> String {
-    text.as_bytes()
-        .iter()
-        .map(|&byte| byte.to_ascii_lowercase() as char)
-        .collect()
-}
-
 fn find_tag_text(xml: &str, tag: &str) -> Option<String> {
-    let lower = ascii_lower(xml);
+    let lower = xml.to_ascii_lowercase();
     let needle = format!("<{tag}");
     let start = lower.find(&needle)?;
     let open_end = lower[start..].find('>')? + start + 1;
     let close = format!("</{tag}>");
     let end = lower[open_end..].find(&close)? + open_end;
     Some(unescape_xml(xml[open_end..end].trim()))
+}
+
+fn find_route_name(xml: &str) -> Option<String> {
+    let lower = xml.to_ascii_lowercase();
+    for container in ["trk", "rte"] {
+        let open = format!("<{container}");
+        let close = format!("</{container}>");
+        if let Some(start) = lower.find(&open)
+            && let Some(open_end_rel) = lower[start..].find('>')
+        {
+            let body_start = start + open_end_rel + 1;
+            let body_end = lower[body_start..]
+                .find(&close)
+                .map_or(xml.len(), |rel| body_start + rel);
+            if let Some(name) = find_tag_text(&xml[body_start..body_end], "name")
+                && !name.is_empty()
+            {
+                return Some(name);
+            }
+        }
+    }
+    find_tag_text(xml, "name")
 }
 
 fn unescape_xml(text: &str) -> String {
@@ -61,7 +76,7 @@ fn unescape_xml(text: &str) -> String {
 }
 
 fn find_attribute(open_tag: &str, name: &str) -> Option<f64> {
-    let lower = ascii_lower(open_tag);
+    let lower = open_tag.to_ascii_lowercase();
     let needle = format!("{name}=");
     let pos = lower.find(&needle)? + needle.len();
     let rest = open_tag[pos..].trim_start();
@@ -74,7 +89,7 @@ fn find_attribute(open_tag: &str, name: &str) -> Option<f64> {
 }
 
 fn find_next_point(xml: &str, offset: usize) -> Option<(usize, usize, String)> {
-    let lower = ascii_lower(&xml[offset..]);
+    let lower = xml[offset..].to_ascii_lowercase();
     let trk = lower.find("<trkpt");
     let rte = lower.find("<rtept");
     let relative = match (trk, rte) {
@@ -85,15 +100,28 @@ fn find_next_point(xml: &str, offset: usize) -> Option<(usize, usize, String)> {
     }?;
     let start = offset + relative;
     let open_end = xml[start..].find('>')? + start + 1;
-    let close = if ascii_lower(&xml[start..open_end]).contains("<trkpt") {
+    let open_tag = &xml[start..open_end];
+    if open_tag.trim_end().ends_with("/>") {
+        return Some((open_end, open_end, open_tag.to_string()));
+    }
+    let close = if open_tag.to_ascii_lowercase().starts_with("<trkpt") {
         "</trkpt>"
     } else {
         "</rtept>"
     };
-    let lower_tail = ascii_lower(&xml[open_end..]);
-    let close_pos = lower_tail.find(&close.to_ascii_lowercase())? + open_end;
-    let open_tag = &xml[start..open_end];
-    let block_end = close_pos + close.len();
+    let lower_tail = xml[open_end..].to_ascii_lowercase();
+    let next_open = match (lower_tail.find("<trkpt"), lower_tail.find("<rtept")) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let close_rel = lower_tail.find(close);
+    let block_end = match (close_rel, next_open) {
+        (Some(c), Some(n)) if n < c => open_end,
+        (Some(c), _) => open_end + c + close.len(),
+        (None, _) => open_end,
+    };
     Some((open_end, block_end, open_tag.to_string()))
 }
 
@@ -215,7 +243,7 @@ pub fn parse_gpx_route(gpx_xml: &str, fallback_name: &str) -> Result<AnalyzedRou
     if distance_m <= 0.0 {
         return Err("Route has zero horizontal distance".to_string());
     }
-    let name = find_tag_text(gpx_xml, "name")
+    let name = find_route_name(gpx_xml)
         .map(|value| value.trim().chars().take(140).collect::<String>())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| {

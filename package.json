@@ -6,6 +6,6 @@
   ],
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
-    "test:unit": "cd packages/core-wasm && npm exec -- vitest run"
+    "test:unit": "npm run test:unit --workspaces --if-present"
   }
 }

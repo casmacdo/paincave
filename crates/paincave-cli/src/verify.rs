@@ -1,13 +1,15 @@
 //! Repository verification gate: secret/PII hygiene, DAG, SQLite migrations, Rust workspace, WASM builds.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use rusqlite::Connection;
+use walkdir::WalkDir;
 
 use crate::repo_root;
 use crate::tasks::validate_dag_at;
@@ -163,45 +165,33 @@ fn has_binary(bin: &str) -> bool {
 fn is_source_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|ext| ext.to_str()),
-        Some(
-            "rs" | "ts"
-                | "tsx"
-                | "js"
-                | "jsx"
-                | "json"
-                | "css"
-                | "scss"
-                | "html"
-                | "vue"
-                | "svelte"
-        )
+        Some("rs" | "ts" | "tsx" | "js" | "jsx" | "css" | "scss" | "html" | "vue" | "svelte")
     )
 }
 
-fn check_source_file_sizes(root: &Path) -> Result<()> {
-    let output = Command::new("git")
-        .args(["status", "--porcelain=v1", "-z", "--", "apps", "packages"])
-        .current_dir(root)
-        .output()
-        .context("Checking changed apps/packages files")?;
-    if !output.status.success() {
-        bail!("git status failed");
-    }
-    for entry in output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|v| !v.is_empty())
-    {
-        let entry = String::from_utf8_lossy(entry);
-        if entry.len() < 4 {
+fn is_excluded_size_guard_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        matches!(
+            component,
+            Component::Normal(name)
+                if matches!(
+                    name.to_str(),
+                    Some("generated" | "pkg" | "dist" | "node_modules" | "fixtures")
+                )
+        )
+    })
+}
+
+fn check_source_file_sizes_for_entries(
+    root: &Path,
+    entries: &[(&str, PathBuf)],
+) -> Result<Vec<String>> {
+    let mut warnings = Vec::new();
+    for (status, path) in entries {
+        if !is_source_file(path) || is_excluded_size_guard_path(path) {
             continue;
         }
-        let status = &entry[..2];
-        let path = PathBuf::from(&entry[3..]);
-        if !is_source_file(&path) {
-            continue;
-        }
-        let full_path = root.join(&path);
+        let full_path = root.join(path);
         let Ok(text) = fs::read_to_string(&full_path) else {
             continue;
         };
@@ -214,12 +204,43 @@ fn check_source_file_sizes(root: &Path) -> Result<()> {
                 loc
             );
         } else if loc > 450 {
-            eprintln!(
-                "  WARNING: {} is {} LOC (>450); consider splitting this source file.",
+            warnings.push(format!(
+                "{} is {} LOC (>450); consider splitting this source file.",
                 path.display(),
                 loc
-            );
+            ));
         }
+    }
+    Ok(warnings)
+}
+
+fn check_source_file_sizes(root: &Path) -> Result<()> {
+    let output = Command::new("git")
+        .args(["status", "--porcelain=v1", "-z", "--", "apps", "packages"])
+        .current_dir(root)
+        .output()
+        .context("Checking changed apps/packages files")?;
+    if !output.status.success() {
+        bail!("git status failed");
+    }
+    let mut parsed: Vec<(String, PathBuf)> = Vec::new();
+    for entry in output
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|v| !v.is_empty())
+    {
+        let entry = String::from_utf8_lossy(entry);
+        if entry.len() < 4 {
+            continue;
+        }
+        parsed.push((entry[..2].to_owned(), PathBuf::from(&entry[3..])));
+    }
+    let refs: Vec<(&str, PathBuf)> = parsed
+        .iter()
+        .map(|(status, path)| (status.as_str(), path.clone()))
+        .collect();
+    for warning in check_source_file_sizes_for_entries(root, &refs)? {
+        eprintln!("  WARNING: {warning}");
     }
     Ok(())
 }
@@ -232,39 +253,40 @@ fn run_fast(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn snapshot_directory(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut snapshot = BTreeMap::new();
+    if !dir.exists() {
+        return Ok(snapshot);
+    }
+    for entry in WalkDir::new(dir) {
+        let entry = entry.with_context(|| format!("Walking {}", dir.display()))?;
+        if entry.file_type().is_file() {
+            let rel = entry
+                .path()
+                .strip_prefix(dir)
+                .unwrap_or_else(|_| entry.path())
+                .to_path_buf();
+            let bytes = fs::read(entry.path())
+                .with_context(|| format!("Reading {}", entry.path().display()))?;
+            snapshot.insert(rel, bytes);
+        }
+    }
+    Ok(snapshot)
+}
+
 fn verify_generated_contracts(root: &Path) -> Result<()> {
     println!("==> [strict] Verifying packages/contracts/generated is up-to-date");
+    let generated_dir = root.join("packages/contracts/generated");
+    let before = snapshot_directory(&generated_dir)?;
     let code = crate::export_contracts::run().context("Exporting generated contracts")?;
     if code != 0 {
         bail!("Contract export failed with exit code {code}");
     }
-    let diff = Command::new("git")
-        .args([
-            "diff",
-            "--quiet",
-            "HEAD",
-            "--",
-            "packages/contracts/generated",
-        ])
-        .current_dir(root)
-        .status()
-        .context("Checking generated contract drift")?;
-    if !diff.success() {
-        bail!("packages/contracts/generated is out of date");
-    }
-    let untracked = Command::new("git")
-        .args([
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--",
-            "packages/contracts/generated",
-        ])
-        .current_dir(root)
-        .output()
-        .context("Checking untracked generated contracts")?;
-    if !untracked.stdout.is_empty() {
-        bail!("packages/contracts/generated contains untracked output");
+    let after = snapshot_directory(&generated_dir)?;
+    if before != after {
+        bail!(
+            "packages/contracts/generated is out of date; run `cargo run -p paincave-cli -- export-contracts`"
+        );
     }
     println!("    Generated contracts are up-to-date.");
     Ok(())
@@ -411,6 +433,9 @@ mod tests {
     #[test]
     fn scanner_catches_forbidden_paths_home_paths_and_tokens() {
         let dir = tempdir().unwrap_or_else(|_| unreachable!());
+        fs::create_dir_all(dir.path().join("src")).unwrap_or_else(|_| unreachable!());
+        fs::write(dir.path().join("src/main.rs"), "fn main() {}\n")
+            .unwrap_or_else(|_| unreachable!());
         fs::write(
             dir.path().join("bad.txt"),
             concat!(
@@ -421,8 +446,50 @@ mod tests {
             ),
         )
         .unwrap_or_else(|_| unreachable!());
-        let paths = vec!["bad.txt".to_owned(), ".dev.vars".to_owned()];
+        let paths = vec![
+            "src/main.rs".to_owned(),
+            "bad.txt".to_owned(),
+            ".dev.vars".to_owned(),
+        ];
         let violations = scan_tracked_files(dir.path(), &paths).unwrap_or_else(|_| unreachable!());
         assert_eq!(violations.len(), 3);
+    }
+
+    #[test]
+    fn file_size_guard_warns_above_450_and_blocks_new_files_above_800() {
+        let dir = tempdir().unwrap_or_else(|_| unreachable!());
+        let mk_lines = |count: usize| "const x = 1;\n".repeat(count);
+
+        let warn_rel = PathBuf::from("apps/web/src/warn.ts");
+        let block_rel = PathBuf::from("apps/web/src/too_big.ts");
+        let mod_rel = PathBuf::from("apps/web/src/existing.ts");
+        let json_rel = PathBuf::from("apps/web/src/locales/fr-CA.json");
+        let gen_rel = PathBuf::from("packages/contracts/generated/types/Big.ts");
+
+        for rel in [&warn_rel, &block_rel, &mod_rel, &json_rel, &gen_rel] {
+            if let Some(parent) = dir.path().join(rel).parent() {
+                fs::create_dir_all(parent).unwrap_or_else(|_| unreachable!());
+            }
+        }
+        fs::write(dir.path().join(&warn_rel), mk_lines(460)).unwrap_or_else(|_| unreachable!());
+        fs::write(dir.path().join(&block_rel), mk_lines(810)).unwrap_or_else(|_| unreachable!());
+        fs::write(dir.path().join(&mod_rel), mk_lines(900)).unwrap_or_else(|_| unreachable!());
+        fs::write(dir.path().join(&json_rel), mk_lines(900)).unwrap_or_else(|_| unreachable!());
+        fs::write(dir.path().join(&gen_rel), mk_lines(900)).unwrap_or_else(|_| unreachable!());
+
+        let warnings = check_source_file_sizes_for_entries(
+            dir.path(),
+            &[
+                ("??", warn_rel),
+                (" M", mod_rel),
+                ("??", json_rel),
+                ("??", gen_rel),
+            ],
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(warnings.len(), 2);
+
+        let blocked = check_source_file_sizes_for_entries(dir.path(), &[("??", block_rel)]);
+        assert!(blocked.is_err());
     }
 }

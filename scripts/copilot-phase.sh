@@ -222,9 +222,9 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   AGENT_RC=${PIPESTATUS[0]}
   set -e
 
-  if [[ "$AGENT_RC" -ne 0 ]] && grep -Eiq 'Execution failed: Model .* is not available|reasoning.?effort|is not supported|Not authenticated|Please login' "$RUN_LOG"; then
-    echo "==> FATAL: Copilot CLI configuration/model/auth error (leaving $TASK_ID unblocked)." >&2
-    echo "    Try: ./scripts/copilot-phase.sh $PHASE --model auto   (or adjust --reasoning-effort)" >&2
+  if [[ "$AGENT_RC" -ne 0 ]] && grep -Eiq 'Execution failed: Model .* is not available|reasoning.?effort|is not supported|Not authenticated|Please login|quota|rate.?limit|out of credits|insufficient.*credit|limit exceeded|token limit' "$RUN_LOG"; then
+    echo "==> FATAL: Copilot CLI model/auth/quota error (leaving $TASK_ID unblocked)." >&2
+    echo "    Try: ./scripts/copilot-phase.sh $PHASE --model auto   (or hand off to orchestrator)" >&2
     exit 6
   fi
 

@@ -10,6 +10,7 @@
   "scripts": {
     "build": "RUSTFLAGS='-C target-feature=-bulk-memory' wasm-pack build ../../crates/paincave-core-wasm --target bundler --release --out-dir ../../packages/core-wasm/pkg",
     "test": "npm run build && vitest run",
+    "test:unit": "vitest run",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
