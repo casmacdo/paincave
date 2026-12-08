@@ -863,11 +863,13 @@
       "milestone": "R1",
       "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
       "title": "Scaffold apps/web (Vite + React + TS + Tailwind), Auth, i18n fr-CA/en, Router, SW, auto-update",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R0-03"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run build",
+      "notes": "Scaffolded apps/web with Vite, React 19, strict TypeScript, Tailwind v4, TanStack Query, i18next fr-CA/en, typed API helpers, auth and preserved trainer routes, navigation SW, and idle auto-update; typecheck, 15 Vitest tests, build, task verify, and repository verify pass",
+      "updated_at": "2026-12-08T15:41:47.794Z",
       "acceptance_criteria": [
         "Vite + React 19 + strict TS + Tailwind v4 + TanStack Query + i18next (fr-CA default, en secondary, zero missing keys test)",
         "Typed API client consumes packages/contracts; localTodayIso uses local Date; sanitizeReturnTo rejects // and /\\",

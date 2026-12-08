@@ -1,0 +1,74 @@
+{
+  "app": {
+    "name": "PainCave"
+  },
+  "common": {
+    "back": "Retour",
+    "cancel": "Annuler",
+    "loading": "Chargement...",
+    "save": "Enregistrer",
+    "language": "Langue",
+    "not_available": "Indisponible",
+    "refresh": "Actualiser"
+  },
+  "nav": {
+    "overview": "Vue d'ensemble",
+    "workouts": "Séances",
+    "calendar": "Calendrier",
+    "trends": "Tendances",
+    "measurements": "Mesures",
+    "settings": "Réglages",
+    "trainer": "Entraîneur"
+  },
+  "auth": {
+    "sign_in": "Connexion",
+    "owner_setup": "Configurer PainCave",
+    "subtitle_signin": "Accédez à vos séances et à votre entraîneur.",
+    "subtitle_owner": "Créez la première connexion locale ou Google.",
+    "google": "Continuer avec Google",
+    "continue_local": "Continuer avec l'aperçu local",
+    "local_preview_hint": "Aperçu local actif",
+    "not_configured": "L'authentification n'est pas configurée.",
+    "google_unavailable": "La connexion Google n'est pas disponible.",
+    "please_wait": "Veuillez patienter...",
+    "error": "Impossible de terminer la connexion.",
+    "sign_out": "Se déconnecter"
+  },
+  "pages": {
+    "overview": {
+      "title": "Vue d'ensemble",
+      "subtitle": "Votre prochaine destination d'entraînement."
+    },
+    "workouts": {
+      "title": "Séances",
+      "subtitle": "Votre bibliothèque d'entraînements."
+    },
+    "calendar": {
+      "title": "Calendrier",
+      "subtitle": "Planifiez vos prochaines séances."
+    },
+    "trends": {
+      "title": "Tendances",
+      "subtitle": "Suivez l'évolution de votre charge."
+    },
+    "measurements": {
+      "title": "Mesures",
+      "subtitle": "Consultez vos données physiologiques."
+    },
+    "settings": {
+      "title": "Réglages",
+      "subtitle": "Configurez votre profil et vos intégrations."
+    }
+  },
+  "trainer": {
+    "title": "Entraîneur",
+    "subtitle": "Espace de travail d'entraînement.",
+    "ride": "Séance",
+    "routes": "Parcours",
+    "bridge": "Pont"
+  },
+  "errors": {
+    "session": "Impossible de vérifier la session.",
+    "offline": "Vous êtes actuellement hors ligne."
+  }
+}

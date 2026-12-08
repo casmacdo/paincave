@@ -112,3 +112,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 06:00 UTC — R0-03 (`in_progress` -> `done`)
 - Added verify-fast, 450/800 LOC source guards, and strict generated-contract drift verification; verify-task and strict verify pass
+
+## 2026-12-08 15:41 UTC — R1-01 (`in_progress` -> `done`)
+- Scaffolded apps/web with Vite, React 19, strict TypeScript, Tailwind v4, TanStack Query, i18next fr-CA/en, typed API helpers, auth and preserved trainer routes, navigation SW, and idle auto-update; typecheck, 15 Vitest tests, build, task verify, and repository verify pass

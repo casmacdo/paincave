@@ -1,0 +1,74 @@
+{
+  "app": {
+    "name": "PainCave"
+  },
+  "common": {
+    "back": "Back",
+    "cancel": "Cancel",
+    "loading": "Loading...",
+    "save": "Save",
+    "language": "Language",
+    "not_available": "Unavailable",
+    "refresh": "Refresh"
+  },
+  "nav": {
+    "overview": "Overview",
+    "workouts": "Workouts",
+    "calendar": "Calendar",
+    "trends": "Trends",
+    "measurements": "Measurements",
+    "settings": "Settings",
+    "trainer": "Trainer"
+  },
+  "auth": {
+    "sign_in": "Sign in",
+    "owner_setup": "Set up PainCave",
+    "subtitle_signin": "Access your sessions and trainer.",
+    "subtitle_owner": "Create the first local or Google sign-in.",
+    "google": "Continue with Google",
+    "continue_local": "Continue with local preview",
+    "local_preview_hint": "Local preview is active",
+    "not_configured": "Authentication is not configured.",
+    "google_unavailable": "Google sign-in is unavailable.",
+    "please_wait": "Please wait...",
+    "error": "Sign-in could not be completed.",
+    "sign_out": "Sign out"
+  },
+  "pages": {
+    "overview": {
+      "title": "Overview",
+      "subtitle": "Your next training destination."
+    },
+    "workouts": {
+      "title": "Workouts",
+      "subtitle": "Your training library."
+    },
+    "calendar": {
+      "title": "Calendar",
+      "subtitle": "Plan your next sessions."
+    },
+    "trends": {
+      "title": "Trends",
+      "subtitle": "Monitor your training load."
+    },
+    "measurements": {
+      "title": "Measurements",
+      "subtitle": "Review your physiological data."
+    },
+    "settings": {
+      "title": "Settings",
+      "subtitle": "Configure your profile and integrations."
+    }
+  },
+  "trainer": {
+    "title": "Trainer",
+    "subtitle": "Training workspace.",
+    "ride": "Ride",
+    "routes": "Routes",
+    "bridge": "Bridge"
+  },
+  "errors": {
+    "session": "The session could not be verified.",
+    "offline": "You are currently offline."
+  }
+}

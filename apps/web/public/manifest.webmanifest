@@ -1,0 +1,11 @@
+{
+  "name": "PainCave",
+  "short_name": "PainCave",
+  "description": "Entraînement cycliste et suivi physiologique",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f0e8",
+  "theme_color": "#55705a",
+  "lang": "fr-CA"
+}
