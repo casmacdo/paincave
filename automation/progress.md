@@ -133,3 +133,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 18:22 UTC — R2-01 (`in_progress` -> `done`)
 - Scaffolded apps/worker with Hono, generated Wrangler types, native-D1 Better Auth, security headers, device tokens, CSRF, and workerd tests; typecheck, 7 workerd tests, task verify, and repository verify pass
+
+## 2026-12-08 18:47 UTC — R2-02 (`in_progress` -> `done`)
+- Implemented isolated UserVaultDO SQLite migrations and typed domain RPC, AES-GCM v2 provider credentials, exportAll/deleteAll, and workerd isolation tests; typecheck and 11 tests pass

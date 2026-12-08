@@ -1038,11 +1038,13 @@
       "milestone": "R2",
       "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
       "title": "Implement UserVaultDO per-user SQLite schema, RPC, and strict isolation tests",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R2-01"
       ],
       "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "notes": "Implemented isolated UserVaultDO SQLite migrations and typed domain RPC, AES-GCM v2 provider credentials, exportAll/deleteAll, and workerd isolation tests; typecheck and 11 tests pass",
+      "updated_at": "2026-12-08T18:47:23.599Z",
       "acceptance_criteria": [
         "Each user gets an isolated SQLite DB via env.USER_VAULT.idFromName(userId) with idempotent migrations",
         "Provider credentials encrypted with AES-GCM v2 AAD; exportAll() and deleteAll() supported",
