@@ -17,6 +17,14 @@ import {
 import { handleLocalPreview } from "./lib/local-preview";
 import { securityJson, withSecurityHeaders } from "./lib/security";
 import type { WorkerEnv } from "./lib/types";
+import { registerAthleteRoutes } from "./routes/athlete";
+import { registerCalendarRoutes } from "./routes/calendar";
+import { registerFitnessRoutes } from "./routes/fitness";
+import { registerImportRoutes } from "./routes/import";
+import { registerRideRoutes } from "./routes/rides";
+import { registerRouteRoutes } from "./routes/routes";
+import { registerWorkoutRoutes } from "./routes/workouts";
+import { installAppErrorHandler } from "./services/errors";
 
 export { UserVaultDO } from "./do/userVault";
 
@@ -26,6 +34,7 @@ function clearCookieHeader(name: string, secure: boolean): string {
 
 export function createApp(env: WorkerEnv) {
   const app = new Hono<{ Bindings: WorkerEnv }>();
+  installAppErrorHandler(app);
 
   app.get("/api/auth/me", async (context) => {
     if (!resolveAuthSecret(env)) {
@@ -172,6 +181,14 @@ export function createApp(env: WorkerEnv) {
   app.delete("/api/auth/device-tokens/:tokenHash", (context) =>
     deleteDeviceToken(env, context.req.raw, context.req.param("tokenHash")),
   );
+
+  registerAthleteRoutes(app, env);
+  registerWorkoutRoutes(app, env);
+  registerCalendarRoutes(app, env);
+  registerRideRoutes(app, env);
+  registerFitnessRoutes(app, env);
+  registerRouteRoutes(app, env);
+  registerImportRoutes(app, env);
 
   app.all("/api/auth/*", async (context) => {
     if (!resolveAuthSecret(env)) {

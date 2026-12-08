@@ -136,3 +136,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 18:47 UTC — R2-02 (`in_progress` -> `done`)
 - Implemented isolated UserVaultDO SQLite migrations and typed domain RPC, AES-GCM v2 provider credentials, exportAll/deleteAll, and workerd isolation tests; typecheck and 11 tests pass
+
+## 2026-12-08 19:05 UTC — R2-03 (`in_progress` -> `done`)
+- Implemented Hono REST parity for athlete, workouts, calendar, rides, fitness, routes, and import; native R2 uploads, null PATCH semantics, route trim versioning, exact PMC, and sanitized Set-Cookie errors; task and repository verification pass

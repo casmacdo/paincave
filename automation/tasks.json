@@ -1061,11 +1061,13 @@
       "milestone": "R2",
       "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
       "title": "Implement core REST API parity on Hono backed by UserVaultDO and R2",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R2-02"
       ],
       "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "notes": "Implemented Hono REST parity for athlete, workouts, calendar, rides, fitness, routes, and import; native R2 uploads, null PATCH semantics, route trim versioning, exact PMC, and sanitized Set-Cookie errors; task and repository verification pass",
+      "updated_at": "2026-12-08T19:05:54.263Z",
       "acceptance_criteria": [
         "Full REST parity for athlete, workouts, calendar, rides, fitness, routes, and import using packages/contracts schemas",
         "Native request.formData() upload streaming to R2, null RPE/Feel patch, versioned R2 route trim, and exact 7-day ramp_rate_7d",
