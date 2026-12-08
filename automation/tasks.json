@@ -936,11 +936,13 @@
       "milestone": "R1",
       "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
       "title": "Implement Calendar week grid, drag-and-drop swap, and Overview dashboard",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R1-03"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "notes": "Implemented localized Calendar week grid/Dock, native move/copy/two-step swap with refresh on partial failures, and the localized Overview readiness/PMC/recent/Coming Up dashboard.",
+      "updated_at": "2026-12-08T16:27:19.699Z",
       "acceptance_criteria": [
         "Calendar Dock shows Load on Trainer only for cycling workouts and uses local-timezone today",
         "Drag/drop move, copy, and two-step swap refresh cleanly on partial errors",

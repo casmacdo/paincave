@@ -121,3 +121,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 16:13 UTC — R1-03 (`in_progress` -> `done`)
 - Implemented localized workout library, focus-safe interval editor, ZWO/ERG/MRC import, FIT/ZWO/ERG/MRC export, and optimistic duplicate/archive flows with Vitest coverage; task and repository verification pass
+
+## 2026-12-08 16:27 UTC — R1-04 (`in_progress` -> `done`)
+- Implemented localized Calendar week grid/Dock, native move/copy/two-step swap with refresh on partial failures, and the localized Overview readiness/PMC/recent/Coming Up dashboard.

@@ -9,7 +9,9 @@
     "save": "Save",
     "language": "Language",
     "not_available": "Unavailable",
-    "refresh": "Refresh"
+    "refresh": "Refresh",
+    "bpm": "bpm",
+    "hours": "h"
   },
   "nav": {
     "overview": "Overview",
@@ -244,6 +246,74 @@
       "minutes": "min",
       "sport": "Sport",
       "category": "Category"
+    }
+  },
+  "calendar": {
+    "navigation": {
+      "previous": "Previous week",
+      "today": "Today",
+      "next": "Next week",
+      "range": "{{start}} to {{end}}"
+    },
+    "dock": {
+      "title": "Calendar dock",
+      "no_workouts": "No workouts available",
+      "load_trainer": "Load on Trainer"
+    },
+    "day": {
+      "empty": "No sessions",
+      "session": "Session"
+    },
+    "actions": {
+      "move": "Move",
+      "copy": "Copy",
+      "swap": "Swap",
+      "delete": "Delete"
+    },
+    "status": {
+      "scheduled": "Session scheduled.",
+      "moved": "Session moved.",
+      "copied": "Session copied.",
+      "swapped": "Sessions swapped.",
+      "deleted": "Session deleted.",
+      "load_failed": "The calendar could not be loaded.",
+      "workouts_failed": "The workouts could not be loaded.",
+      "update_failed": "The calendar could not be updated.",
+      "refresh_failed": "The calendar could not be refreshed."
+    }
+  },
+  "overview": {
+    "readiness": {
+      "title": "Readiness",
+      "hrv": "HRV RMSSD",
+      "resting_hr": "Resting HR",
+      "sleep": "Sleep",
+      "body_battery": "Body Battery"
+    },
+    "pmc": {
+      "title": "Training load",
+      "ctl": "CTL",
+      "atl": "ATL",
+      "tsb": "TSB",
+      "ramp": "7-day ramp"
+    },
+    "thresholds": {
+      "title": "Thresholds",
+      "ftp": "FTP",
+      "lthr": "LTHR"
+    },
+    "recent": {
+      "title": "Recent activities",
+      "empty": "No recent activities.",
+      "activity": "Activity"
+    },
+    "coming_up": {
+      "title": "Coming up",
+      "empty": "No upcoming sessions.",
+      "session": "Session"
+    },
+    "units": {
+      "kilometers": "km"
     }
   },
   "trainer": {
