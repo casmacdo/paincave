@@ -151,3 +151,9 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 21:21 UTC — R3-01 (`in_progress` -> `done`)
 - Added smooth great-circle route bearing_deg, 250ms route-position WS frames, and regenerated contracts; task and repository verification pass
+
+## 2026-12-08 21:43 UTC — R3-02 (`in_progress` -> `blocked`)
+- Implementation complete and task gate passes; ./scripts/verify.sh is blocked by pre-existing apps/worker/vitest.config.ts: minWorkers is unsupported by the installed Vitest InlineConfig. Remove or align that option before retry
+
+## 2026-12-08 21:45 UTC — R3-02 (`blocked` -> `done`)
+- Implemented RouteImageryManifest and Mapillary/Panoramax imagery indexer; removed deprecated minWorkers from apps/worker/vitest.config.ts

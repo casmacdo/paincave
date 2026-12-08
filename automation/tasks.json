@@ -1189,11 +1189,13 @@
       "milestone": "R3",
       "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
       "title": "Implement $0 Route Street-Imagery Indexer (Mapillary/Panoramax STAC) and R2 manifest cache",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R3-01"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "notes": "Implemented RouteImageryManifest and Mapillary/Panoramax imagery indexer; removed deprecated minWorkers from apps/worker/vitest.config.ts",
+      "updated_at": "2026-12-08T21:45:27.968Z",
       "acceptance_criteria": [
         "Queries Mapillary and/or Panoramax STAC along route waypoints at ~20m spacing matching bearing within +-45 deg",
         "Stores compact RouteImageryManifest in R2 with coverage_pct badge in fr-CA and en",

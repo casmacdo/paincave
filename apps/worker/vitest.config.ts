@@ -26,7 +26,6 @@ export default defineConfig({
     isolate: true,
     fileParallelism: false,
     maxWorkers: 1,
-    minWorkers: 1,
     setupFiles: ["./test/setup.ts"],
   },
 });

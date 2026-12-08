@@ -8,6 +8,8 @@
     "skipLibCheck": false
   },
   "include": [
+    "*.ts",
+    "src/**/*.ts",
     "generated/**/*.ts"
   ]
 }

@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RouteImageryManifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "provider",
+    "coverage_pct",
+    "frames"
+  ],
+  "properties": {
+    "provider": {
+      "type": "string",
+      "enum": [
+        "mapillary",
+        "panoramax",
+        "mixed",
+        "none"
+      ]
+    },
+    "coverage_pct": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 100
+    },
+    "frames": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "distance_m",
+          "image_id",
+          "thumb_url",
+          "image_url",
+          "compass_deg",
+          "is_pano"
+        ],
+        "properties": {
+          "distance_m": {
+            "type": "number",
+            "minimum": 0
+          },
+          "image_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "thumb_url": {
+            "type": "string",
+            "minLength": 1
+          },
+          "image_url": {
+            "type": "string",
+            "minLength": 1
+          },
+          "compass_deg": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 360
+          },
+          "is_pano": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}
