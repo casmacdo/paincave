@@ -4,7 +4,6 @@ members = [
   "crates/paincave-core-wasm",
   "crates/trainer-bridge",
   "crates/paincave-worker",
-  "crates/paincave-web",
   "crates/paincave-cli",
 ]
 resolver = "2"

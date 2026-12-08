@@ -68,17 +68,16 @@ jobs:
 
       - name: Install Rust WASM & Wrangler tools
         run: |
+          npm ci
           npm install -g wrangler@4
-          cargo install --locked worker-build trunk
+          cargo install --locked worker-build
 
       - name: Verify
         run: ./scripts/verify.sh --strict
 
       - name: Build web frontend
-        working-directory: crates/paincave-web
-        run: |
-          trunk build --release
-          cp public/_headers dist/_headers
+        working-directory: apps/web
+        run: npm run build
 
       - name: Prepare production Worker config
         env:

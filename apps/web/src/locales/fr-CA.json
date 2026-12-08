@@ -249,6 +249,142 @@
       "category": "Catégorie"
     }
   },
+  "routes": {
+    "title": "Parcours",
+    "subtitle": "Importez, visualisez et ajustez vos parcours.",
+    "upload": "Importer un GPX",
+    "copy_suffix": "copie",
+    "default": "Par défaut",
+    "set_default": "Définir par défaut",
+    "duplicate": "Dupliquer",
+    "delete": "Supprimer",
+    "trim_start": "Début",
+    "trim_end": "Fin",
+    "preview": "Aperçu du parcours",
+    "preview_fallback": "Aperçu hors ligne simplifié",
+    "preview_unavailable": "Aucun aperçu disponible.",
+    "select_route": "Sélectionnez un parcours.",
+    "no_routes": "Aucun parcours enregistré.",
+    "km": "km",
+    "status": {
+      "trimmed": "Parcours ajusté.",
+      "imported": "Parcours importé.",
+      "duplicated": "Parcours dupliqué.",
+      "default_set": "Parcours par défaut défini.",
+      "deleted": "Parcours supprimé."
+    },
+    "errors": {
+      "unsupported_file": "Choisissez un fichier GPX.",
+      "import_failed": "Impossible d'importer le parcours.",
+      "load_failed": "Impossible de charger les parcours.",
+      "detail_failed": "Impossible de charger le parcours.",
+      "save_failed": "Impossible d'ajuster le parcours.",
+      "operation_failed": "Impossible de terminer cette opération."
+    }
+  },
+  "settings": {
+    "profile": {
+      "title": "Profil",
+      "display_name": "Nom affiché",
+      "timezone": "Fuseau horaire",
+      "units": "Unités",
+      "metric": "Métrique",
+      "imperial": "Impérial",
+      "primary_sports": "Sports principaux",
+      "saved": "Profil enregistré.",
+      "load_failed": "Impossible de charger le profil.",
+      "save_failed": "Impossible d'enregistrer le profil."
+    },
+    "thresholds": {
+      "title": "Seuils",
+      "effective_from": "Effet à partir du",
+      "ftp": "FTP (W)",
+      "lthr": "FC seuil (bpm)",
+      "pace": "Allure seuil (s/km)",
+      "weight": "Poids (kg)",
+      "notes": "Notes",
+      "add": "Ajouter un seuil",
+      "delete": "Supprimer",
+      "saved": "Seuil enregistré.",
+      "deleted": "Seuil supprimé.",
+      "load_failed": "Impossible de charger les seuils.",
+      "save_failed": "Impossible d'enregistrer les seuils."
+    },
+    "blocks": {
+      "title": "Blocs d'entraînement",
+      "name": "Nom",
+      "sport": "Sport",
+      "goal_event": "Épreuve cible",
+      "phase": "Phase",
+      "start": "Début",
+      "end": "Fin",
+      "hours": "Heures par semaine",
+      "add": "Ajouter un bloc",
+      "activate": "Activer",
+      "deactivate": "Désactiver",
+      "mobility": "Mobilité",
+      "saved": "Bloc enregistré.",
+      "load_failed": "Impossible de charger les blocs.",
+      "save_failed": "Impossible d'enregistrer le bloc.",
+      "phases": {
+        "base": "Base",
+        "build": "Construction",
+        "peak": "Pic",
+        "taper": "Affûtage",
+        "recovery": "Récupération"
+      }
+    },
+    "integrations": {
+      "title": "Intégrations",
+      "connected": "Connecté",
+      "disconnected": "Déconnecté",
+      "api_key": "Clé API Garmin",
+      "connect": "Connecter",
+      "disconnect": "Déconnecter",
+      "sync": "Synchroniser Garmin",
+      "syncing": "Synchronisation...",
+      "sync_complete": "Synchronisation Garmin terminée.",
+      "sync_more": "Pagination Garmin en cours...",
+      "remaining": "Activités restantes",
+      "rate_limited": "Garmin limite les demandes. Nouvelle tentative automatique.",
+      "page_limit": "Limite de pages atteinte. Relancez la synchronisation.",
+      "load_failed": "Impossible de charger les intégrations.",
+      "sync_failed": "Impossible de synchroniser Garmin.",
+      "connect_failed": "Impossible de connecter l'intégration.",
+      "disconnect_failed": "Impossible de déconnecter l'intégration."
+    },
+    "tokens": {
+      "title": "Jetons",
+      "label": "Étiquette",
+      "create": "Créer",
+      "delete": "Supprimer",
+      "raw_token": "Jeton affiché une seule fois",
+      "created": "Jeton créé.",
+      "deleted": "Jeton supprimé.",
+      "load_failed": "Impossible de charger les jetons.",
+      "save_failed": "Impossible d'enregistrer le jeton."
+    },
+    "notes": {
+      "title": "Notes d'entraînement",
+      "sport": "Sport",
+      "content": "Contenu",
+      "add": "Ajouter",
+      "archive": "Archiver",
+      "saved": "Note enregistrée.",
+      "archived": "Note archivée.",
+      "load_failed": "Impossible de charger les notes.",
+      "save_failed": "Impossible d'enregistrer la note.",
+      "categories": {
+        "injury": "Blessure",
+        "preference": "Préférence",
+        "response": "Réponse",
+        "equipment": "Équipement",
+        "schedule": "Horaire",
+        "health": "Santé",
+        "general": "Général"
+      }
+    }
+  },
   "calendar": {
     "navigation": {
       "previous": "Semaine précédente",

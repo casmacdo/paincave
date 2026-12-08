@@ -985,13 +985,15 @@
       "milestone": "R1",
       "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
       "title": "Implement Routes, Settings, Playwright E2E suite, cutover to apps/web, and delete crates/paincave-web",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R1-02",
         "R1-04",
         "R1-05"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run test:e2e",
+      "notes": "Implemented Routes and independent Settings sections, Garmin pagination/backoff, Playwright smoke coverage, Vite assets cutover, and removed crates/paincave-web; typecheck, unit, E2E, task verify, and strict verify pass",
+      "updated_at": "2026-12-08T17:13:34.646Z",
       "acceptance_criteria": [
         "Routes trim sliders drag smoothly; Settings sections isolate refresh state; Garmin 429 + has_more pagination works",
         "Playwright E2E covers login/i18n, interval editor focus, route trim drag, calendar cycling gate, live ride + finish modal, and CSP headers",

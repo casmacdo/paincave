@@ -18,7 +18,14 @@ import {
 } from "react-router-dom";
 
 import { AuthScreen } from "./components/AuthScreen";
+import { AnalyticsPage } from "./features/analytics/AnalyticsPage";
+import { CalendarPage } from "./features/calendar/CalendarPage";
+import { MeasurementsPage } from "./features/measurements/MeasurementsPage";
+import { OverviewPage } from "./features/overview/OverviewPage";
 import { RidePage } from "./features/ride/RidePage";
+import { RoutesPage } from "./features/routes/RoutesPage";
+import { SettingsPage } from "./features/settings/SettingsPage";
+import { WorkoutsPage } from "./features/workouts/WorkoutsPage";
 import { useAutoUpdate } from "./hooks/useAutoUpdate";
 import { apiClient, type AuthState } from "./lib/api";
 import {
@@ -100,7 +107,7 @@ export function TrainerWorkspace() {
           </Link>
         ))}
       </nav>
-      {tab !== "ride" ? <TrainerTabPane tab={tab} /> : null}
+      {tab === "bridge" ? <TrainerTabPane tab={tab} /> : null}
       <Outlet />
     </main>
   );
@@ -143,19 +150,19 @@ function AppRoutes() {
   return (
     <Routes>
       <Route path="/" element={<Navigate to="/overview" replace />} />
-      <Route path="/overview" element={<DestinationPage pageKey="overview" />} />
-      <Route path="/workouts" element={<DestinationPage pageKey="workouts" />} />
-      <Route path="/calendar" element={<DestinationPage pageKey="calendar" />} />
-      <Route path="/trends" element={<DestinationPage pageKey="trends" />} />
+      <Route path="/overview" element={<OverviewPage />} />
+      <Route path="/workouts" element={<WorkoutsPage />} />
       <Route
-        path="/measurements"
-        element={<DestinationPage pageKey="measurements" />}
+        path="/calendar"
+        element={<CalendarPage onLoadTrainer={() => navigate("/trainer/ride")} />}
       />
-      <Route path="/settings" element={<DestinationPage pageKey="settings" />} />
+      <Route path="/trends" element={<AnalyticsPage />} />
+      <Route path="/measurements" element={<MeasurementsPage />} />
+      <Route path="/settings" element={<SettingsPage />} />
       <Route path="/trainer" element={<TrainerWorkspace />}>
         <Route index element={<Navigate to="ride" replace />} />
         <Route path="ride" element={<RidePage authenticated />} />
-        <Route path="routes" element={null} />
+        <Route path="routes" element={<RoutesPage />} />
         <Route path="bridge" element={null} />
       </Route>
       <Route path="*" element={<Navigate to="/overview" replace />} />

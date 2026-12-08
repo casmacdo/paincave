@@ -109,10 +109,7 @@ pub fn augmented_wasm_tool_path() -> OsString {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
         let home_dir = PathBuf::from(home);
-        for cache_parent in [
-            home_dir.join(".cache/trunk"),
-            home_dir.join(".cache/worker-build"),
-        ] {
+        for cache_parent in [home_dir.join(".cache/worker-build")] {
             if let Ok(entries) = fs::read_dir(cache_parent) {
                 for entry in entries.flatten() {
                     let p = entry.path();
@@ -358,7 +355,7 @@ pub fn run(strict: bool) -> Result<()> {
         verify_generated_contracts(&root)?;
     }
 
-    println!("==> [6/6] Checking WASM crates (paincave-worker & paincave-web)");
+    println!("==> [6/6] Checking Worker WASM and Vite assets");
     run_cmd(
         &root,
         "cargo",
@@ -374,51 +371,34 @@ pub fn run(strict: bool) -> Result<()> {
         ],
         None,
     )?;
-    run_cmd(
-        &root,
-        "cargo",
-        &[
-            "clippy",
-            "-p",
-            "paincave-web",
-            "--target",
-            "wasm32-unknown-unknown",
-            "--",
-            "-D",
-            "warnings",
-        ],
-        None,
-    )?;
 
     let tool_path = augmented_wasm_tool_path();
-    let have_builders = has_binary("worker-build") && has_binary("trunk");
-    if strict && !have_builders {
-        bail!("Both worker-build and trunk are required in --strict mode");
+    let have_worker_builder = has_binary("worker-build");
+    let have_npm = has_binary("npm");
+    if strict && !have_worker_builder {
+        bail!("worker-build is required in --strict mode");
     }
-    if strict || have_builders {
-        println!("    Building release bundles (trunk + worker-build)...");
-        let trunk_cache_populated = std::env::var_os("HOME")
-            .map(|h| PathBuf::from(h).join(".cache/trunk"))
-            .and_then(|dir| fs::read_dir(dir).ok())
-            .is_some_and(|mut entries| entries.next().is_some());
-        let trunk_args =
-            if root.join("crates/paincave-web/Cargo.toml").exists() && trunk_cache_populated {
-                vec!["build", "--release", "--offline"]
-            } else {
-                vec!["build", "--release"]
-            };
-        run_cmd(
-            &root.join("crates/paincave-web"),
-            "trunk",
-            &trunk_args,
-            Some(&tool_path),
-        )?;
-        run_cmd(
-            &root.join("crates/paincave-worker"),
-            "worker-build",
-            &["--release"],
-            Some(&tool_path),
-        )?;
+    if strict && !have_npm {
+        bail!("npm is required in --strict mode");
+    }
+    if strict || have_npm || have_worker_builder {
+        println!("    Building Vite assets and Worker WASM...");
+        if have_npm {
+            run_cmd(
+                &root,
+                "npm",
+                &["--workspace", "apps/web", "run", "build"],
+                None,
+            )?;
+        }
+        if have_worker_builder {
+            run_cmd(
+                &root.join("crates/paincave-worker"),
+                "worker-build",
+                &["--release"],
+                Some(&tool_path),
+            )?;
+        }
     }
 
     println!("==> PainCave verification gate PASSED");

@@ -249,6 +249,142 @@
       "category": "Category"
     }
   },
+  "routes": {
+    "title": "Routes",
+    "subtitle": "Import, preview, and trim your routes.",
+    "upload": "Import GPX",
+    "copy_suffix": "copy",
+    "default": "Default",
+    "set_default": "Set default",
+    "duplicate": "Duplicate",
+    "delete": "Delete",
+    "trim_start": "Start",
+    "trim_end": "End",
+    "preview": "Route preview",
+    "preview_fallback": "Offline simplified preview",
+    "preview_unavailable": "No preview available.",
+    "select_route": "Select a route.",
+    "no_routes": "No saved routes.",
+    "km": "km",
+    "status": {
+      "trimmed": "Route trimmed.",
+      "imported": "Route imported.",
+      "duplicated": "Route duplicated.",
+      "default_set": "Default route set.",
+      "deleted": "Route deleted."
+    },
+    "errors": {
+      "unsupported_file": "Choose a GPX file.",
+      "import_failed": "The route could not be imported.",
+      "load_failed": "The routes could not be loaded.",
+      "detail_failed": "The route could not be loaded.",
+      "save_failed": "The route could not be trimmed.",
+      "operation_failed": "The operation could not be completed."
+    }
+  },
+  "settings": {
+    "profile": {
+      "title": "Profile",
+      "display_name": "Display name",
+      "timezone": "Time zone",
+      "units": "Units",
+      "metric": "Metric",
+      "imperial": "Imperial",
+      "primary_sports": "Primary sports",
+      "saved": "Profile saved.",
+      "load_failed": "The profile could not be loaded.",
+      "save_failed": "The profile could not be saved."
+    },
+    "thresholds": {
+      "title": "Thresholds",
+      "effective_from": "Effective from",
+      "ftp": "FTP (W)",
+      "lthr": "LTHR (bpm)",
+      "pace": "Threshold pace (s/km)",
+      "weight": "Weight (kg)",
+      "notes": "Notes",
+      "add": "Add threshold",
+      "delete": "Delete",
+      "saved": "Threshold saved.",
+      "deleted": "Threshold deleted.",
+      "load_failed": "Thresholds could not be loaded.",
+      "save_failed": "The threshold could not be saved."
+    },
+    "blocks": {
+      "title": "Training blocks",
+      "name": "Name",
+      "sport": "Sport",
+      "goal_event": "Goal event",
+      "phase": "Phase",
+      "start": "Start",
+      "end": "End",
+      "hours": "Hours per week",
+      "add": "Add block",
+      "activate": "Activate",
+      "deactivate": "Deactivate",
+      "mobility": "Mobility",
+      "saved": "Training block saved.",
+      "load_failed": "Training blocks could not be loaded.",
+      "save_failed": "The training block could not be saved.",
+      "phases": {
+        "base": "Base",
+        "build": "Build",
+        "peak": "Peak",
+        "taper": "Taper",
+        "recovery": "Recovery"
+      }
+    },
+    "integrations": {
+      "title": "Integrations",
+      "connected": "Connected",
+      "disconnected": "Disconnected",
+      "api_key": "Garmin API key",
+      "connect": "Connect",
+      "disconnect": "Disconnect",
+      "sync": "Sync Garmin",
+      "syncing": "Syncing...",
+      "sync_complete": "Garmin sync complete.",
+      "sync_more": "Garmin sync pagination in progress...",
+      "remaining": "Remaining activities",
+      "rate_limited": "Garmin is rate limiting. Retrying automatically.",
+      "page_limit": "Page limit reached. Restart the sync.",
+      "load_failed": "Integrations could not be loaded.",
+      "sync_failed": "Garmin could not be synchronized.",
+      "connect_failed": "The integration could not be connected.",
+      "disconnect_failed": "The integration could not be disconnected."
+    },
+    "tokens": {
+      "title": "Tokens",
+      "label": "Label",
+      "create": "Create",
+      "delete": "Delete",
+      "raw_token": "Token shown once",
+      "created": "Token created.",
+      "deleted": "Token deleted.",
+      "load_failed": "Tokens could not be loaded.",
+      "save_failed": "The token could not be saved."
+    },
+    "notes": {
+      "title": "Training notes",
+      "sport": "Sport",
+      "content": "Content",
+      "add": "Add",
+      "archive": "Archive",
+      "saved": "Note saved.",
+      "archived": "Note archived.",
+      "load_failed": "Notes could not be loaded.",
+      "save_failed": "The note could not be saved.",
+      "categories": {
+        "injury": "Injury",
+        "preference": "Preference",
+        "response": "Response",
+        "equipment": "Equipment",
+        "schedule": "Schedule",
+        "health": "Health",
+        "general": "General"
+      }
+    }
+  },
   "calendar": {
     "navigation": {
       "previous": "Previous week",

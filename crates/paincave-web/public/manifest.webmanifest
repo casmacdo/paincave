@@ -1,9 +1,0 @@
-{
-  "name": "PainCave",
-  "short_name": "PainCave",
-  "description": "Plateforme personnelle de santé, d'entraînement multisports et de base d'entraînement",
-  "start_url": "/",
-  "display": "standalone",
-  "background_color": "#f4f0e8",
-  "theme_color": "#f4f0e8"
-}
