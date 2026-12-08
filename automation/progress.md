@@ -142,3 +142,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 19:52 UTC — R2-04 (`in_progress` -> `done`)
 - Implemented Garmin/Strava routes and clients, UserVaultDO alarm chunking, Polar H10 preservation, and 401 retry coverage; task and repository verification pass
+
+## 2026-12-08 20:27 UTC — R2-05 (`in_progress` -> `done`)
+- Implemented official Streamable HTTP MCP server with contract JSON Schemas, atomic DO SQLite schedule batch, D1 OAuth/PKCE/DCR/consent CSRF routes, and workerd MCP/OAuth tests

@@ -832,6 +832,180 @@ export class UserVaultDO extends DurableObject<Env> {
     return formatRow(row);
   }
 
+  async scheduleBatch(
+    input: object,
+  ): Promise<Record<string, unknown>> {
+    await this.ready();
+    const record = isRecord(input) ? input : {};
+    const sessions = Array.isArray(record.sessions) ? record.sessions : [];
+    const dryRun = readBoolean(record, ["dry_run", "dryRun"], false);
+    if (sessions.length < 1 || sessions.length > 50) {
+      throw new Error("sessions must contain 1..=50 entries");
+    }
+
+    const errors: Array<{ index: number; error: string }> = [];
+    const occupiedDates = new Set<string>();
+    const prepared: Array<{
+      index: number;
+      scheduledDate: string;
+      workoutId: string;
+      coachRationale: string;
+      replaceExisting: boolean;
+      predictedTss: number;
+    }> = [];
+
+    for (let index = 0; index < sessions.length; index += 1) {
+      const session = sessions[index];
+      if (!isRecord(session)) {
+        errors.push({ index, error: "session must be an object" });
+        continue;
+      }
+      const scheduledDate = readString(
+        session,
+        ["scheduled_date", "scheduledDate"],
+        "",
+      );
+      const workoutId = readString(session, ["workout_id", "workoutId"], "");
+      if (!isValidDay(scheduledDate) || workoutId.length === 0) {
+        errors.push({
+          index,
+          error: "scheduled_date and workout_id are required",
+        });
+        continue;
+      }
+      const workout = this.rows(
+        "SELECT * FROM workouts WHERE id = ? AND archived = 0",
+        [workoutId],
+      )[0];
+      if (workout === undefined) {
+        errors.push({
+          index,
+          error: `Workout not found: ${workoutId}`,
+        });
+        continue;
+      }
+      const replaceExisting = readBoolean(
+        session,
+        ["replace_existing", "replaceExisting"],
+        false,
+      );
+      const existing = this.rows(
+        `SELECT id FROM planned_sessions
+         WHERE scheduled_date = ? AND status = 'planned'
+         LIMIT 1`,
+        [scheduledDate],
+      )[0];
+      if (!replaceExisting
+        && (existing !== undefined || occupiedDates.has(scheduledDate))) {
+        errors.push({
+          index,
+          error: "A planned session already exists on that date; set replace_existing=true to overwrite",
+        });
+        continue;
+      }
+      occupiedDates.add(scheduledDate);
+      prepared.push({
+        index,
+        scheduledDate,
+        workoutId,
+        coachRationale: readString(
+          session,
+          ["coach_rationale", "coachRationale"],
+          "",
+        ),
+        replaceExisting,
+        predictedTss: readNumber(
+          workout,
+          ["predicted_tss", "predictedTss"],
+          0,
+        ),
+      });
+    }
+
+    if (errors.length > 0) {
+      return {
+        dry_run: dryRun,
+        scheduled: false,
+        sessions: [],
+        errors,
+      };
+    }
+
+    if (dryRun) {
+      const results = prepared.map((item) => {
+        const pmc = this.rows(
+          "SELECT * FROM daily_pmc WHERE day = ?",
+          [item.scheduledDate],
+        )[0];
+        return {
+          index: item.index,
+          dry_run: true,
+          scheduled: false,
+          would_schedule: true,
+          scheduled_date: item.scheduledDate,
+          workout_id: item.workoutId,
+          replace_existing: item.replaceExisting,
+          warnings: [],
+          projected_pmc_on_date: pmc ? formatRow(pmc) : null,
+        };
+      });
+      return {
+        dry_run: true,
+        scheduled: false,
+        sessions: results,
+        errors: [],
+      };
+    }
+
+    const createdIds: string[] = [];
+    this.vaultState.storage.transactionSync(() => {
+      for (const item of prepared) {
+        if (item.replaceExisting) {
+          this.sql.exec(
+            `DELETE FROM planned_sessions
+             WHERE scheduled_date = ? AND status = 'planned'`,
+            item.scheduledDate,
+          );
+        }
+        const id = crypto.randomUUID();
+        const now = nowIso();
+        this.upsert("planned_sessions", "id", {
+          id,
+          scheduled_date: item.scheduledDate,
+          workout_id: item.workoutId,
+          status: "planned",
+          coach_rationale: item.coachRationale,
+          completed_ride_uuid: null,
+          created_at: now,
+          updated_at: now,
+        });
+        createdIds.push(id);
+      }
+    });
+
+    const results = prepared.map((item) => {
+      const pmc = this.rows(
+        "SELECT * FROM daily_pmc WHERE day = ?",
+        [item.scheduledDate],
+      )[0];
+      return {
+        index: item.index,
+        scheduled: true,
+        session_id: createdIds[item.index] ?? null,
+        scheduled_date: item.scheduledDate,
+        workout_id: item.workoutId,
+        warnings: [],
+        projected_pmc_on_date: pmc ? formatRow(pmc) : null,
+      };
+    });
+    return {
+      dry_run: false,
+      scheduled: true,
+      sessions: results,
+      errors: [],
+    };
+  }
+
   async patchSession(
     id: string,
     input: object,

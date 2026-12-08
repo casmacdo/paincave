@@ -15,6 +15,7 @@ export default defineConfig({
           SESSION_SIGNING_SECRET: "workerd-test-session-secret-0123456789",
           GOOGLE_CLIENT_ID: "test-google-client-id",
           GOOGLE_CLIENT_SECRET: "test-google-client-secret",
+          MCP_BEARER_TOKEN: "workerd-test-mcp-bearer-token-0123456789",
         },
       },
     }),

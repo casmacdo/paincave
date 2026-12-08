@@ -9,13 +9,15 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "better-auth": "^1.7.30",
     "better-auth-cloudflare": "^0.4.1",
-    "hono": "^5.0.0"
+    "hono": "^5.0.0",
+    "zod": "^3.25.76"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@cloudflare/vitest-plugin": "^1.11.0",
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
     "@types/node": "^24.10.1",
     "typescript": "^7.0.2",
     "vitest": "^4.1.0",

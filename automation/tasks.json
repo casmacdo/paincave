@@ -1113,11 +1113,13 @@
       "milestone": "R2",
       "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
       "title": "Implement Remote Stateless MCP Server with @modelcontextprotocol/sdk and OAuth 2.1",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R2-03"
       ],
       "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "notes": "Implemented official Streamable HTTP MCP server with contract JSON Schemas, atomic DO SQLite schedule batch, D1 OAuth/PKCE/DCR/consent CSRF routes, and workerd MCP/OAuth tests",
+      "updated_at": "2026-12-08T20:27:41.251Z",
       "acceptance_criteria": [
         "Streamable HTTP MCP mounted at /mcp using official @modelcontextprotocol/sdk and packages/contracts schemas",
         "Atomic schedule_batch inside UserVaultDO SQLite transaction with accurate dry_run",

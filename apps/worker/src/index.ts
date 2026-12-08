@@ -27,6 +27,9 @@ import { registerRouteRoutes } from "./routes/routes";
 import { registerStravaRoutes } from "./routes/strava";
 import { registerWorkoutRoutes } from "./routes/workouts";
 import { installAppErrorHandler } from "./services/errors";
+import { authenticateMcpRequest } from "./mcp/auth";
+import { registerMcpOAuthRoutes } from "./mcp/oauthRoutes";
+import { handleMcpRequest } from "./mcp/server";
 
 export { UserVaultDO } from "./do/userVault";
 
@@ -193,6 +196,28 @@ export function createApp(env: WorkerEnv) {
   registerImportRoutes(app, env);
   registerGarminRoutes(app, env);
   registerStravaRoutes(app, env);
+  registerMcpOAuthRoutes(app, env);
+
+  app.all("/mcp", async (context) => {
+    const origin = context.req.header("Origin");
+    if (origin) {
+      let allowed: string[] = [];
+      try {
+        allowed.push(new URL(context.req.url).origin);
+        const publicUrl = env.PUBLIC_APP_URL?.trim() || env.BETTER_AUTH_URL?.trim();
+        if (publicUrl) allowed.push(new URL(publicUrl).origin);
+      } catch {
+        allowed = [];
+      }
+      if (!allowed.includes(origin)) {
+        return securityJson(403, { error: "Cross-origin MCP request rejected" });
+      }
+    }
+    const auth = await authenticateMcpRequest(env, context.req.raw);
+    if (!auth.ok) return auth.response;
+    const response = await handleMcpRequest(env, context.req.raw, auth.userId);
+    return withSecurityHeaders(response);
+  });
 
   app.all("/api/auth/*", async (context) => {
     if (!resolveAuthSecret(env)) {
