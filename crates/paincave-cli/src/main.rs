@@ -39,6 +39,8 @@ enum Commands {
         json: bool,
         #[arg(long)]
         field: Option<String>,
+        #[arg(long)]
+        milestone: Option<String>,
     },
     /// Print status string for a task ID in automation/tasks.json.
     TaskStatus { task_id: String },
@@ -109,7 +111,8 @@ async fn main() -> ExitCode {
             all,
             json,
             field,
-        } => tasks::run_next_task(validate, all, json, field.as_deref()),
+            milestone,
+        } => tasks::run_next_task(validate, all, json, field.as_deref(), milestone.as_deref()),
         Commands::TaskStatus { task_id } => tasks::run_task_status(&task_id).map(|()| 0),
         Commands::UpdateTask {
             task_id,

@@ -23,12 +23,26 @@ This directory contains PR-sized, self-contained implementation plans designed t
 
 ---
 
-## Recommended Handoff Workflow
+## Recommended Handoff Workflow (1 Command Per Phase)
 
-1. **Commit `docs/roadmap/*.md` to `main`** so GitHub Copilot Coding Agents can read them natively.
-2. **One GitHub Issue (or Copilot session) = One PR packet** (e.g., `PR 1.1`, never "do Phase 1").
-3. **Branch naming:** `roadmap/pr-0-1-contracts-codegen`, `roadmap/pr-1-1-web-scaffold`, etc.
-4. **Paste this exact prompt when assigning a Copilot agent:**
+All 19 PR packets (`R0-01`..`R3-04`) are registered in `automation/tasks.json` and wired into `scripts/copilot-phase.sh`.
+
+1. **Dry-run (optional sanity check):**
+   ```bash
+   ./scripts/copilot-phase.sh R0 --dry-run
+   ```
+2. **Run an entire phase unattended in your terminal:**
+   ```bash
+   ./scripts/copilot-phase.sh R0
+   ```
+   The runner creates branch `roadmap/phase-R0`, executes **one fresh `copilot -p ... --allow-all-tools --autopilot` session per PR packet** (with `git push` and `wrangler deploy` blocked at the CLI permission layer), runs `./scripts/verify-task.sh` + `./scripts/verify.sh` automatically, retries up to 3× with failure logs attached, commits each passing packet safely without touching pre-existing untracked files, and halts cleanly when the phase finishes.
+3. **Hand the finished branch to the Orchestrator Agent:**
+   Tell the orchestrator: *"Review, validate, and merge `roadmap/phase-R0`."*
+   Once merged, run `./scripts/copilot-phase.sh R1` (and optionally `R2` in a second `git worktree` in parallel).
+
+### Manual Single-PR Prompt Template (Optional)
+
+If you ever want to run a single PR packet manually instead of using `scripts/copilot-phase.sh`:
 
 ```text
 Implement PR <X.Y> as specified in `docs/roadmap/<plan-file>.md` (section "PR <X.Y>").
@@ -41,8 +55,6 @@ Rules:
 - Maintain French-first (`fr-CA` default) and English (`en`) localization for every UI string.
 - Run every command in the PR packet's "Verification" section and include the exact output in the PR description.
 ```
-
-5. **Hand the PR back to the Orchestrator Agent** ("Review and validate PR #N / branch `roadmap/pr-X-Y`").
 
 ---
 

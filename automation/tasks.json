@@ -1,6 +1,4 @@
 {
-  "schema_version": 1,
-  "project": "paincave",
   "tasks": [
     {
       "id": "M0-01",
@@ -8,6 +6,13 @@
       "title": "Bootstrap standalone monorepo, architecture specs, D1 DDL, and autonomous loop harness",
       "status": "done",
       "depends_on": [],
+      "verify_cmd": "node scripts/next-task.mjs --validate && ./scripts/verify.sh",
+      "notes": "Bootstrapped repository, specs, initial D1 migration, Rust/npm workspace skeletons, and autonomous feedback loop harness.",
+      "acceptance_criteria": [
+        "Standalone git repo initialized",
+        "All docs, D1 migration SQL, wrangler.jsonc, and Cargo/npm workspace skeletons exist",
+        "scripts/next-task.mjs validates DAG with zero cycles and scripts/verify.sh passes"
+      ],
       "files_expected": [
         "AGENTS.md",
         "README.md",
@@ -24,14 +29,7 @@
         "scripts/autonomous-loop.sh",
         "apps/worker/migrations/0001_initial.sql",
         "apps/worker/wrangler.jsonc"
-      ],
-      "acceptance_criteria": [
-        "Standalone git repo initialized",
-        "All docs, D1 migration SQL, wrangler.jsonc, and Cargo/npm workspace skeletons exist",
-        "scripts/next-task.mjs validates DAG with zero cycles and scripts/verify.sh passes"
-      ],
-      "verify_cmd": "node scripts/next-task.mjs --validate && ./scripts/verify.sh",
-      "notes": "Bootstrapped repository, specs, initial D1 migration, Rust/npm workspace skeletons, and autonomous feedback loop harness."
+      ]
     },
     {
       "id": "M1-01",
@@ -41,21 +39,21 @@
       "depends_on": [
         "M0-01"
       ],
+      "verify_cmd": "npm run typecheck && npm run lint && npm run test",
+      "notes": "Wired npm workspaces, Vitest 5, @cloudflare/vitest-plugin, and ESLint with no-floating-promises.",
+      "updated_at": "2026-11-26T19:17:37.229Z",
+      "acceptance_criteria": [
+        "npm install succeeds cleanly across packages/shared, apps/worker, and apps/web",
+        "ESLint enforces @typescript-eslint/no-floating-promises on apps/worker",
+        "npm run typecheck, npm run lint, and npm run test execute cleanly across all workspaces"
+      ],
       "files_expected": [
         "package.json",
         "packages/shared/package.json",
         "apps/worker/package.json",
         "apps/web/package.json",
         "eslint.config.mjs"
-      ],
-      "acceptance_criteria": [
-        "npm install succeeds cleanly across packages/shared, apps/worker, and apps/web",
-        "ESLint enforces @typescript-eslint/no-floating-promises on apps/worker",
-        "npm run typecheck, npm run lint, and npm run test execute cleanly across all workspaces"
-      ],
-      "verify_cmd": "npm run typecheck && npm run lint && npm run test",
-      "notes": "Wired npm workspaces, Vitest 5, @cloudflare/vitest-plugin, and ESLint with no-floating-promises.",
-      "updated_at": "2026-11-26T19:17:37.229Z"
+      ]
     },
     {
       "id": "M1-02",
@@ -65,13 +63,9 @@
       "depends_on": [
         "M1-01"
       ],
-      "files_expected": [
-        "packages/shared/src/workout/schema.ts",
-        "packages/shared/src/workout/guardrails.ts",
-        "packages/shared/src/workout/flatten.ts",
-        "packages/shared/src/workout/export.ts",
-        "packages/shared/src/workout/__tests__/workout.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/shared run typecheck && npm --workspace @paincave/shared run test",
+      "notes": "Implemented WorkoutSpec Zod schemas, guardrails, flattenWorkout, predictWorkoutLoad, and ZWO/ERG compilers.",
+      "updated_at": "2026-11-26T19:17:39.667Z",
       "acceptance_criteria": [
         "WorkoutSpec supports steady, ramp, slope, free_ride, and repeat blocks with optional cadence_rpm and text_cue",
         "Guardrails reject unsafe workouts (duration <5m or >6h, %FTP outside [0.25, 2.50], sustained >120s over 1.50 FTP, nested repeats)",
@@ -79,9 +73,13 @@
         "predictWorkoutLoad computes deterministic duration, NP, IF, TSS, and zone seconds",
         "toZwoXml and toErgText emit valid GoldenCheetah-compatible workout files verified by unit tests"
       ],
-      "verify_cmd": "npm --workspace @paincave/shared run typecheck && npm --workspace @paincave/shared run test",
-      "notes": "Implemented WorkoutSpec Zod schemas, guardrails, flattenWorkout, predictWorkoutLoad, and ZWO/ERG compilers.",
-      "updated_at": "2026-11-26T19:17:39.667Z"
+      "files_expected": [
+        "packages/shared/src/workout/schema.ts",
+        "packages/shared/src/workout/guardrails.ts",
+        "packages/shared/src/workout/flatten.ts",
+        "packages/shared/src/workout/export.ts",
+        "packages/shared/src/workout/__tests__/workout.test.ts"
+      ]
     },
     {
       "id": "M1-03",
@@ -90,6 +88,15 @@
       "status": "done",
       "depends_on": [
         "M1-02"
+      ],
+      "verify_cmd": "npm --workspace @paincave/shared run typecheck && npm --workspace @paincave/shared run test",
+      "notes": "Implemented deterministic physiology engine, O(N) prefix-sum MMP & HRR-60s, golden-ride.json fixture, and bridge protocol schemas.",
+      "updated_at": "2026-11-26T19:17:42.128Z",
+      "acceptance_criteria": [
+        "Implements all 14 formulas in docs/DATA_MODEL.md including O(N) prefix-sum MMP and data quality flags",
+        "Generates packages/shared/fixtures/golden-ride.json with 1Hz telemetry, flattened steps, and exact expected outputs for cross-language Rust parity",
+        "Performance test verifies 14,400-second (4h) ride analytics finishes well under 15ms in Node/V8",
+        "Exports shared WebSocket bridge command/event Zod schemas"
       ],
       "files_expected": [
         "packages/shared/src/physiology/metrics.ts",
@@ -100,16 +107,7 @@
         "packages/shared/src/protocol/bridge.ts",
         "packages/shared/fixtures/golden-ride.json",
         "packages/shared/src/physiology/__tests__/physiology.test.ts"
-      ],
-      "acceptance_criteria": [
-        "Implements all 14 formulas in docs/DATA_MODEL.md including O(N) prefix-sum MMP and data quality flags",
-        "Generates packages/shared/fixtures/golden-ride.json with 1Hz telemetry, flattened steps, and exact expected outputs for cross-language Rust parity",
-        "Performance test verifies 14,400-second (4h) ride analytics finishes well under 15ms in Node/V8",
-        "Exports shared WebSocket bridge command/event Zod schemas"
-      ],
-      "verify_cmd": "npm --workspace @paincave/shared run typecheck && npm --workspace @paincave/shared run test",
-      "notes": "Implemented deterministic physiology engine, O(N) prefix-sum MMP & HRR-60s, golden-ride.json fixture, and bridge protocol schemas.",
-      "updated_at": "2026-11-26T19:17:42.128Z"
+      ]
     },
     {
       "id": "M2-01",
@@ -119,21 +117,21 @@
       "depends_on": [
         "M1-03"
       ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Set up Hono Worker, wrangler types, structured JSON logging, and @cloudflare/vitest-plugin D1/R2 suite.",
+      "updated_at": "2026-11-26T19:27:22.378Z",
+      "acceptance_criteria": [
+        "wrangler types generates worker-configuration.d.ts with zero hand-written Env interfaces",
+        "GET /api/health and GET /api/version return structured JSON",
+        "@cloudflare/vitest-pool-workers runs real D1 migrations (0001_initial.sql) and R2 bindings in test suite"
+      ],
       "files_expected": [
         "apps/worker/wrangler.jsonc",
         "apps/worker/vitest.config.ts",
         "apps/worker/src/index.ts",
         "apps/worker/src/lib/logger.ts",
         "apps/worker/test/health.test.ts"
-      ],
-      "acceptance_criteria": [
-        "wrangler types generates worker-configuration.d.ts with zero hand-written Env interfaces",
-        "GET /api/health and GET /api/version return structured JSON",
-        "@cloudflare/vitest-pool-workers runs real D1 migrations (0001_initial.sql) and R2 bindings in test suite"
-      ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Set up Hono Worker, wrangler types, structured JSON logging, and @cloudflare/vitest-plugin D1/R2 suite.",
-      "updated_at": "2026-11-26T19:27:22.378Z"
+      ]
     },
     {
       "id": "M2-02",
@@ -143,21 +141,21 @@
       "depends_on": [
         "M2-01"
       ],
-      "files_expected": [
-        "apps/worker/src/lib/auth.ts",
-        "apps/worker/src/routes/auth.ts",
-        "apps/worker/src/routes/athlete.ts",
-        "apps/worker/test/auth-athlete.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Implemented Web Crypto PBKDF2/timing-safe auth, HttpOnly sessions, and Athlete/Thresholds/Blocks/Notes CRUD.",
+      "updated_at": "2026-11-26T19:27:29.817Z",
       "acceptance_criteria": [
         "Uses crypto.subtle.timingSafeEqual on SHA-256 hashes for all token comparisons",
         "Supports HttpOnly SameSite=Lax UI session cookies, X-Bridge-Token for trainer-bridge, and Bearer token for MCP",
         "CRUD endpoints work for athlete_profile, dated athlete_thresholds, training_blocks, and coaching_notes",
         "Unauthorized requests return 401 cleanly with structured JSON errors"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Implemented Web Crypto PBKDF2/timing-safe auth, HttpOnly sessions, and Athlete/Thresholds/Blocks/Notes CRUD.",
-      "updated_at": "2026-11-26T19:27:29.817Z"
+      "files_expected": [
+        "apps/worker/src/lib/auth.ts",
+        "apps/worker/src/routes/auth.ts",
+        "apps/worker/src/routes/athlete.ts",
+        "apps/worker/test/auth-athlete.test.ts"
+      ]
     },
     {
       "id": "M2-03",
@@ -167,19 +165,19 @@
       "depends_on": [
         "M2-02"
       ],
-      "files_expected": [
-        "apps/worker/src/routes/workouts.ts",
-        "apps/worker/src/routes/calendar.ts",
-        "apps/worker/test/workouts-calendar.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Implemented Workouts CRUD, guardrail validation, ZWO/ERG/flattened export, and Calendar endpoints.",
+      "updated_at": "2026-11-26T19:27:36.617Z",
       "acceptance_criteria": [
         "POST/PUT /api/workouts validates WorkoutSpec with physiological guardrails and stores predicted duration/IF/TSS/zones",
         "GET /api/workouts/:id/export.zwo and export.erg return valid downloadable files",
         "Calendar endpoints list date ranges with joined workout details, schedule sessions, and check training_block day constraints"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Implemented Workouts CRUD, guardrail validation, ZWO/ERG/flattened export, and Calendar endpoints.",
-      "updated_at": "2026-11-26T19:27:36.617Z"
+      "files_expected": [
+        "apps/worker/src/routes/workouts.ts",
+        "apps/worker/src/routes/calendar.ts",
+        "apps/worker/test/workouts-calendar.test.ts"
+      ]
     },
     {
       "id": "M2-04",
@@ -189,21 +187,21 @@
       "depends_on": [
         "M2-03"
       ],
-      "files_expected": [
-        "apps/worker/src/routes/rides.ts",
-        "apps/worker/src/routes/fitness.ts",
-        "apps/worker/src/lib/pmc-store.ts",
-        "apps/worker/test/rides-fitness.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Implemented idempotent ride_uuid ingestion, R2 FIT upload, incremental daily_pmc, and fitness overview.",
+      "updated_at": "2026-11-26T19:27:43.296Z",
       "acceptance_criteria": [
         "POST /api/rides enforces UNIQUE(ride_uuid) idempotency: duplicate upload returns 200 without duplicating D1 rows or R2 objects",
         "Streams .fit payload to R2 at fits/YYYY/MM/<ride_uuid>.fit and writes rides, ride_intervals, and ride_peaks atomically via DB.batch",
         "Incrementally recomputes daily_pmc (CTL/ATL/TSB/ramp_rate_7d) from ride date forward and links matching planned_sessions",
         "GET /api/fitness/overview returns daily PMC, weekly rollups, and rolling 42d/90d MMP + CP/W'"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Implemented idempotent ride_uuid ingestion, R2 FIT upload, incremental daily_pmc, and fitness overview.",
-      "updated_at": "2026-11-26T19:27:43.296Z"
+      "files_expected": [
+        "apps/worker/src/routes/rides.ts",
+        "apps/worker/src/routes/fitness.ts",
+        "apps/worker/src/lib/pmc-store.ts",
+        "apps/worker/test/rides-fitness.test.ts"
+      ]
     },
     {
       "id": "M3-01",
@@ -213,19 +211,19 @@
       "depends_on": [
         "M2-04"
       ],
-      "files_expected": [
-        "apps/worker/src/mcp/server.ts",
-        "apps/worker/src/mcp/read-tools.ts",
-        "apps/worker/test/mcp-read.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Implemented stateless Streamable HTTP MCP server (/mcp) with 8 coaching read tools including R2 FIT timeseries decode.",
+      "updated_at": "2026-11-26T19:33:07.704Z",
       "acceptance_criteria": [
         "Mounts stateless Streamable HTTP MCP transport at /mcp with zero Durable Objects",
         "Implements get_athlete_context, get_fitness_overview, list_recent_rides, get_ride_detail, get_ride_timeseries, get_calendar, list_workouts, get_workout",
         "Integration tests verify full MCP JSON-RPC tool discovery and invocations against Miniflare D1/R2"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Implemented stateless Streamable HTTP MCP server (/mcp) with 8 coaching read tools including R2 FIT timeseries decode.",
-      "updated_at": "2026-11-26T19:33:07.704Z"
+      "files_expected": [
+        "apps/worker/src/mcp/server.ts",
+        "apps/worker/src/mcp/read-tools.ts",
+        "apps/worker/test/mcp-read.test.ts"
+      ]
     },
     {
       "id": "M3-02",
@@ -235,19 +233,19 @@
       "depends_on": [
         "M3-01"
       ],
-      "files_expected": [
-        "apps/worker/src/mcp/write-tools.ts",
-        "apps/worker/src/mcp/oauth.ts",
-        "apps/worker/test/mcp-write.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Implemented 8 guarded MCP write tools, deterministic TSS/TSB previews, and Mobile OAuth 2.1 + PKCE + DCR.",
+      "updated_at": "2026-11-26T19:33:15.458Z",
       "acceptance_criteria": [
         "Implements create_workout, update_workout, schedule_workout, move_or_cancel_session, upsert_training_block, save_coaching_note, archive_coaching_note, log_threshold_update",
         "Write tools enforce hard physiological guardrails, support dry_run, and return deterministic predicted TSS/IF/TSB impact + constraint warnings",
         "Integration tests verify guardrail rejections, dry_run non-mutation, and OAuth/Bearer auth enforcement"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Implemented 8 guarded MCP write tools, deterministic TSS/TSB previews, and Mobile OAuth 2.1 + PKCE + DCR.",
-      "updated_at": "2026-11-26T19:33:15.458Z"
+      "files_expected": [
+        "apps/worker/src/mcp/write-tools.ts",
+        "apps/worker/src/mcp/oauth.ts",
+        "apps/worker/test/mcp-write.test.ts"
+      ]
     },
     {
       "id": "M4-01",
@@ -257,6 +255,15 @@
       "depends_on": [
         "M1-03"
       ],
+      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
+      "notes": "Implemented TrainerTransport trait, MockTransport with fault injection, ErgGuard, and 1Hz WorkoutEngine.",
+      "updated_at": "2026-11-26T19:44:03.679Z",
+      "acceptance_criteria": [
+        "TrainerTransport trait cleanly abstracts telemetry stream, ERG target power, SIM slope grade, and resistance commands",
+        "MockTransport simulates realistic power lag, HR kinetics, cadence, --time-scale acceleration, and scripted cadence=0/dropout fault injection",
+        "Workout engine runs monotonic 1Hz state machine (Idle/Armed/Running/Paused/AutoPaused/Completed) with ERG bias, skip/prev, and 3s cadence-zero auto-pause + 3s recovery ramp",
+        "cargo test and cargo clippy --all-targets -- -D warnings pass with zero warnings"
+      ],
       "files_expected": [
         "crates/trainer-bridge/Cargo.toml",
         "crates/trainer-bridge/src/transport/mod.rs",
@@ -264,16 +271,7 @@
         "crates/trainer-bridge/src/engine/workout.rs",
         "crates/trainer-bridge/src/engine/erg_guard.rs",
         "crates/trainer-bridge/src/protocol.rs"
-      ],
-      "acceptance_criteria": [
-        "TrainerTransport trait cleanly abstracts telemetry stream, ERG target power, SIM slope grade, and resistance commands",
-        "MockTransport simulates realistic power lag, HR kinetics, cadence, --time-scale acceleration, and scripted cadence=0/dropout fault injection",
-        "Workout engine runs monotonic 1Hz state machine (Idle/Armed/Running/Paused/AutoPaused/Completed) with ERG bias, skip/prev, and 3s cadence-zero auto-pause + 3s recovery ramp",
-        "cargo test and cargo clippy --all-targets -- -D warnings pass with zero warnings"
-      ],
-      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
-      "notes": "Implemented TrainerTransport trait, MockTransport with fault injection, ErgGuard, and 1Hz WorkoutEngine.",
-      "updated_at": "2026-11-26T19:44:03.679Z"
+      ]
     },
     {
       "id": "M4-02",
@@ -283,20 +281,20 @@
       "depends_on": [
         "M4-01"
       ],
-      "files_expected": [
-        "crates/trainer-bridge/src/storage/sqlite.rs",
-        "crates/trainer-bridge/src/fit/encoder.rs",
-        "crates/trainer-bridge/src/physiology/mod.rs",
-        "crates/trainer-bridge/tests/golden_parity.rs"
-      ],
+      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
+      "notes": "Implemented SQLite WAL crash recovery, pure-Rust FIT v2.0 encoder (verified with fitparser), and Rust physiology matching golden-ride.json.",
+      "updated_at": "2026-11-26T19:44:10.061Z",
       "acceptance_criteria": [
         "Local SQLite WAL DB persists ride metadata and 1Hz samples crash-safely and detects unfinished rides on startup",
         "rustyfit encoder generates valid FIT v2.0 cycling activity files (file_id, event, record, lap, session, activity) verified by round-trip FIT decode test",
         "Rust physiology engine matches packages/shared/fixtures/golden-ride.json outputs within strict tolerance (NP/IF/TSS/VI/EF/Pw:HR/MMP/intervals/quality flags)"
       ],
-      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
-      "notes": "Implemented SQLite WAL crash recovery, pure-Rust FIT v2.0 encoder (verified with fitparser), and Rust physiology matching golden-ride.json.",
-      "updated_at": "2026-11-26T19:44:10.061Z"
+      "files_expected": [
+        "crates/trainer-bridge/src/storage/sqlite.rs",
+        "crates/trainer-bridge/src/fit/encoder.rs",
+        "crates/trainer-bridge/src/physiology/mod.rs",
+        "crates/trainer-bridge/tests/golden_parity.rs"
+      ]
     },
     {
       "id": "M4-03",
@@ -306,20 +304,20 @@
       "depends_on": [
         "M4-02"
       ],
-      "files_expected": [
-        "crates/trainer-bridge/src/server/mod.rs",
-        "crates/trainer-bridge/src/uploader/mod.rs",
-        "crates/trainer-bridge/src/main.rs",
-        "crates/trainer-bridge/tests/ws_and_upload.rs"
-      ],
+      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
+      "notes": "Implemented axum /health & Origin-checked /ws server and retryable idempotent Cloudflare uploader.",
+      "updated_at": "2026-11-26T19:44:16.434Z",
       "acceptance_criteria": [
         "axum server serves GET /health and GET /ws implementing the full JSON protocol in docs/ARCHITECTURE.md",
         "Uploader persists pending uploads in SQLite, sends multipart .fit + summary JSON with X-Bridge-Token and ride_uuid, and retries with exponential backoff on 5xx/network errors",
         "Integration tests verify WebSocket workout control and upload retry recovery against a mock HTTP server"
       ],
-      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
-      "notes": "Implemented axum /health & Origin-checked /ws server and retryable idempotent Cloudflare uploader.",
-      "updated_at": "2026-11-26T19:44:16.434Z"
+      "files_expected": [
+        "crates/trainer-bridge/src/server/mod.rs",
+        "crates/trainer-bridge/src/uploader/mod.rs",
+        "crates/trainer-bridge/src/main.rs",
+        "crates/trainer-bridge/tests/ws_and_upload.rs"
+      ]
     },
     {
       "id": "M5-01",
@@ -329,6 +327,15 @@
       "depends_on": [
         "M2-04"
       ],
+      "verify_cmd": "npm --workspace @paincave/web run typecheck && npm --workspace @paincave/web run test && npm --workspace @paincave/web run build",
+      "notes": "React/Vite/Tailwind/PWA shell, API client, and bridge WebSocket client verified",
+      "updated_at": "2026-11-26T19:51:49.269Z",
+      "acceptance_criteria": [
+        "PWA builds cleanly into apps/web/dist served by apps/worker static assets",
+        "Auto-update polls /api/version when idle and never reloads during an active/paused workout",
+        "BridgeClient reconnects automatically to ws://127.0.0.1:8765/ws and rehydrates active ride state on refresh",
+        "Unit tests cover BridgeClient reconnect and auto-reload gating logic"
+      ],
       "files_expected": [
         "apps/web/vite.config.ts",
         "apps/web/public/manifest.webmanifest",
@@ -336,16 +343,7 @@
         "apps/web/src/lib/bridge-client.ts",
         "apps/web/src/lib/auto-update.ts",
         "apps/web/src/App.tsx"
-      ],
-      "acceptance_criteria": [
-        "PWA builds cleanly into apps/web/dist served by apps/worker static assets",
-        "Auto-update polls /api/version when idle and never reloads during an active/paused workout",
-        "BridgeClient reconnects automatically to ws://127.0.0.1:8765/ws and rehydrates active ride state on refresh",
-        "Unit tests cover BridgeClient reconnect and auto-reload gating logic"
-      ],
-      "verify_cmd": "npm --workspace @paincave/web run typecheck && npm --workspace @paincave/web run test && npm --workspace @paincave/web run build",
-      "notes": "React/Vite/Tailwind/PWA shell, API client, and bridge WebSocket client verified",
-      "updated_at": "2026-11-26T19:51:49.269Z"
+      ]
     },
     {
       "id": "M5-02",
@@ -355,20 +353,20 @@
       "depends_on": [
         "M5-01"
       ],
-      "files_expected": [
-        "apps/web/src/pages/RidePage.tsx",
-        "apps/web/src/components/LiveWorkoutChart.tsx",
-        "apps/web/src/components/PostRideModal.tsx",
-        "apps/web/src/components/__tests__/RidePage.test.tsx"
-      ],
+      "verify_cmd": "npm --workspace @paincave/web run typecheck && npm --workspace @paincave/web run test && npm --workspace @paincave/web run build",
+      "notes": "RidePage HUD, uPlot/SVG LiveWorkoutChart, ERG/Slope controls, and PostRideModal verified",
+      "updated_at": "2026-11-26T19:51:55.011Z",
       "acceptance_criteria": [
         "Displays large, basement-readable Power (3s & instant), Target Power, HR, Cadence, Step Remaining, and LLM Coaching Cue banner",
         "Renders planned workout profile with live scrolling power/HR uPlot overlay",
         "Supports Start, Pause/Resume, Skip/Prev Step, ERG bias +/- 5%, and 10-second post-ride RPE (1-10) / Feel (1-5) / Notes submission"
       ],
-      "verify_cmd": "npm --workspace @paincave/web run typecheck && npm --workspace @paincave/web run test && npm --workspace @paincave/web run build",
-      "notes": "RidePage HUD, uPlot/SVG LiveWorkoutChart, ERG/Slope controls, and PostRideModal verified",
-      "updated_at": "2026-11-26T19:51:55.011Z"
+      "files_expected": [
+        "apps/web/src/pages/RidePage.tsx",
+        "apps/web/src/components/LiveWorkoutChart.tsx",
+        "apps/web/src/components/PostRideModal.tsx",
+        "apps/web/src/components/__tests__/RidePage.test.tsx"
+      ]
     },
     {
       "id": "M5-03",
@@ -378,21 +376,21 @@
       "depends_on": [
         "M5-02"
       ],
-      "files_expected": [
-        "apps/web/src/pages/CalendarPage.tsx",
-        "apps/web/src/pages/WorkoutsPage.tsx",
-        "apps/web/src/pages/AnalyticsPage.tsx",
-        "apps/web/src/pages/SettingsPage.tsx"
-      ],
+      "verify_cmd": "npm --workspace @paincave/web run typecheck && npm --workspace @paincave/web run test && npm --workspace @paincave/web run build",
+      "notes": "Calendar, Workouts, Analytics, Settings pages and /api/version auto-update poller verified",
+      "updated_at": "2026-11-26T19:52:01.047Z",
       "acceptance_criteria": [
         "Calendar shows weekly planned vs completed sessions with one-click Load on Trainer handoff",
         "Workouts view previews interval graphs and allows .zwo/.erg download",
         "Analytics displays PMC (CTL/ATL/TSB) chart, 42d/90d MMP curve, per-interval compliance table, and manual outdoor .fit upload dropzone",
         "Settings manages thresholds, bridge URL/status, Strava status, and MCP setup info"
       ],
-      "verify_cmd": "npm --workspace @paincave/web run typecheck && npm --workspace @paincave/web run test && npm --workspace @paincave/web run build",
-      "notes": "Calendar, Workouts, Analytics, Settings pages and /api/version auto-update poller verified",
-      "updated_at": "2026-11-26T19:52:01.047Z"
+      "files_expected": [
+        "apps/web/src/pages/CalendarPage.tsx",
+        "apps/web/src/pages/WorkoutsPage.tsx",
+        "apps/web/src/pages/AnalyticsPage.tsx",
+        "apps/web/src/pages/SettingsPage.tsx"
+      ]
     },
     {
       "id": "M6-01",
@@ -402,19 +400,19 @@
       "depends_on": [
         "M4-03"
       ],
-      "files_expected": [
-        "crates/trainer-bridge/src/transport/ble.rs",
-        "crates/trainer-bridge/src/transport/ble_parse.rs"
-      ],
+      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
+      "notes": "Pure-Rust BlueZ zbus + ftms BleTransport, FTMS/HR binary codecs, and probe-ble CLI verified",
+      "updated_at": "2026-11-26T19:58:12.839Z",
       "acceptance_criteria": [
         "Implements FTMS 0x1826 (Indoor Bike Data 0x2AD2 + Control Point 0x2AD9: Request Control, Start, Set Target Power, Set Indoor Bike Simulation) using ftms + btleplug",
         "Subscribes to Polar H10 BLE Heart Rate 0x180D / 0x2A37 and merges 1Hz telemetry with auto-reconnect",
         "Provides trainer-bridge probe-ble CLI subcommand for 10s Linux BlueZ hardware verification",
         "Unit tests cover binary GATT packet parsing for Indoor Bike Data, HR Measurement (8-bit and 16-bit flags), and FTMS Control Point responses"
       ],
-      "verify_cmd": "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test",
-      "notes": "Pure-Rust BlueZ zbus + ftms BleTransport, FTMS/HR binary codecs, and probe-ble CLI verified",
-      "updated_at": "2026-11-26T19:58:12.839Z"
+      "files_expected": [
+        "crates/trainer-bridge/src/transport/ble.rs",
+        "crates/trainer-bridge/src/transport/ble_parse.rs"
+      ]
     },
     {
       "id": "M6-02",
@@ -424,19 +422,19 @@
       "depends_on": [
         "M2-04"
       ],
-      "files_expected": [
-        "apps/worker/src/routes/strava.ts",
-        "apps/worker/src/lib/strava-client.ts",
-        "apps/worker/test/strava.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Outbound Strava OAuth CSRF flow, token refresh, waitUntil FIT upload, retry endpoint, and Miniflare tests verified",
+      "updated_at": "2026-11-26T20:01:54.491Z",
       "acceptance_criteria": [
         "Implements /api/strava/connect, /api/strava/callback, /api/strava/status, and /api/strava/retry/:ride_uuid",
         "Automatically refreshes expired OAuth tokens and uploads indoor .fit files via POST /api/v3/uploads inside ctx.waitUntil without blocking ride save response",
         "Vitest tests mock Strava OAuth token exchange, token refresh, and multipart .fit upload verifying exact request payloads and D1 status updates"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Outbound Strava OAuth CSRF flow, token refresh, waitUntil FIT upload, retry endpoint, and Miniflare tests verified",
-      "updated_at": "2026-11-26T20:01:54.491Z"
+      "files_expected": [
+        "apps/worker/src/routes/strava.ts",
+        "apps/worker/src/lib/strava-client.ts",
+        "apps/worker/test/strava.test.ts"
+      ]
     },
     {
       "id": "M7-01",
@@ -450,19 +448,19 @@
         "M6-01",
         "M6-02"
       ],
-      "files_expected": [
-        "scripts/sim-e2e.sh",
-        "scripts/sim-e2e-driver.mjs"
-      ],
+      "verify_cmd": "./scripts/sim-e2e.sh && ./scripts/verify.sh --strict",
+      "notes": "Full vertical E2E simulation (Wrangler local D1/R2 + Rust mock bridge 60x + WS fault + FIT round-trip + MCP read/write) passed",
+      "updated_at": "2026-11-26T20:08:51.280Z",
       "acceptance_criteria": [
         "Starts local Worker (wrangler dev --local) with D1 migrations + compiled Rust trainer-bridge in --mock --time-scale 60 mode",
         "Calls /mcp create_workout and schedule_workout",
         "Drives full accelerated workout over ws://127.0.0.1:8765/ws including injected cadence=0 ERG spiral-of-death recovery and simulated upload retry",
         "Asserts valid .fit stored in R2, exact D1 rides/ride_intervals/ride_peaks/daily_pmc rows, and clean MCP get_ride_detail & get_fitness_overview readback"
       ],
-      "verify_cmd": "./scripts/sim-e2e.sh && ./scripts/verify.sh --strict",
-      "notes": "Full vertical E2E simulation (Wrangler local D1/R2 + Rust mock bridge 60x + WS fault + FIT round-trip + MCP read/write) passed",
-      "updated_at": "2026-11-26T20:08:51.280Z"
+      "files_expected": [
+        "scripts/sim-e2e.sh",
+        "scripts/sim-e2e-driver.mjs"
+      ]
     },
     {
       "id": "M7-02",
@@ -472,19 +470,19 @@
       "depends_on": [
         "M7-01"
       ],
-      "files_expected": [
-        "crates/trainer-bridge/systemd/paincave-bridge.service",
-        "scripts/deploy-basement.sh",
-        "docs/DEPLOYMENT.md"
-      ],
+      "verify_cmd": "cargo build --release && npm run build && ./scripts/verify.sh --strict",
+      "notes": "Deployment runbook written; release Rust build, web build, wrangler deploy --dry-run, and strict hygiene/verify passed",
+      "updated_at": "2026-11-26T20:11:51.250Z",
       "acceptance_criteria": [
         "cargo build --release --manifest-path crates/trainer-bridge/Cargo.toml succeeds cleanly",
         "wrangler deploy --dry-run succeeds with apps/web/dist built and bundled",
         "docs/DEPLOYMENT.md provides step-by-step Cloudflare resource creation, Strava API setup, MCP client connection, and basement Linux BLE probe/systemd setup"
       ],
-      "verify_cmd": "cargo build --release && npm run build && ./scripts/verify.sh --strict",
-      "notes": "Deployment runbook written; release Rust build, web build, wrangler deploy --dry-run, and strict hygiene/verify passed",
-      "updated_at": "2026-11-26T20:11:51.250Z"
+      "files_expected": [
+        "crates/trainer-bridge/systemd/paincave-bridge.service",
+        "scripts/deploy-basement.sh",
+        "docs/DEPLOYMENT.md"
+      ]
     },
     {
       "id": "M8-01",
@@ -494,19 +492,19 @@
       "depends_on": [
         "M7-02"
       ],
-      "files_expected": [
-        "apps/worker/migrations/0005_multi_user_health.sql",
-        "apps/worker/test/migrations-multi-user.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test && ./scripts/verify.sh --strict",
+      "notes": "Added migration 0005_multi_user_health.sql and multi-user schema migration tests",
+      "updated_at": "2026-11-27T17:34:06.588Z",
       "acceptance_criteria": [
         "Rebuilds athlete_profile, daily_pmc, and provider_connections with user_id in primary keys while preserving existing single-owner rows",
         "Adds user_id and multi-sport columns (sport, distance_m, elevation_gain_m, avg_pace_s_per_km, gap_s_per_km, pa_hr_decoupling, external_provider/id) to rides, workouts, thresholds, planned_sessions, training_blocks, coaching_notes, routes, and MCP OAuth tables",
         "Creates activity_laps, daily_biometrics, and user_device_tokens tables with composite indexes",
         "Migration test verifies clean application over 0001-0004 with pre-populated single-user data intact"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test && ./scripts/verify.sh --strict",
-      "notes": "Added migration 0005_multi_user_health.sql and multi-user schema migration tests",
-      "updated_at": "2026-11-27T17:34:06.588Z"
+      "files_expected": [
+        "apps/worker/migrations/0005_multi_user_health.sql",
+        "apps/worker/test/migrations-multi-user.test.ts"
+      ]
     },
     {
       "id": "M8-02",
@@ -516,6 +514,15 @@
       "depends_on": [
         "M8-01"
       ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm run lint && npm --workspace @paincave/worker run test",
+      "notes": "Implemented ALLOWED_USER_EMAILS allowlist, per-user userId resolution, and per-user MCP OAuth & device tokens",
+      "updated_at": "2026-11-27T17:35:20.640Z",
+      "acceptance_criteria": [
+        "ALLOWED_USER_EMAILS allows multiple allowlisted emails to register via Google/Email/Passkey while blocking unlisted emails with 403 (keeps single-owner lock when unset)",
+        "Every authenticated request resolves a typed userId on Hono context from Better Auth session, per-user MCP OAuth token, per-user device token, or legacy primary-owner fallback",
+        "MCP OAuth /oauth/authorize binds issued codes and tokens to the approving userId",
+        "Auth tests verify allowlist acceptance, non-allowlisted 403 rejection, and per-user MCP token binding"
+      ],
       "files_expected": [
         "apps/worker/src/types.ts",
         "apps/worker/src/lib/better-auth.ts",
@@ -523,16 +530,7 @@
         "apps/worker/src/mcp/oauth.ts",
         "apps/worker/src/routes/auth.ts",
         "apps/worker/test/better-auth.test.ts"
-      ],
-      "acceptance_criteria": [
-        "ALLOWED_USER_EMAILS allows multiple allowlisted emails to register via Google/Email/Passkey while blocking unlisted emails with 403 (keeps single-owner lock when unset)",
-        "Every authenticated request resolves a typed userId on Hono context from Better Auth session, per-user MCP OAuth token, per-user device token, or legacy primary-owner fallback",
-        "MCP OAuth /oauth/authorize binds issued codes and tokens to the approving userId",
-        "Auth tests verify allowlist acceptance, non-allowlisted 403 rejection, and per-user MCP token binding"
-      ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm run lint && npm --workspace @paincave/worker run test",
-      "notes": "Implemented ALLOWED_USER_EMAILS allowlist, per-user userId resolution, and per-user MCP OAuth & device tokens",
-      "updated_at": "2026-11-27T17:35:20.640Z"
+      ]
     },
     {
       "id": "M8-03",
@@ -541,6 +539,15 @@
       "status": "done",
       "depends_on": [
         "M8-02"
+      ],
+      "verify_cmd": "./scripts/verify.sh --strict",
+      "notes": "Scoped all Worker APIs, R2 prefixes, and MCP tools by userId with cross-user isolation tests and sport-aware PWA nav",
+      "updated_at": "2026-11-27T17:36:01.328Z",
+      "acceptance_criteria": [
+        "All D1 reads/writes across REST routes and MCP tools require explicit userId and isolate rows cleanly",
+        "New R2 uploads use users/{userId}/... prefixes while legacy r2_fit_key paths remain readable for owner rows",
+        "Cross-user isolation Vitest suite proves User B cannot read, list, update, delete, or MCP-query User A rides, workouts, thresholds, notes, or calendar",
+        "PWA reads athlete_profile.features_json.indoor_trainer to hide KICKR Ride/Routes tabs for non-trainer users with toggle in Settings"
       ],
       "files_expected": [
         "apps/worker/src/routes/athlete.ts",
@@ -555,16 +562,7 @@
         "apps/worker/test/multi-user-isolation.test.ts",
         "apps/web/src/App.tsx",
         "apps/web/src/pages/SettingsPage.tsx"
-      ],
-      "acceptance_criteria": [
-        "All D1 reads/writes across REST routes and MCP tools require explicit userId and isolate rows cleanly",
-        "New R2 uploads use users/{userId}/... prefixes while legacy r2_fit_key paths remain readable for owner rows",
-        "Cross-user isolation Vitest suite proves User B cannot read, list, update, delete, or MCP-query User A rides, workouts, thresholds, notes, or calendar",
-        "PWA reads athlete_profile.features_json.indoor_trainer to hide KICKR Ride/Routes tabs for non-trainer users with toggle in Settings"
-      ],
-      "verify_cmd": "./scripts/verify.sh --strict",
-      "notes": "Scoped all Worker APIs, R2 prefixes, and MCP tools by userId with cross-user isolation tests and sport-aware PWA nav",
-      "updated_at": "2026-11-27T17:36:01.328Z"
+      ]
     },
     {
       "id": "M9-01",
@@ -574,20 +572,20 @@
       "depends_on": [
         "M8-01"
       ],
-      "files_expected": [
-        "packages/shared/src/fit/reader.ts",
-        "packages/shared/src/physiology/running.ts",
-        "packages/shared/src/physiology/__tests__/running.test.ts",
-        "packages/shared/src/fit/__tests__/reader.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/shared run typecheck && npm --workspace @paincave/shared run test",
+      "notes": "Extended FIT reader for multi-sport/laps and added running physiology engine (GAP, Pa:HR, rTSS/hrTSS, best efforts)",
+      "updated_at": "2026-11-27T17:39:02.391Z",
       "acceptance_criteria": [
         "FIT reader decodes session sport/sub_sport/distance/ascent and msg 19 lap splits (auto-generating 1km splits when laps are absent)",
         "Running physiology computes Grade Adjusted Pace (GAP), Pa:HR aerobic decoupling, rTSS with hrTSS fallback, and distance best efforts (400m/1k/5k/10k)",
         "Deterministic unit tests cover flat runs, hilly runs, interval track sessions, and missing-GPS treadmill runs"
       ],
-      "verify_cmd": "npm --workspace @paincave/shared run typecheck && npm --workspace @paincave/shared run test",
-      "notes": "Extended FIT reader for multi-sport/laps and added running physiology engine (GAP, Pa:HR, rTSS/hrTSS, best efforts)",
-      "updated_at": "2026-11-27T17:39:02.391Z"
+      "files_expected": [
+        "packages/shared/src/fit/reader.ts",
+        "packages/shared/src/physiology/running.ts",
+        "packages/shared/src/physiology/__tests__/running.test.ts",
+        "packages/shared/src/fit/__tests__/reader.test.ts"
+      ]
     },
     {
       "id": "M9-02",
@@ -598,21 +596,21 @@
         "M8-03",
         "M9-01"
       ],
-      "files_expected": [
-        "apps/worker/src/lib/crypto.ts",
-        "apps/worker/src/lib/garmin-client.ts",
-        "apps/worker/src/lib/garmin-sync.ts",
-        "apps/worker/test/garmin-sync.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Implemented AES-GCM key encryption, Garmin Connect Personal API client, and idempotent FIT/biometrics sync",
+      "updated_at": "2026-11-27T17:45:38.949Z",
       "acceptance_criteria": [
         "Encrypts user Garmin Personal API keys at rest in provider_connections using AES-GCM derived from SESSION_SIGNING_SECRET",
         "Exchanges ApiKey for cached 24h Bearer JWT at personal.connectapi.garmin.com and chunks pulls to <=7-day windows with graceful HTTP 429 backoff",
         "Downloads raw .fit files to R2, parses activities + activity_laps + peaks idempotently, updates daily_pmc, and upserts daily_biometrics (HRV, sleep, RHR, Body Battery, stress, weight)",
         "Mocked Workers tests verify token caching, idempotent re-sync, 429 handling, and per-user data isolation"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Implemented AES-GCM key encryption, Garmin Connect Personal API client, and idempotent FIT/biometrics sync",
-      "updated_at": "2026-11-27T17:45:38.949Z"
+      "files_expected": [
+        "apps/worker/src/lib/crypto.ts",
+        "apps/worker/src/lib/garmin-client.ts",
+        "apps/worker/src/lib/garmin-sync.ts",
+        "apps/worker/test/garmin-sync.test.ts"
+      ]
     },
     {
       "id": "M9-03",
@@ -622,22 +620,22 @@
       "depends_on": [
         "M9-02"
       ],
-      "files_expected": [
-        "apps/worker/wrangler.jsonc",
-        "apps/worker/src/index.ts",
-        "apps/worker/src/routes/garmin.ts",
-        "apps/web/src/pages/SettingsPage.tsx",
-        "apps/web/src/pages/AnalyticsPage.tsx"
-      ],
+      "verify_cmd": "./scripts/verify.sh --strict && npm --workspace @paincave/web run build",
+      "notes": "Wired hourly Worker Cron Trigger, /api/garmin endpoints, /api/fitness/biometrics, and Settings/Analytics readiness UI",
+      "updated_at": "2026-11-27T17:48:18.470Z",
       "acceptance_criteria": [
         "Worker exports scheduled() Cron handler syncing connected Garmin Personal API users without throwing on single-user errors",
         "REST endpoints /api/garmin/connect, /api/garmin/status, /api/garmin/sync, and /api/garmin/disconnect manage per-user key safely without ever returning raw keys",
         "Settings UI lets each user save their Garmin Personal API key, trigger Sync Now, and inspect last sync status",
         "Analytics UI displays recent HRV/sleep/resting HR readiness trends when daily_biometrics rows exist"
       ],
-      "verify_cmd": "./scripts/verify.sh --strict && npm --workspace @paincave/web run build",
-      "notes": "Wired hourly Worker Cron Trigger, /api/garmin endpoints, /api/fitness/biometrics, and Settings/Analytics readiness UI",
-      "updated_at": "2026-11-27T17:48:18.470Z"
+      "files_expected": [
+        "apps/worker/wrangler.jsonc",
+        "apps/worker/src/index.ts",
+        "apps/worker/src/routes/garmin.ts",
+        "apps/web/src/pages/SettingsPage.tsx",
+        "apps/web/src/pages/AnalyticsPage.tsx"
+      ]
     },
     {
       "id": "M10-01",
@@ -648,20 +646,20 @@
         "M8-03",
         "M9-01"
       ],
-      "files_expected": [
-        "apps/worker/src/routes/import.ts",
-        "apps/worker/src/mcp/read-tools.ts",
-        "apps/worker/test/bulk-import.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Added batch archive import API, multi-year PMC rebuild, and get_training_history_summary MCP tool",
+      "updated_at": "2026-11-27T17:52:49.909Z",
       "acceptance_criteria": [
         "POST /api/import/batch accepts authenticated importer-token batches of parsed activities + laps + optional raw .fit + biometrics idempotently",
         "POST /api/import/rebuild-pmc deterministically recomputes multi-year daily_pmc for the authenticated userId",
         "get_training_history_summary MCP tool returns compact yearly/monthly volume rollups and seasonal bests suitable for 3,000+ workouts",
         "Tests verify duplicate skipping, multi-year PMC rebuild, and MCP summary accuracy"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Added batch archive import API, multi-year PMC rebuild, and get_training_history_summary MCP tool",
-      "updated_at": "2026-11-27T17:52:49.909Z"
+      "files_expected": [
+        "apps/worker/src/routes/import.ts",
+        "apps/worker/src/mcp/read-tools.ts",
+        "apps/worker/test/bulk-import.test.ts"
+      ]
     },
     {
       "id": "M10-02",
@@ -671,19 +669,19 @@
       "depends_on": [
         "M10-01"
       ],
-      "files_expected": [
-        "scripts/import-archive.ts",
-        "packages/shared/src/import/archive.ts",
-        "packages/shared/src/import/__tests__/archive.test.ts"
-      ],
+      "verify_cmd": "./scripts/verify.sh --strict",
+      "notes": "Built shared Strava/Garmin archive parsers and local CLI scripts/import-archive.ts with unit tests",
+      "updated_at": "2026-11-27T17:56:45.150Z",
       "acceptance_criteria": [
         "Parses Strava Account Export (activities.csv + .fit.gz/.gpx.gz/.tcx.gz) and Garmin Account Export (.fit + wellness JSONs) locally with zero Strava API calls",
         "Uploads in idempotent, resumable batches with progress logging and dry-run mode (--dry-run)",
         "Unit tests validate fixture Strava and Garmin archive parsing, gzip decompression, and deduplication keys"
       ],
-      "verify_cmd": "./scripts/verify.sh --strict",
-      "notes": "Built shared Strava/Garmin archive parsers and local CLI scripts/import-archive.ts with unit tests",
-      "updated_at": "2026-11-27T17:56:45.150Z"
+      "files_expected": [
+        "scripts/import-archive.ts",
+        "packages/shared/src/import/archive.ts",
+        "packages/shared/src/import/__tests__/archive.test.ts"
+      ]
     },
     {
       "id": "M11-01",
@@ -694,6 +692,15 @@
         "M8-03",
         "M9-01"
       ],
+      "verify_cmd": "./scripts/verify.sh --strict",
+      "notes": "Added Running and Strength WorkoutSpec schemas, sport-specific guardrails, multi-sport workouts service, and PWA cards",
+      "updated_at": "2026-11-27T18:03:32.851Z",
+      "acceptance_criteria": [
+        "Supports running steps (duration_s or distance_m + pace_zone/pace_range/hr_zone) and strength blocks (movement_pattern, sets, reps, target_rpe_or_rir, rest_s)",
+        "Guardrails check running weekly volume jump (>15% warning), back-to-back quality run spacing, and lower-body strength interference before key endurance days",
+        "Existing cycling WorkoutSpec schema_version 1 and trainer-bridge compatibility remain 100% intact",
+        "PWA Workouts and Calendar pages render cycling, running, and strength sessions cleanly with sport badges"
+      ],
       "files_expected": [
         "packages/shared/src/workout/run-schema.ts",
         "packages/shared/src/workout/strength-schema.ts",
@@ -702,16 +709,7 @@
         "apps/worker/src/lib/workouts-service.ts",
         "apps/web/src/pages/WorkoutsPage.tsx",
         "apps/web/src/pages/CalendarPage.tsx"
-      ],
-      "acceptance_criteria": [
-        "Supports running steps (duration_s or distance_m + pace_zone/pace_range/hr_zone) and strength blocks (movement_pattern, sets, reps, target_rpe_or_rir, rest_s)",
-        "Guardrails check running weekly volume jump (>15% warning), back-to-back quality run spacing, and lower-body strength interference before key endurance days",
-        "Existing cycling WorkoutSpec schema_version 1 and trainer-bridge compatibility remain 100% intact",
-        "PWA Workouts and Calendar pages render cycling, running, and strength sessions cleanly with sport badges"
-      ],
-      "verify_cmd": "./scripts/verify.sh --strict",
-      "notes": "Added Running and Strength WorkoutSpec schemas, sport-specific guardrails, multi-sport workouts service, and PWA cards",
-      "updated_at": "2026-11-27T18:03:32.851Z"
+      ]
     },
     {
       "id": "M11-02",
@@ -723,20 +721,20 @@
         "M10-01",
         "M11-01"
       ],
-      "files_expected": [
-        "apps/worker/src/mcp/read-tools.ts",
-        "apps/worker/src/mcp/write-tools.ts",
-        "apps/worker/test/mcp-health-brief.test.ts"
-      ],
+      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
+      "notes": "Added get_health_and_training_brief, get_biometrics_history, list_activities, get_activity_detail, multi-sport create_workout, and LLM memory note MCP tools",
+      "updated_at": "2026-11-27T18:08:26.428Z",
       "acceptance_criteria": [
         "get_health_and_training_brief returns profile, thresholds, goals, active memory notes, 7d HRV/RHR/sleep vs 30d/60d baseline deltas, multi-sport load, recent 14d activities, and next 7d calendar in one compact JSON payload",
         "list_activities and get_activity_detail expose multi-sport metrics and activity_laps splits",
         "save_memory_note / update_memory_note / archive_memory_note let LLMs record subjective context, niggles, and preferences without manual UI forms",
         "create_workout and schedule_workout support cycling, running, and strength specs per userId"
       ],
-      "verify_cmd": "npm --workspace @paincave/worker run typecheck && npm --workspace @paincave/worker run test",
-      "notes": "Added get_health_and_training_brief, get_biometrics_history, list_activities, get_activity_detail, multi-sport create_workout, and LLM memory note MCP tools",
-      "updated_at": "2026-11-27T18:08:26.428Z"
+      "files_expected": [
+        "apps/worker/src/mcp/read-tools.ts",
+        "apps/worker/src/mcp/write-tools.ts",
+        "apps/worker/test/mcp-health-brief.test.ts"
+      ]
     },
     {
       "id": "M11-03",
@@ -746,21 +744,21 @@
       "depends_on": [
         "M11-01"
       ],
-      "files_expected": [
-        "packages/shared/src/fit/workout-encoder.ts",
-        "packages/shared/src/fit/__tests__/workout-encoder.test.ts",
-        "apps/worker/src/routes/workouts.ts",
-        "apps/web/src/pages/WorkoutsPage.tsx"
-      ],
+      "verify_cmd": "./scripts/verify.sh --strict",
+      "notes": "Implemented pure-TypeScript Garmin .FIT Workout binary encoder, /api/workouts/:id/export.fit endpoints, and 1-click .fit download in WorkoutsPage",
+      "updated_at": "2026-11-27T18:11:40.989Z",
       "acceptance_criteria": [
         "Encodes running, cycling, and strength WorkoutSpecs into valid Garmin .fit Workout binary files (file_type=5, workout msg 26, workout_step msg 27, CRC-16 checksum)",
         "GET /api/workouts/:id/export.fit and /api/workouts/:id/export?format=fit download a Garmin-compatible .fit workout file",
         "Workouts UI exposes 1-click Download .FIT Workout for cycling, running, and strength workouts",
         "Unit tests verify binary FIT header, CRC-16 integrity, step duration/distance/target encoding, and repeat block expansion"
       ],
-      "verify_cmd": "./scripts/verify.sh --strict",
-      "notes": "Implemented pure-TypeScript Garmin .FIT Workout binary encoder, /api/workouts/:id/export.fit endpoints, and 1-click .fit download in WorkoutsPage",
-      "updated_at": "2026-11-27T18:11:40.989Z"
+      "files_expected": [
+        "packages/shared/src/fit/workout-encoder.ts",
+        "packages/shared/src/fit/__tests__/workout-encoder.test.ts",
+        "apps/worker/src/routes/workouts.ts",
+        "apps/web/src/pages/WorkoutsPage.tsx"
+      ]
     },
     {
       "id": "M11-04",
@@ -772,18 +770,457 @@
         "M11-02",
         "M11-03"
       ],
-      "files_expected": [
-        "scripts/sim-e2e.sh",
-        "scripts/sim-e2e-driver.mjs"
-      ],
+      "verify_cmd": "./scripts/sim-e2e.sh && ./scripts/verify.sh --strict",
+      "notes": "Extended vertical E2E loop for two isolated users (cycling bridge + Garmin runner/strength/.FIT export) on isolated ports and passed full strict verification",
+      "updated_at": "2026-11-27T18:15:21.383Z",
       "acceptance_criteria": [
         "Simulates User A (indoor cycling bridge + Strava + MCP) and User B (Garmin Personal API run + HRV sync + LLM run/strength workout + .FIT workout export) simultaneously against local Wrangler D1/R2",
         "Asserts zero cross-user data leakage across REST and MCP endpoints",
         "Passes ./scripts/sim-e2e.sh, ./scripts/verify.sh --strict, npm run build, and wrangler deploy --dry-run"
       ],
-      "verify_cmd": "./scripts/sim-e2e.sh && ./scripts/verify.sh --strict",
-      "notes": "Extended vertical E2E loop for two isolated users (cycling bridge + Garmin runner/strength/.FIT export) on isolated ports and passed full strict verification",
-      "updated_at": "2026-11-27T18:15:21.383Z"
+      "files_expected": [
+        "scripts/sim-e2e.sh",
+        "scripts/sim-e2e-driver.mjs"
+      ]
+    },
+    {
+      "id": "R0-01",
+      "milestone": "R0",
+      "roadmap_doc": "docs/roadmap/01-contracts-and-codegen.md",
+      "title": "Generate TypeScript types and JSON Schemas from paincave-core",
+      "status": "done",
+      "depends_on": [
+        "M11-04"
+      ],
+      "verify_cmd": "cargo test -p paincave-core && cargo run -q -p paincave-cli -- export-contracts && git diff --exit-code packages/contracts/generated",
+      "notes": "Completed PR 0.1 contract codegen (Copilot ba9e768 + review fixes: opt-in codegen feature, schema parity, extra core types, strict tsc --noEmit, Cargo.lock)",
+      "updated_at": "2026-12-08T05:12:07.537Z",
+      "acceptance_criteria": [
+        "Optional codegen feature on paincave-core derives ts-rs and schemars without changing runtime behavior",
+        "cargo run -p paincave-cli -- export-contracts generates deterministic TS types and JSON Schemas into packages/contracts/generated/",
+        "packages/contracts passes strict tsc --noEmit and git diff --exit-code packages/contracts/generated"
+      ],
+      "files_expected": [
+        "Cargo.toml",
+        "crates/paincave-core/Cargo.toml",
+        "crates/paincave-core/src",
+        "crates/paincave-cli/src/main.rs",
+        "crates/paincave-cli/src/export_contracts.rs",
+        "packages/contracts"
+      ],
+      "roadmap_pr": "PR 0.1"
+    },
+    {
+      "id": "R0-02",
+      "milestone": "R0",
+      "roadmap_doc": "docs/roadmap/01-contracts-and-codegen.md",
+      "title": "Add tiny paincave-core-wasm package for client-side FIT and physiology",
+      "status": "pending",
+      "depends_on": [
+        "R0-01"
+      ],
+      "verify_cmd": "cargo clippy -p paincave-core-wasm --target wasm32-unknown-unknown -- -D warnings && npm --workspace packages/core-wasm test",
+      "acceptance_criteria": [
+        "Exposes parseFitAndComputeSummary, parseGpxRoute, and validateAndFlattenWorkout via wasm-bindgen",
+        "Gzipped .wasm bundle is <= 200 KB (target < 150 KB)",
+        "Vitest parity tests match golden-ride.json and golden-running.json"
+      ],
+      "files_expected": [
+        "Cargo.toml",
+        "crates/paincave-core-wasm",
+        "packages/core-wasm"
+      ],
+      "roadmap_pr": "PR 0.2"
+    },
+    {
+      "id": "R0-03",
+      "milestone": "R0",
+      "roadmap_doc": "docs/roadmap/01-contracts-and-codegen.md",
+      "title": "Add fast inner-loop verify-fast.sh and file-size discipline guard",
+      "status": "pending",
+      "depends_on": [
+        "R0-02"
+      ],
+      "verify_cmd": "./scripts/verify-fast.sh && cargo test -p paincave-cli",
+      "acceptance_criteria": [
+        "scripts/verify-fast.sh runs PII scan, fmt check, and fast unit/typecheck in <10s warm",
+        "verify.rs warns >450 LOC and fails >800 LOC on new source files in apps/ and packages/",
+        "verify.sh --strict checks packages/contracts/generated drift"
+      ],
+      "files_expected": [
+        "scripts/verify-fast.sh",
+        "crates/paincave-cli/src/verify.rs",
+        "package.json"
+      ],
+      "roadmap_pr": "PR 0.3"
+    },
+    {
+      "id": "R1-01",
+      "milestone": "R1",
+      "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
+      "title": "Scaffold apps/web (Vite + React + TS + Tailwind), Auth, i18n fr-CA/en, Router, SW, auto-update",
+      "status": "pending",
+      "depends_on": [
+        "R0-03"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run build",
+      "acceptance_criteria": [
+        "Vite + React 19 + strict TS + Tailwind v4 + TanStack Query + i18next (fr-CA default, en secondary, zero missing keys test)",
+        "Typed API client consumes packages/contracts; localTodayIso uses local Date; sanitizeReturnTo rejects // and /\\",
+        "AuthScreen supports Google OAuth + local preview without hash reload trap; Router preserves TrainerWorkspace mount and pushState Back",
+        "public/sw.js uses navigation-only offline fallback and waitUntil; useAutoUpdate blocks during active rides and Polar HRV"
+      ],
+      "files_expected": [
+        "package.json",
+        "apps/web"
+      ],
+      "roadmap_pr": "PR 1.1"
+    },
+    {
+      "id": "R1-02",
+      "milestone": "R1",
+      "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
+      "title": "Implement Bridge WS client, Live Ride HUD (uPlot), Audio/WakeLock, and FinishRideModal",
+      "status": "pending",
+      "depends_on": [
+        "R1-01"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run build",
+      "acceptance_criteria": [
+        "useBridgeClient connects post-auth, throttles sessionStorage writes, and cleans up reconnect timers",
+        "Live Ride HUD uses uPlot with unified Y-axis, stable SIM range slider, always-visible Auto-Pause banner, single cached AudioContext, WakeLock release, and ArrowUp/Down ERG/SIM shortcuts",
+        "FinishRideModal defaults RPE/Feel to null and has bounded Retry Upload timeout"
+      ],
+      "files_expected": [
+        "apps/web/src/bridge",
+        "apps/web/src/features/ride",
+        "apps/web/src/components/FinishRideModal.tsx",
+        "apps/web/src/lib/audioCues.ts",
+        "apps/web/src/locales"
+      ],
+      "roadmap_pr": "PR 1.2"
+    },
+    {
+      "id": "R1-03",
+      "milestone": "R1",
+      "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
+      "title": "Implement Workouts library, localized Quick Templates, and focus-safe Interval Editor",
+      "status": "pending",
+      "depends_on": [
+        "R1-01"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "acceptance_criteria": [
+        "Controlled interval editor inputs never unmount or lose focus on keystrokes",
+        "All Quick Templates and validation errors are localized in fr-CA and en",
+        "Supports ZWO/ERG/MRC import, FIT/ZWO/ERG export, and optimistic duplicate/archive"
+      ],
+      "files_expected": [
+        "apps/web/src/features/workouts",
+        "apps/web/src/locales"
+      ],
+      "roadmap_pr": "PR 1.3"
+    },
+    {
+      "id": "R1-04",
+      "milestone": "R1",
+      "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
+      "title": "Implement Calendar week grid, drag-and-drop swap, and Overview dashboard",
+      "status": "pending",
+      "depends_on": [
+        "R1-03"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "acceptance_criteria": [
+        "Calendar Dock shows Load on Trainer only for cycling workouts and uses local-timezone today",
+        "Drag/drop move, copy, and two-step swap refresh cleanly on partial errors",
+        "Overview excludes completed/skipped sessions from Coming Up and localizes all labels"
+      ],
+      "files_expected": [
+        "apps/web/src/features/calendar",
+        "apps/web/src/features/overview",
+        "apps/web/src/locales"
+      ],
+      "roadmap_pr": "PR 1.4"
+    },
+    {
+      "id": "R1-05",
+      "milestone": "R1",
+      "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
+      "title": "Implement Analytics uPlot charts, Activity Detail modal, and Measurements (Polar H10)",
+      "status": "pending",
+      "depends_on": [
+        "R1-01"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "acceptance_criteria": [
+        "uPlot PMC, 42d/90d union MMP, HRV, and ride timeseries charts handle HR-only rides and stale bucket guards",
+        "ActivityDetailModal supports metric/imperial units and clearing RPE/Feel to null",
+        "MeasurementsPage prevents 1Hz save_polar_hrv error storms, sends day: null, and disables empty live stream start"
+      ],
+      "files_expected": [
+        "apps/web/src/features/analytics",
+        "apps/web/src/features/measurements",
+        "apps/web/src/components/ActivityDetailModal.tsx",
+        "apps/web/src/locales"
+      ],
+      "roadmap_pr": "PR 1.5"
+    },
+    {
+      "id": "R1-06",
+      "milestone": "R1",
+      "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
+      "title": "Implement Routes, Settings, Playwright E2E suite, cutover to apps/web, and delete crates/paincave-web",
+      "status": "pending",
+      "depends_on": [
+        "R1-02",
+        "R1-04",
+        "R1-05"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run test:e2e",
+      "acceptance_criteria": [
+        "Routes trim sliders drag smoothly; Settings sections isolate refresh state; Garmin 429 + has_more pagination works",
+        "Playwright E2E covers login/i18n, interval editor focus, route trim drag, calendar cycling gate, live ride + finish modal, and CSP headers",
+        "wrangler.jsonc points assets.directory to ../../apps/web/dist and crates/paincave-web is cleanly removed"
+      ],
+      "files_expected": [
+        "apps/web/src/features/routes",
+        "apps/web/src/features/settings",
+        "apps/web/e2e",
+        "crates/paincave-worker/wrangler.jsonc",
+        ".github/workflows/deploy.yml",
+        "crates/paincave-cli/src/verify.rs",
+        "Cargo.toml"
+      ],
+      "roadmap_pr": "PR 1.6"
+    },
+    {
+      "id": "R2-01",
+      "milestone": "R2",
+      "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
+      "title": "Scaffold apps/worker (Hono + wrangler types + Better Auth + security headers) with workerd tests",
+      "status": "pending",
+      "depends_on": [
+        "R0-03"
+      ],
+      "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "acceptance_criteria": [
+        "wrangler.jsonc configures UserVaultDO (new_sqlite_classes), DIRECTORY_DB, RIDES_BUCKET, and assets",
+        "Static asset responses clone headers and enforce CSP + HSTS + Referrer-Policy: strict-origin-when-cross-origin",
+        "Better Auth Google OAuth, local preview, allowlist, single-owner lock, device tokens, and CSRF checks pass in real workerd"
+      ],
+      "files_expected": [
+        "package.json",
+        "apps/worker"
+      ],
+      "roadmap_pr": "PR 2.1"
+    },
+    {
+      "id": "R2-02",
+      "milestone": "R2",
+      "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
+      "title": "Implement UserVaultDO per-user SQLite schema, RPC, and strict isolation tests",
+      "status": "pending",
+      "depends_on": [
+        "R2-01"
+      ],
+      "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "acceptance_criteria": [
+        "Each user gets an isolated SQLite DB via env.USER_VAULT.idFromName(userId) with idempotent migrations",
+        "Provider credentials encrypted with AES-GCM v2 AAD; exportAll() and deleteAll() supported",
+        "workerd tests prove complete physical isolation between two users"
+      ],
+      "files_expected": [
+        "apps/worker/src/do",
+        "apps/worker/test/userVault.test.ts"
+      ],
+      "roadmap_pr": "PR 2.2"
+    },
+    {
+      "id": "R2-03",
+      "milestone": "R2",
+      "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
+      "title": "Implement core REST API parity on Hono backed by UserVaultDO and R2",
+      "status": "pending",
+      "depends_on": [
+        "R2-02"
+      ],
+      "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "acceptance_criteria": [
+        "Full REST parity for athlete, workouts, calendar, rides, fitness, routes, and import using packages/contracts schemas",
+        "Native request.formData() upload streaming to R2, null RPE/Feel patch, versioned R2 route trim, and exact 7-day ramp_rate_7d",
+        "Sanitized 500 error handler preserves Set-Cookie headers"
+      ],
+      "files_expected": [
+        "apps/worker/src/routes",
+        "apps/worker/src/services",
+        "apps/worker/test"
+      ],
+      "roadmap_pr": "PR 2.3"
+    },
+    {
+      "id": "R2-04",
+      "milestone": "R2",
+      "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
+      "title": "Implement Garmin and Strava integrations via UserVaultDO Alarms",
+      "status": "pending",
+      "depends_on": [
+        "R2-03"
+      ],
+      "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "acceptance_criteria": [
+        "Garmin sync chunks 1 activity per DO Alarm tick within Workers Free Tier CPU/subrequest budgets",
+        "Garmin serializes rate_limited + has_more, filters negative sentinels, handles HTTP 204, and preserves polar_h10 HRV/RHR",
+        "Strava validates activity:write scope, short-circuits already-uploaded rides, and retries once on HTTP 401 refresh"
+      ],
+      "files_expected": [
+        "apps/worker/src/routes/garmin.ts",
+        "apps/worker/src/routes/strava.ts",
+        "apps/worker/src/services/garminClient.ts",
+        "apps/worker/src/services/garminSync.ts",
+        "apps/worker/src/services/stravaClient.ts",
+        "apps/worker/src/do/userVault.ts",
+        "apps/worker/test"
+      ],
+      "roadmap_pr": "PR 2.4"
+    },
+    {
+      "id": "R2-05",
+      "milestone": "R2",
+      "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
+      "title": "Implement Remote Stateless MCP Server with @modelcontextprotocol/sdk and OAuth 2.1",
+      "status": "pending",
+      "depends_on": [
+        "R2-03"
+      ],
+      "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "acceptance_criteria": [
+        "Streamable HTTP MCP mounted at /mcp using official @modelcontextprotocol/sdk and packages/contracts schemas",
+        "Atomic schedule_batch inside UserVaultDO SQLite transaction with accurate dry_run",
+        "OAuth 2.1 PKCE + DCR enforces dynamic consent CSP form-action, CR/LF rejection, and CSRF binding"
+      ],
+      "files_expected": [
+        "apps/worker/src/mcp",
+        "apps/worker/test"
+      ],
+      "roadmap_pr": "PR 2.5"
+    },
+    {
+      "id": "R2-06",
+      "milestone": "R2",
+      "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
+      "title": "Add D1 to UserVaultDO migration script, parity verification, cutover, and delete crates/paincave-worker",
+      "status": "pending",
+      "depends_on": [
+        "R2-04",
+        "R2-05"
+      ],
+      "verify_cmd": "npm --workspace apps/worker run test && ./scripts/verify.sh --strict",
+      "acceptance_criteria": [
+        "Idempotent D1 -> UserVaultDO migration script supports --dry-run and verifies exact row counts and checksums",
+        "R2 object keys remain unchanged; full workerd + Playwright parity passes",
+        "deploy.yml and verify.sh build/deploy apps/worker and crates/paincave-worker is cleanly removed"
+      ],
+      "files_expected": [
+        "scripts/migrate-d1-to-do.ts",
+        ".github/workflows/deploy.yml",
+        "crates/paincave-cli/src/verify.rs",
+        "crates/paincave-cli/src/wrangler.rs",
+        "Cargo.toml"
+      ],
+      "roadmap_pr": "PR 2.6"
+    },
+    {
+      "id": "R3-01",
+      "milestone": "R3",
+      "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
+      "title": "Add smooth route bearing_deg and interpolated position frames to trainer-bridge",
+      "status": "pending",
+      "depends_on": [
+        "R1-06"
+      ],
+      "verify_cmd": "cargo test -p paincave-core -p paincave-bridge && cargo clippy -p paincave-core -p paincave-bridge --all-targets -- -D warnings",
+      "acceptance_criteria": [
+        "SyntheticRoute::position_at computes smoothed forward great-circle bearing_deg",
+        "Optional 4Hz interpolated position frames stream over WS without altering the 1Hz ERG/recording clock",
+        "packages/contracts/generated updated cleanly"
+      ],
+      "files_expected": [
+        "crates/paincave-core/src/protocol.rs",
+        "crates/trainer-bridge/src/route.rs",
+        "crates/trainer-bridge/src/engine/workout.rs",
+        "crates/trainer-bridge/src/lib.rs",
+        "packages/contracts/generated"
+      ],
+      "roadmap_pr": "PR 3.1"
+    },
+    {
+      "id": "R3-02",
+      "milestone": "R3",
+      "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
+      "title": "Implement $0 Route Street-Imagery Indexer (Mapillary/Panoramax STAC) and R2 manifest cache",
+      "status": "pending",
+      "depends_on": [
+        "R3-01"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "acceptance_criteria": [
+        "Queries Mapillary and/or Panoramax STAC along route waypoints at ~20m spacing matching bearing within +-45 deg",
+        "Stores compact RouteImageryManifest in R2 with coverage_pct badge in fr-CA and en",
+        "Never calls paid Google Street View APIs and never blocks GPX import on imagery failure"
+      ],
+      "files_expected": [
+        "apps/web/src/features/routes/imageryIndexer.ts",
+        "apps/web/src/features/routes/imageryIndexer.test.ts",
+        "packages/contracts"
+      ],
+      "roadmap_pr": "PR 3.2"
+    },
+    {
+      "id": "R3-03",
+      "milestone": "R3",
+      "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
+      "title": "Implement VirtualRideStage renderer with frame prefetching and MapLibre 3D terrain fallback",
+      "status": "pending",
+      "depends_on": [
+        "R3-02"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run build",
+      "acceptance_criteria": [
+        "Prefetches 5-10 frames ahead and releases stale frames to cap RAM",
+        "Smooth forward zoom + crossfade synced to distance_m and speed_kph with 360 yaw alignment",
+        "Automatically falls back to pitched MapLibre 3D follow camera on imagery gaps or offline"
+      ],
+      "files_expected": [
+        "apps/web/src/features/ride/virtual",
+        "apps/web/package.json"
+      ],
+      "roadmap_pr": "PR 3.3"
+    },
+    {
+      "id": "R3-04",
+      "milestone": "R3",
+      "roadmap_doc": "docs/roadmap/04-virtual-rides-street-view.md",
+      "title": "Integrate VirtualRideStage into RidePage HUD, update CSP, and add Playwright E2E",
+      "status": "pending",
+      "depends_on": [
+        "R3-03"
+      ],
+      "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test && npm --workspace apps/web run test:e2e",
+      "acceptance_criteria": [
+        "Localized view toggle (Vue rue / Carte 3D / Classique and Street View / 3D Map / Classic) with translucent HUD and grade sync",
+        "CSP updated cleanly for Mapillary/Panoramax/OpenFreeMap tile domains",
+        "Playwright E2E verifies frame advancement and automatic 3D fallback on coverage gap"
+      ],
+      "files_expected": [
+        "apps/web/src/features/ride/RidePage.tsx",
+        "apps/web/src/features/ride/virtual",
+        "apps/web/src/locales",
+        "apps/web/e2e/virtual-ride.spec.ts"
+      ],
+      "roadmap_pr": "PR 3.4"
     }
-  ]
+  ],
+  "project": "paincave",
+  "schema_version": 1
 }

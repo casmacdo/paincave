@@ -103,3 +103,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-11-27 18:15 UTC — M11-04 (`pending` -> `done`)
 - Extended vertical E2E loop for two isolated users (cycling bridge + Garmin runner/strength/.FIT export) on isolated ports and passed full strict verification
+
+## 2026-12-08 05:12 UTC — R0-01 (`pending` -> `done`)
+- Completed PR 0.1 contract codegen (Copilot ba9e768 + review fixes: opt-in codegen feature, schema parity, extra core types, strict tsc --noEmit, Cargo.lock)

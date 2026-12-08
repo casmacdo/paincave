@@ -17,6 +17,10 @@ const VALID_STATUSES: [&str; 4] = ["pending", "in_progress", "done", "blocked"];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskEntry {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub milestone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roadmap_doc: Option<String>,
     pub title: String,
     pub status: String,
     pub depends_on: Vec<String>,
@@ -115,14 +119,15 @@ pub fn validate_dag_at(path: &Path) -> Result<(usize, usize)> {
     Ok((data.tasks.len(), done))
 }
 
-fn find_next_task<'a>(
-    tasks: &'a [TaskEntry],
+fn find_next_task_in_scope<'a>(
+    scoped: &[&'a TaskEntry],
     by_id: &HashMap<String, &'a TaskEntry>,
 ) -> Option<&'a TaskEntry> {
-    let candidates = tasks
+    let candidates = scoped
         .iter()
+        .copied()
         .filter(|t| t.status == "in_progress")
-        .chain(tasks.iter().filter(|t| t.status == "pending"));
+        .chain(scoped.iter().copied().filter(|t| t.status == "pending"));
     for task in candidates {
         let ready = task
             .depends_on
@@ -140,6 +145,7 @@ pub fn run_next_task(
     all: bool,
     json_mode: bool,
     field: Option<&str>,
+    milestone: Option<&str>,
 ) -> Result<i32> {
     let root = repo_root()?;
     let data = load_tasks_from(&root.join("automation/tasks.json"))?;
@@ -151,8 +157,23 @@ pub fn run_next_task(
         return Ok(0);
     }
 
+    let scoped: Vec<&TaskEntry> = match milestone {
+        Some(m) => {
+            let matches: Vec<&TaskEntry> = data
+                .tasks
+                .iter()
+                .filter(|t| t.milestone.as_deref() == Some(m))
+                .collect();
+            if matches.is_empty() {
+                bail!("No tasks found for milestone '{m}'");
+            }
+            matches
+        }
+        None => data.tasks.iter().collect(),
+    };
+
     if all {
-        for t in &data.tasks {
+        for t in &scoped {
             let icon = match t.status.as_str() {
                 "done" => "✓",
                 "in_progress" => "▶",
@@ -169,11 +190,11 @@ pub fn run_next_task(
         return Ok(0);
     }
 
-    let next = find_next_task(&data.tasks, &by_id);
-    let all_done = data.tasks.iter().all(|t| t.status == "done");
-    let blocked: Vec<&TaskEntry> = data
-        .tasks
+    let next = find_next_task_in_scope(&scoped, &by_id);
+    let all_done = scoped.iter().all(|t| t.status == "done");
+    let blocked: Vec<&TaskEntry> = scoped
         .iter()
+        .copied()
         .filter(|t| t.status == "blocked")
         .collect();
 
@@ -181,7 +202,14 @@ pub fn run_next_task(
         match f {
             "done" => println!("{}", if all_done { "true" } else { "false" }),
             "id" => println!("{}", next.map(|t| t.id.as_str()).unwrap_or("")),
-            other => bail!("Unsupported --field '{other}' (expected 'done' or 'id')"),
+            "title" => println!("{}", next.map(|t| t.title.as_str()).unwrap_or("")),
+            "roadmap_doc" => println!(
+                "{}",
+                next.and_then(|t| t.roadmap_doc.as_deref()).unwrap_or("")
+            ),
+            other => bail!(
+                "Unsupported --field '{other}' (expected 'done', 'id', 'title', or 'roadmap_doc')"
+            ),
         }
         return Ok(0);
     }
@@ -370,6 +398,8 @@ mod tests {
     fn mk_task(id: &str, status: &str, deps: &[&str]) -> TaskEntry {
         TaskEntry {
             id: id.into(),
+            milestone: None,
+            roadmap_doc: None,
             title: format!("Title {id}"),
             status: status.into(),
             depends_on: deps.iter().map(|s| (*s).to_owned()).collect(),
@@ -384,8 +414,9 @@ mod tests {
     fn dag_validation_detects_cycles_and_finds_ready_task() {
         let tasks = vec![mk_task("A", "done", &[]), mk_task("B", "pending", &["A"])];
         let by_id = validate_dag(&tasks).unwrap_or_else(|_| unreachable!());
+        let scoped: Vec<&TaskEntry> = tasks.iter().collect();
         assert_eq!(
-            find_next_task(&tasks, &by_id).map(|t| t.id.as_str()),
+            find_next_task_in_scope(&scoped, &by_id).map(|t| t.id.as_str()),
             Some("B")
         );
 
@@ -394,5 +425,46 @@ mod tests {
             mk_task("B", "pending", &["A"]),
         ];
         assert!(validate_dag(&cyclic).is_err());
+    }
+
+    #[test]
+    fn milestone_filter_resolves_cross_milestone_deps_and_done_state() {
+        let mut m11 = mk_task("M11-04", "done", &[]);
+        m11.milestone = Some("M11".into());
+        let mut r0_1 = mk_task("R0-01", "done", &["M11-04"]);
+        r0_1.milestone = Some("R0".into());
+        r0_1.roadmap_doc = Some("docs/roadmap/01-contracts-and-codegen.md".into());
+        let mut r0_2 = mk_task("R0-02", "pending", &["R0-01"]);
+        r0_2.milestone = Some("R0".into());
+        r0_2.roadmap_doc = Some("docs/roadmap/01-contracts-and-codegen.md".into());
+        let mut r1_1 = mk_task("R1-01", "pending", &["R0-02"]);
+        r1_1.milestone = Some("R1".into());
+
+        let tasks = vec![m11, r0_1, r0_2, r1_1];
+        let by_id = validate_dag(&tasks).unwrap_or_else(|_| unreachable!());
+
+        let r0_scope: Vec<&TaskEntry> = tasks
+            .iter()
+            .filter(|t| t.milestone.as_deref() == Some("R0"))
+            .collect();
+        let next_r0 = find_next_task_in_scope(&r0_scope, &by_id);
+        assert_eq!(next_r0.map(|t| t.id.as_str()), Some("R0-02"));
+        assert_eq!(
+            next_r0.and_then(|t| t.roadmap_doc.as_deref()),
+            Some("docs/roadmap/01-contracts-and-codegen.md")
+        );
+        assert!(!r0_scope.iter().all(|t| t.status == "done"));
+
+        let r1_scope: Vec<&TaskEntry> = tasks
+            .iter()
+            .filter(|t| t.milestone.as_deref() == Some("R1"))
+            .collect();
+        assert!(find_next_task_in_scope(&r1_scope, &by_id).is_none());
+
+        let m11_scope: Vec<&TaskEntry> = tasks
+            .iter()
+            .filter(|t| t.milestone.as_deref() == Some("M11"))
+            .collect();
+        assert!(m11_scope.iter().all(|t| t.status == "done"));
     }
 }

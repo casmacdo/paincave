@@ -36,6 +36,20 @@ done
 
 mkdir -p automation/logs
 
+PREEXISTING_UNTRACKED_FILE="$(mktemp)"
+trap 'rm -f "$PREEXISTING_UNTRACKED_FILE"' EXIT
+git ls-files --others --exclude-standard | sort > "$PREEXISTING_UNTRACKED_FILE"
+
+safe_git_stage() {
+  git add -u
+  while IFS= read -r rel_path; do
+    [[ -z "$rel_path" ]] && continue
+    if ! grep -Fxq "$rel_path" "$PREEXISTING_UNTRACKED_FILE"; then
+      git add -- "$rel_path"
+    fi
+  done < <(git ls-files --others --exclude-standard)
+}
+
 LAST_TASK_ID=""
 CONSECUTIVE_FAILURES=0
 LAST_FAIL_LOG=""
@@ -131,7 +145,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
       cargo run -q -p paincave-cli -- update-task "$TASK_ID" done --note "Completed and verified by autonomous loop (attempt $ATTEMPT)"
     fi
     if [[ "$AUTO_COMMIT" -eq 1 ]]; then
-      git add -A
+      safe_git_stage
       if ! git diff --cached --quiet; then
         git commit -m "feat($TASK_ID): complete autonomous task $TASK_ID"
       fi
