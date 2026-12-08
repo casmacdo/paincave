@@ -10,7 +10,7 @@ set -euo pipefail
 # Usage:
 #   ./scripts/copilot-phase.sh R0 --dry-run
 #   ./scripts/copilot-phase.sh R0
-#   ./scripts/copilot-phase.sh R1 --model claude-sonnet-4.5 --max-continues 20
+#   ./scripts/copilot-phase.sh R1 --model claude-sonnet-5 --max-continues 20
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
@@ -24,7 +24,7 @@ Options:
   --branch <name>          Git branch name (default: roadmap/phase-<PHASE>)
   --max-attempts <N>       Max consecutive failed attempts per task before halting (default: 3)
   --max-continues <N>      Max Copilot autopilot continuations per task (default: 15)
-  --model <name>           Optional Copilot CLI --model override
+  --model <name>           Copilot CLI --model override (default: COPILOT_MODEL env var or 'auto')
   --no-commit              Do not auto-commit passing tasks on the phase branch
 EOF
   exit 0
@@ -46,7 +46,7 @@ AUTO_COMMIT=1
 BRANCH="roadmap/phase-${PHASE}"
 MAX_ATTEMPTS=3
 MAX_CONTINUES=15
-MODEL=""
+MODEL="${COPILOT_MODEL:-auto}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -108,17 +108,20 @@ CONSECUTIVE_FAILURES=0
 LAST_FAIL_LOG=""
 MAX_ITERATIONS=30
 
+CLI_BIN="$REPO_ROOT/target/debug/paincave-cli"
+
 for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   echo ""
   echo "========================================================================"
   echo " PainCave Copilot Phase Runner — Phase $PHASE (Iteration $iter)"
   echo "========================================================================"
 
-  ALL_DONE="$(cargo run -q -p paincave-cli -- next-task --milestone "$PHASE" --field done)"
-  TASK_ID="$(cargo run -q -p paincave-cli -- next-task --milestone "$PHASE" --field id)"
-  TASK_TITLE="$(cargo run -q -p paincave-cli -- next-task --milestone "$PHASE" --field title)"
-  ROADMAP_DOC="$(cargo run -q -p paincave-cli -- next-task --milestone "$PHASE" --field roadmap_doc)"
-  NEXT_JSON="$(cargo run -q -p paincave-cli -- next-task --milestone "$PHASE" --json)"
+  cargo build -q -p paincave-cli
+  ALL_DONE="$("$CLI_BIN" next-task --milestone "$PHASE" --field done)"
+  TASK_ID="$("$CLI_BIN" next-task --milestone "$PHASE" --field id)"
+  TASK_TITLE="$("$CLI_BIN" next-task --milestone "$PHASE" --field title)"
+  ROADMAP_DOC="$("$CLI_BIN" next-task --milestone "$PHASE" --field roadmap_doc)"
+  NEXT_JSON="$("$CLI_BIN" next-task --milestone "$PHASE" --json)"
 
   if [[ "$ALL_DONE" == "true" ]]; then
     echo ""
@@ -132,7 +135,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
 
   if [[ -z "$TASK_ID" ]]; then
     echo "==> No unblocked tasks remain in phase $PHASE (dependencies unmet or task blocked)." >&2
-    cargo run -q -p paincave-cli -- next-task --milestone "$PHASE" --all || true
+    "$CLI_BIN" next-task --milestone "$PHASE" --all || true
     exit 2
   fi
 
@@ -177,14 +180,13 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   COPILOT_ARGS=(
     --allow-all-tools
     --autopilot
+    --no-ask-user
     --max-autopilot-continues "$MAX_CONTINUES"
+    --model "$MODEL"
     --deny-tool 'shell(git push:*)'
     --deny-tool 'shell(wrangler deploy:*)'
     --deny-tool 'shell(wrangler d1 migrations apply:*)'
   )
-  if [[ -n "$MODEL" ]]; then
-    COPILOT_ARGS+=(--model "$MODEL")
-  fi
 
   echo "==> Task: $TASK_ID — $TASK_TITLE (attempt $ATTEMPT/$MAX_ATTEMPTS)"
   echo "    Branch: $BRANCH"
@@ -202,6 +204,12 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   AGENT_RC=${PIPESTATUS[0]}
   set -e
 
+  if [[ "$AGENT_RC" -ne 0 ]] && grep -Eq 'Execution failed: Model .* is not available|Not authenticated|Please login' "$RUN_LOG"; then
+    echo "==> FATAL: Copilot CLI configuration/model/auth error (leaving $TASK_ID unblocked)." >&2
+    echo "    Try: ./scripts/copilot-phase.sh $PHASE --model auto   (or: copilot config model auto)" >&2
+    exit 6
+  fi
+
   echo "==> Running post-iteration verification for $TASK_ID"
   set +e
   {
@@ -210,7 +218,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
   VERIFY_RC=${PIPESTATUS[0]}
   set -e
 
-  CUR_STATUS="$(cargo run -q -p paincave-cli -- task-status "$TASK_ID")"
+  CUR_STATUS="$("$CLI_BIN" task-status "$TASK_ID")"
   if [[ "$CUR_STATUS" == "blocked" ]]; then
     echo "==> Agent marked $TASK_ID as BLOCKED. Halting for human review."
     exit 3
@@ -218,7 +226,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
 
   if [[ "$AGENT_RC" -eq 0 && "$VERIFY_RC" -eq 0 ]]; then
     if [[ "$CUR_STATUS" != "done" ]]; then
-      cargo run -q -p paincave-cli -- update-task "$TASK_ID" done --skip-verify \
+      "$CLI_BIN" update-task "$TASK_ID" done --skip-verify \
         --note "Completed and verified by copilot-phase.sh (attempt $ATTEMPT)"
     fi
     if [[ "$AUTO_COMMIT" -eq 1 ]]; then
@@ -240,7 +248,7 @@ for ((iter = 1; iter <= MAX_ITERATIONS; iter++)); do
     echo "==> Attempt $ATTEMPT for $TASK_ID FAILED (agent_rc=$AGENT_RC, verify_rc=$VERIFY_RC)."
     if [[ "$CONSECUTIVE_FAILURES" -ge "$MAX_ATTEMPTS" ]]; then
       echo "==> CIRCUIT BREAKER TRIPPED after $MAX_ATTEMPTS consecutive failures on $TASK_ID."
-      cargo run -q -p paincave-cli -- update-task "$TASK_ID" blocked \
+      "$CLI_BIN" update-task "$TASK_ID" blocked \
         --note "Circuit breaker tripped after $MAX_ATTEMPTS failed attempts. See $LAST_FAIL_LOG"
       exit 4
     fi
