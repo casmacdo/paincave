@@ -106,3 +106,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 05:12 UTC — R0-01 (`pending` -> `done`)
 - Completed PR 0.1 contract codegen (Copilot ba9e768 + review fixes: opt-in codegen feature, schema parity, extra core types, strict tsc --noEmit, Cargo.lock)
+
+## 2026-12-08 05:48 UTC — R0-02 (`in_progress` -> `done`)
+- Added feature-gated paincave-core-wasm facade and bundled package; strict clippy, 5 Vitest parity/type/size tests, and ./scripts/verify.sh pass; gzipped WASM 135184 bytes

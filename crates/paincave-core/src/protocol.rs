@@ -1,8 +1,9 @@
+#[cfg(feature = "full")]
 use std::collections::HashSet;
 
-use chrono::{Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "full")]
 use crate::physiology::mmp::MMP_DURATIONS;
 
 /// Sentinel duration (`u32::MAX`) used for open-ended route simulation/ERG steps.
@@ -820,6 +821,7 @@ pub struct RideUploadSummary {
     pub peaks: Vec<MmpPoint>,
 }
 
+#[cfg(feature = "full")]
 impl RideUploadSummary {
     pub fn validate(&self) -> Result<(), String> {
         if uuid::Uuid::parse_str(&self.ride_uuid).is_err() {
@@ -996,7 +998,58 @@ pub fn is_valid_iso_day(day: &str) -> bool {
     {
         return false;
     }
-    NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok_and(|d| (1970..=2100).contains(&d.year()))
+    let bytes = day.as_bytes();
+    let year = parse_four(bytes, 0);
+    let month = parse_two(bytes, 5);
+    let day_num = parse_two(bytes, 8);
+    let (Some(year), Some(month), Some(day_num)) = (year, month, day_num) else {
+        return false;
+    };
+    if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    (1..=days[(month - 1) as usize]).contains(&day_num)
+}
+
+fn parse_four(bytes: &[u8], offset: usize) -> Option<u32> {
+    if offset + 4 > bytes.len() {
+        return None;
+    }
+    let mut value = 0u32;
+    for &byte in &bytes[offset..offset + 4] {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value * 10 + u32::from(byte - b'0');
+    }
+    Some(value)
+}
+
+fn parse_two(bytes: &[u8], offset: usize) -> Option<u32> {
+    if offset + 2 > bytes.len() {
+        return None;
+    }
+    let tens = bytes[offset];
+    let ones = bytes[offset + 1];
+    if !tens.is_ascii_digit() || !ones.is_ascii_digit() {
+        return None;
+    }
+    Some(u32::from(tens - b'0') * 10 + u32::from(ones - b'0'))
 }
 
 #[cfg(test)]

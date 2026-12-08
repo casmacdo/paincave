@@ -1,0 +1,22 @@
+{
+  "name": "@paincave/core-wasm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./pkg": "./pkg/paincave_core_wasm.js"
+  },
+  "scripts": {
+    "build": "RUSTFLAGS='-C target-feature=-bulk-memory' wasm-pack build ../../crates/paincave-core-wasm --target bundler --release --out-dir ../../packages/core-wasm/pkg",
+    "test": "npm run build && vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^5.9.3",
+    "vite-plugin-top-level-await": "^1.6.0",
+    "vite-plugin-wasm": "^3.6.0",
+    "vitest": "^3.2.4"
+  }
+}

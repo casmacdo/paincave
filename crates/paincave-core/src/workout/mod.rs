@@ -1,11 +1,14 @@
+#[cfg(feature = "full")]
 pub mod export;
 pub mod flatten;
 pub mod guardrails;
+#[cfg(feature = "full")]
 pub mod import;
 pub mod run_schema;
 pub mod schema;
 pub mod strength_schema;
 
+#[cfg(feature = "full")]
 pub use export::{to_erg_text, to_mrc_text, to_zwo_xml};
 pub use flatten::{
     MAX_FLATTENED_STEPS, WorkoutLoadPrediction, expand_planned_power_series, flatten_workout,
@@ -18,6 +21,7 @@ pub use guardrails::{
     validate_run_workout_guardrails, validate_strength_workout_guardrails,
     validate_workout_guardrails,
 };
+#[cfg(feature = "full")]
 pub use import::{
     ErgMrcImportOptions, import_erg_or_mrc_text, import_workout_file, import_zwo_xml,
 };

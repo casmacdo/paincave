@@ -1,10 +1,13 @@
+#[cfg(feature = "full")]
 pub mod cp;
 pub mod intervals;
 pub mod metrics;
 pub mod mmp;
+#[cfg(feature = "full")]
 pub mod pmc;
 pub mod running;
 
+#[cfg(feature = "full")]
 pub use cp::{CriticalPowerEstimate, estimate_critical_power};
 pub use intervals::compute_interval_executions;
 pub use metrics::{
@@ -12,6 +15,7 @@ pub use metrics::{
     compute_ride_metrics,
 };
 pub use mmp::{MMP_DURATIONS, compute_mmp_curve};
+#[cfg(feature = "full")]
 pub use pmc::{DailyPmcOptions, DailyPmcPoint, DailyTssInput, compute_daily_pmc, enumerate_days};
 pub use running::{
     RunningBestEffort, RunningLapSummary, RunningMetricsOptions, RunningMetricsResult,

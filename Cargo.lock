@@ -1843,6 +1843,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "paincave-core-wasm"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "paincave-core",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "paincave-web"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,7 @@
+{
+  "name": "paincave",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ]
+}

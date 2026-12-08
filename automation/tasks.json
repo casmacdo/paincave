@@ -815,11 +815,13 @@
       "milestone": "R0",
       "roadmap_doc": "docs/roadmap/01-contracts-and-codegen.md",
       "title": "Add tiny paincave-core-wasm package for client-side FIT and physiology",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R0-01"
       ],
       "verify_cmd": "cargo clippy -p paincave-core-wasm --target wasm32-unknown-unknown -- -D warnings && npm --workspace packages/core-wasm test",
+      "notes": "Added feature-gated paincave-core-wasm facade and bundled package; strict clippy, 5 Vitest parity/type/size tests, and ./scripts/verify.sh pass; gzipped WASM 135184 bytes",
+      "updated_at": "2026-12-08T05:48:18.726Z",
       "acceptance_criteria": [
         "Exposes parseFitAndComputeSummary, parseGpxRoute, and validateAndFlattenWorkout via wasm-bindgen",
         "Gzipped .wasm bundle is <= 200 KB (target < 150 KB)",

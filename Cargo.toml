@@ -1,6 +1,7 @@
 [workspace]
 members = [
   "crates/paincave-core",
+  "crates/paincave-core-wasm",
   "crates/trainer-bridge",
   "crates/paincave-worker",
   "crates/paincave-web",
@@ -23,6 +24,6 @@ unwrap_used = "warn"
 expect_used = "warn"
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "thin"
 codegen-units = 1

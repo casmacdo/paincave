@@ -1,12 +1,16 @@
+#[cfg(feature = "full")]
 use std::sync::LazyLock;
 
+#[cfg(feature = "full")]
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "full")]
 static RE_RPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:rpe\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*rpe)")
         .unwrap_or_else(|_| unreachable!())
 });
+#[cfg(feature = "full")]
 static RE_RIR: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(?:(\d+(?:\.\d+)?)\s*rir|rir\s*(\d+(?:\.\d+)?))")
         .unwrap_or_else(|_| unreachable!())
@@ -310,21 +314,52 @@ fn parse_rpe_intensity(target: Option<&str>) -> f64 {
     let Some(t) = target else {
         return 7.0;
     };
-    if let Some(caps) = RE_RPE.captures(t)
-        && let Some(m) = caps.get(1).or_else(|| caps.get(2))
-        && let Ok(val) = m.as_str().parse::<f64>()
-        && val.is_finite()
+    #[cfg(all(feature = "wasm-client", not(feature = "full")))]
     {
-        return val.clamp(1.0, 10.0);
+        let lower = t.to_ascii_lowercase();
+        if lower.contains("rir")
+            && let Some(val) = first_decimal_number(&lower)
+        {
+            return (10.0 - val).clamp(1.0, 10.0);
+        }
+        if let Some(val) = first_decimal_number(&lower) {
+            return val.clamp(1.0, 10.0);
+        }
+        7.0
     }
-    if let Some(caps) = RE_RIR.captures(t)
-        && let Some(m) = caps.get(1).or_else(|| caps.get(2))
-        && let Ok(val) = m.as_str().parse::<f64>()
-        && val.is_finite()
+    #[cfg(feature = "full")]
     {
-        return (10.0 - val).clamp(1.0, 10.0);
+        if let Some(caps) = RE_RPE.captures(t)
+            && let Some(m) = caps.get(1).or_else(|| caps.get(2))
+            && let Ok(val) = m.as_str().parse::<f64>()
+            && val.is_finite()
+        {
+            return val.clamp(1.0, 10.0);
+        }
+        if let Some(caps) = RE_RIR.captures(t)
+            && let Some(m) = caps.get(1).or_else(|| caps.get(2))
+            && let Ok(val) = m.as_str().parse::<f64>()
+            && val.is_finite()
+        {
+            return (10.0 - val).clamp(1.0, 10.0);
+        }
+        7.0
     }
-    7.0
+}
+
+#[cfg(all(feature = "wasm-client", not(feature = "full")))]
+fn first_decimal_number(text: &str) -> Option<f64> {
+    let mut start: Option<usize> = None;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte.is_ascii_digit() || byte == b'.' {
+            start.get_or_insert(index);
+        } else if let Some(begin) = start.take()
+            && let Ok(value) = text[begin..index].parse::<f64>()
+        {
+            return Some(value);
+        }
+    }
+    start.and_then(|begin| text[begin..].parse::<f64>().ok())
 }
 
 pub fn is_heavy_lower_body_strength(spec: &StrengthWorkoutSpec) -> bool {

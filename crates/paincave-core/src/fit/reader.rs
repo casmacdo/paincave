@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::physiology::{js_round, to_fixed_dp};
@@ -214,9 +213,30 @@ fn read_sint32(bytes: &[u8], offset: usize, little_endian: bool) -> Option<i32> 
 
 fn fit_timestamp_to_iso(fit_ts: u32) -> String {
     let unix_s = FIT_EPOCH_UNIX_S + i64::from(fit_ts);
-    DateTime::<Utc>::from_timestamp(unix_s, 0)
-        .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
-        .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_string())
+    let (year, month, day, hour, minute, second) = civil_time_from_unix_seconds(unix_s);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.000Z")
+}
+
+fn civil_time_from_unix_seconds(unix_s: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = unix_s.div_euclid(86_400);
+    let seconds = unix_s.rem_euclid(86_400) as u32;
+    let hour = seconds / 3_600;
+    let minute = (seconds % 3_600) / 60;
+    let second = seconds % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    (year, month as u32, day as u32, hour, minute, second)
 }
 
 /// Pure-Rust FIT v1/v2 decoder extracting multi-sport session metadata (msg 18),
