@@ -2,7 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { BridgeCommand } from "@paincave/contracts";
 
+import { useOptionalSharedBridge } from "../../bridge/BridgeContext";
 import { useBridgeClient } from "../../bridge/useBridgeClient";
+import { PageHeader } from "../../components/PageHeader";
+import { SafeLink } from "../../components/SafeLink";
 import { LiveSensorCharts } from "./LiveSensorCharts";
 import { MeasurementControls } from "./MeasurementControls";
 import {
@@ -47,26 +50,15 @@ export interface MeasurementsPageProps {
   liveStreamStatus?: LiveStreamStatusLike | null;
   initialLiveStream?: LiveStreamStatusLike | null;
   startedAtUtc?: string | null;
-  onSavePolarHrv?: (
-    payload: PolarHrvSavePayload,
-  ) => Promise<unknown>;
+  onSavePolarHrv?: (payload: PolarHrvSavePayload) => Promise<unknown>;
   onStartLiveStreams?: (
-    streams: Array<
-      "heart_rate" | "rr_intervals" | "ecg" | "accelerometer"
-    >,
+    streams: Array<"heart_rate" | "rr_intervals" | "ecg" | "accelerometer">,
   ) => void;
   onStopLiveStreams?: (
-    streams: Array<
-      "heart_rate" | "rr_intervals" | "ecg" | "accelerometer"
-    >,
+    streams: Array<"heart_rate" | "rr_intervals" | "ecg" | "accelerometer">,
   ) => void;
   onStartHrvMeasurement?: (durationS: number) => void;
   onCancelHrvMeasurement?: () => void;
-}
-
-interface SensorStateProps {
-  hrv: HrvMeasurementStatusLike;
-  live: LiveStreamStatusLike;
 }
 
 function idleHrvStatus(): HrvMeasurementStatusLike {
@@ -111,11 +103,14 @@ export function MeasurementsPage({
   onCancelHrvMeasurement,
 }: MeasurementsPageProps) {
   const { t } = useTranslation();
-  const hookBridge = useBridgeClient({
-    authenticated: bridge ? false : authenticated,
+  const sharedBridge = useOptionalSharedBridge();
+  const fallbackBridge = useBridgeClient({
+    authenticated: bridge || sharedBridge ? false : authenticated,
     url: bridgeUrl,
   });
-  const activeBridge: MeasurementsBridgeLike = bridge ?? hookBridge;
+  const activeBridge: MeasurementsBridgeLike =
+    bridge ?? (sharedBridge as MeasurementsBridgeLike | null) ?? fallbackBridge;
+
   const snapshot = activeBridge.snapshot;
   const sensors = snapshot?.sensors;
   const telemetrySensors = snapshot?.telemetry?.sensors;
@@ -134,10 +129,6 @@ export function MeasurementsPage({
     sensors?.live_stream ??
     telemetrySensors?.live_stream ??
     idleLiveStatus();
-  const sensorState: SensorStateProps = {
-    hrv: resolvedHrv,
-    live: resolvedLive,
-  };
 
   const [durationS, setDurationS] = useState(300);
   const [heartRate, setHeartRate] = useState(true);
@@ -147,13 +138,9 @@ export function MeasurementsPage({
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const attemptedKeysRef =
-    useRef<Set<string>>(new Set<string>());
-  const startedAtRef = useRef<string | null>(
-    startedAtUtc ?? null,
-  );
-  const lastPayloadRef =
-    useRef<PolarHrvSavePayload | null>(null);
+  const attemptedKeysRef = useRef<Set<string>>(new Set<string>());
+  const startedAtRef = useRef<string | null>(startedAtUtc ?? null);
+  const lastPayloadRef = useRef<PolarHrvSavePayload | null>(null);
 
   const sendCommand = (command: BridgeCommand): boolean => {
     if (activeBridge.sendCommand) {
@@ -162,9 +149,7 @@ export function MeasurementsPage({
     return activeBridge.send ? activeBridge.send(command) : false;
   };
 
-  const savePayload = async (
-    payload: PolarHrvSavePayload,
-  ): Promise<void> => {
+  const savePayload = async (payload: PolarHrvSavePayload): Promise<void> => {
     lastPayloadRef.current = payload;
     setSaving(true);
     setSaveError(null);
@@ -184,7 +169,7 @@ export function MeasurementsPage({
   };
 
   useEffect(() => {
-    const status = sensorState.hrv;
+    const status = resolvedHrv;
     if (
       status.phase !== "complete" ||
       typeof status.rmssd_ms !== "number" ||
@@ -194,8 +179,7 @@ export function MeasurementsPage({
       return;
     }
     if (!startedAtRef.current) {
-      startedAtRef.current =
-        status.started_at_utc ?? new Date().toISOString();
+      startedAtRef.current = status.started_at_utc ?? new Date().toISOString();
     }
     const key = createPolarHrvAttemptKey(
       startedAtRef.current,
@@ -208,15 +192,15 @@ export function MeasurementsPage({
     void savePayload(payload);
   }, [
     onSavePolarHrv,
-    sensorState.hrv.average_hr_bpm,
-    sensorState.hrv.elapsed_s,
-    sensorState.hrv.phase,
-    sensorState.hrv.rmssd_ms,
-    sensorState.hrv.rr_count,
-    sensorState.hrv.started_at_utc,
+    resolvedHrv.average_hr_bpm,
+    resolvedHrv.elapsed_s,
+    resolvedHrv.phase,
+    resolvedHrv.rmssd_ms,
+    resolvedHrv.rr_count,
+    resolvedHrv.started_at_utc,
   ]);
 
-  const statusPhase = sensorState.hrv.phase;
+  const statusPhase = resolvedHrv.phase;
   const statusLabel =
     statusPhase === "measuring"
       ? t("measurements.measuring")
@@ -227,16 +211,25 @@ export function MeasurementsPage({
           : statusPhase === "insufficient_data"
             ? t("measurements.insufficient")
             : t("measurements.ready");
+
   return (
     <main className="destination" data-testid="measurements-page">
-      <header className="destination-header">
-        <p className="eyebrow">{t("app.name")}</p>
-        <h1>{t("pages.measurements.title")}</h1>
-        <p>{t("pages.measurements.subtitle")}</p>
-      </header>
+      <PageHeader
+        title={t("pages.measurements.title")}
+        subtitle={t("pages.measurements.subtitle")}
+        actions={
+          <SafeLink
+            to="/trends"
+            className="btn-secondary inline-flex min-h-9 items-center no-underline"
+          >
+            {t("nav.trends")} →
+          </SafeLink>
+        }
+      />
+
       <MeasurementControls
-        hrv={sensorState.hrv}
-        live={sensorState.live}
+        hrv={resolvedHrv}
+        live={resolvedLive}
         statusLabel={statusLabel}
         durationS={durationS}
         heartRate={heartRate}
@@ -253,42 +246,31 @@ export function MeasurementsPage({
         onAccelerometerChange={setAccelerometer}
         onStartStreams={(streams) => {
           onStartLiveStreams?.(streams);
-          sendCommand({
-            type: "start_live_streams",
-            streams,
-          });
+          sendCommand({ type: "start_live_streams", streams });
         }}
         onStopStreams={(streams) => {
           onStopLiveStreams?.(streams);
-          sendCommand({
-            type: "stop_live_streams",
-            streams,
-          });
+          sendCommand({ type: "stop_live_streams", streams });
         }}
         onStartHrv={(duration) => {
-          startedAtRef.current =
-            startedAtUtc ?? new Date().toISOString();
+          startedAtRef.current = startedAtUtc ?? new Date().toISOString();
           attemptedKeysRef.current.clear();
           setSaveError(null);
           setSaved(false);
           onStartHrvMeasurement?.(duration);
-          sendCommand({
-            type: "start_hrv_measurement",
-            duration_s: duration,
-          });
+          sendCommand({ type: "start_hrv_measurement", duration_s: duration });
         }}
         onCancelHrv={() => {
           onCancelHrvMeasurement?.();
-          sendCommand({
-            type: "cancel_hrv_measurement",
-          });
+          sendCommand({ type: "cancel_hrv_measurement" });
         }}
         onRetrySave={() => {
           const payload = lastPayloadRef.current;
           if (payload) void savePayload(payload);
         }}
       />
-      <LiveSensorCharts live={sensorState.live} />
+
+      <LiveSensorCharts live={resolvedLive} />
     </main>
   );
 }

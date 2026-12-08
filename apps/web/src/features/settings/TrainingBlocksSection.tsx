@@ -100,23 +100,23 @@ export function TrainingBlocksSection({
   };
 
   return (
-    <section className="rounded-2xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-4">
+    <section className="pc-card">
       <div className="flex items-center justify-between gap-3">
-        <h2 className="text-base font-semibold">{t("settings.blocks.title")}</h2>
-        <button type="button" className="min-h-9 rounded-lg border border-[var(--pc-border)] px-3 text-sm" onClick={() => void refresh()}>
+        <h2 className="text-base font-semibold text-[var(--pc-text)]">{t("settings.blocks.title")}</h2>
+        <button type="button" className="btn-secondary min-h-8 px-3 text-xs" onClick={() => void refresh()}>
           {t("common.refresh")}
         </button>
       </div>
-      {statusKey ? <p className="mt-3 text-sm text-[var(--pc-green)]" role="status">{t(statusKey)}</p> : null}
+      {statusKey ? <p className="mt-3 text-sm text-[var(--pc-accent)]" role="status">{t(statusKey)}</p> : null}
       {errorKey ? <p className="mt-3 text-sm text-[var(--pc-rust)]" role="alert">{t(errorKey)}</p> : null}
       <div className="mt-4 grid gap-3 sm:grid-cols-2">
         <label className="grid gap-1 text-sm">
-          <span>{t("settings.blocks.name")}</span>
-          <input value={name} onChange={(event) => setName(event.target.value)} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3" />
+          <span className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.name")}</span>
+          <input value={name} onChange={(event) => setName(event.target.value)} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3" />
         </label>
         <label className="grid gap-1 text-sm">
-          <span>{t("settings.blocks.sport")}</span>
-          <select value={sport} onChange={(event) => setSport(event.target.value)} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3">
+          <span className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.sport")}</span>
+          <select value={sport} onChange={(event) => setSport(event.target.value)} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3">
             <option value="cycling">{t("workouts.sports.cycling")}</option>
             <option value="running">{t("workouts.sports.running")}</option>
             <option value="strength">{t("workouts.sports.strength")}</option>
@@ -124,30 +124,30 @@ export function TrainingBlocksSection({
           </select>
         </label>
         <label className="grid gap-1 text-sm">
-          <span>{t("settings.blocks.goal_event")}</span>
-          <input value={goalEvent} onChange={(event) => setGoalEvent(event.target.value)} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3" />
+          <span className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.goal_event")}</span>
+          <input value={goalEvent} onChange={(event) => setGoalEvent(event.target.value)} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3" />
         </label>
         <label className="grid gap-1 text-sm">
-          <span>{t("settings.blocks.phase")}</span>
-          <select value={phase} onChange={(event) => setPhase(event.target.value as TrainingBlock["phase"])} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3">
+          <span className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.phase")}</span>
+          <select value={phase} onChange={(event) => setPhase(event.target.value as TrainingBlock["phase"])} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3">
             {(["base", "build", "peak", "taper", "recovery"] as const).map((value) => (
               <option key={value} value={value}>{t(`settings.blocks.phases.${value}`)}</option>
             ))}
           </select>
         </label>
         <label className="grid gap-1 text-sm">
-          <span>{t("settings.blocks.start")}</span>
-          <input type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3" />
+          <span className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.start")}</span>
+          <input type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3" />
         </label>
         <label className="grid gap-1 text-sm">
-          <span>{t("settings.blocks.end")}</span>
-          <input type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3" />
+          <span className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.end")}</span>
+          <input type="date" value={endDate} onChange={(event) => setEndDate(event.target.value)} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3" />
         </label>
         <label className="grid gap-1 text-sm">
-          <span>{t("settings.blocks.hours")}</span>
-          <input type="number" min={0.5} max={35} value={hours} onChange={(event) => setHours(event.target.value)} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3" />
+          <span className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.hours")}</span>
+          <input type="number" min={0.5} max={35} value={hours} onChange={(event) => setHours(event.target.value)} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3" />
         </label>
-        <button type="button" className="primary-button px-4" onClick={() => void add()}>{t("settings.blocks.add")}</button>
+        <button type="button" className="btn-primary min-h-10 self-end justify-self-start px-4" onClick={() => void add()}>{t("settings.blocks.add")}</button>
       </div>
       {loading ? (
         <p className="mt-3 text-sm text-[var(--pc-muted)]">{t("common.loading")}</p>
@@ -157,9 +157,13 @@ export function TrainingBlocksSection({
             <article key={block.id} className="flex items-center justify-between gap-3 rounded-xl border border-[var(--pc-border)] p-3">
               <div>
                 <p className="text-sm font-medium">{block.name}</p>
+                <p className="text-xs text-[var(--pc-muted)]">
+                  {t(`settings.blocks.phases.${block.phase}`)} · {block.start_date}
+                  {block.end_date ? ` → ${block.end_date}` : ""} · {block.weekly_hours_target} h/sem
+                </p>
                 {block.goal_event ? <p className="text-xs text-[var(--pc-muted)]">{t("settings.blocks.goal_event")}: {block.goal_event}</p> : null}
               </div>
-              <button type="button" className="min-h-9 rounded-lg border border-[var(--pc-border)] px-3 text-xs" onClick={() => void toggleActive(block)}>
+              <button type="button" className="btn-secondary min-h-8 px-3 text-xs" onClick={() => void toggleActive(block)}>
                 {block.active ? t("settings.blocks.deactivate") : t("settings.blocks.activate")}
               </button>
             </article>

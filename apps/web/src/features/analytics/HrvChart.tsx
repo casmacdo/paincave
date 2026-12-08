@@ -39,12 +39,7 @@ export function HrvChart({
     return [...source]
       .filter((point) => typeof point.hrv_rmssd_ms === "number")
       .sort((left, right) => left.day.localeCompare(right.day));
-  }, [
-    biometrics,
-    data,
-    initialBiometrics,
-    points,
-  ]);
+  }, [biometrics, data, initialBiometrics, points]);
 
   if (resolved.length === 0) {
     return (
@@ -56,51 +51,84 @@ export function HrvChart({
 
   const timestamps = resolved.map((point, index) => {
     const parsed = Date.parse(`${point.day}T00:00:00Z`);
-    return Number.isFinite(parsed)
-      ? Math.floor(parsed / 1000)
-      : index + 1;
+    return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : index + 1;
   });
+
+  // Continuous 7-point rolling trend line so mixed Polar/Garmin days stay connected.
+  const trendValues = resolved.map((_, idx) => {
+    const windowStart = Math.max(0, idx - 6);
+    let sum = 0;
+    let count = 0;
+    for (let i = windowStart; i <= idx; i += 1) {
+      const val = resolved[i]?.hrv_rmssd_ms;
+      if (typeof val === "number" && Number.isFinite(val)) {
+        sum += val;
+        count += 1;
+      }
+    }
+    return count > 0 ? Math.round((sum / count) * 10) / 10 : null;
+  });
+
   const polarValues = resolved.map((point) =>
     point.source === "polar_h10" ? point.hrv_rmssd_ms ?? null : null,
   );
   const otherValues = resolved.map((point) =>
     point.source !== "polar_h10" ? point.hrv_rmssd_ms ?? null : null,
   );
+
   const plotData: uPlot.AlignedData = [
     timestamps,
+    trendValues,
     polarValues,
     otherValues,
   ];
+
   const options: uPlot.Options = {
     width: 720,
     height: 240,
     padding: [12, 12, 0, 12],
     scales: {
       x: { time: true },
-      y: { range: (_plot, min, max) => [0, Math.max(max, 100)] },
+      y: { range: (_plot, _min, max) => [0, Math.max(max * 1.12, 80)] },
     },
     axes: [
-      { stroke: "#6f7468", grid: { stroke: "#ddd5c5" } },
-      {
-        stroke: "#6f7468",
-        grid: { stroke: "#ddd5c5" },
-        size: 56,
-      },
+      { stroke: "#8e8e93", grid: { stroke: "#e5e5ea", width: 1 } },
+      { stroke: "#8e8e93", grid: { stroke: "#e5e5ea", width: 1 }, size: 52 },
     ],
     series: [
       {},
-      { label: t("analytics.hrv_polar"), stroke: "#55705a", width: 2 },
-      { label: t("analytics.hrv_other"), stroke: "#58768a", width: 2 },
+      {
+        label: t("analytics.hrv_trend"),
+        stroke: "#2f7657",
+        fill: "rgba(47, 118, 87, 0.07)",
+        width: 2.2,
+      },
+      {
+        label: t("analytics.hrv_polar"),
+        stroke: "#2f7657",
+        fill: "#2f7657",
+        paths: () => null,
+        points: { show: true, size: 7, fill: "#2f7657" },
+      },
+      {
+        label: t("analytics.hrv_other"),
+        stroke: "#2c6478",
+        fill: "#2c6478",
+        paths: () => null,
+        points: { show: true, size: 6, fill: "#2c6478" },
+      },
     ],
   };
 
   return (
     <div data-testid={testId}>
-      <div className="mb-2 flex flex-wrap gap-2 text-xs">
-        <span className="rounded-full bg-[var(--pc-inset)] px-3 py-1">
+      <div className="mb-2 flex flex-wrap gap-2 text-xs text-[var(--pc-muted)]">
+        <span className="pc-pill flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-[#2f7657]" />
           {t("analytics.hrv_polar")}
         </span>
-        <span className="rounded-full bg-[var(--pc-inset)] px-3 py-1">
+        <span className="pc-pill flex items-center gap-1.5">
+          <span className="h-2 w-2 rounded-full bg-[#2c6478]" />
           {t("analytics.hrv_other")}
         </span>
       </div>

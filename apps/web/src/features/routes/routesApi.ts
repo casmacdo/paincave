@@ -1,3 +1,5 @@
+import type { RouteImageryManifest } from "@paincave/contracts";
+
 import { apiFetch } from "../../lib/api";
 
 export interface RouteRecord {
@@ -63,6 +65,9 @@ export async function importGpxRoute(
 
   const response = await fetch("/api/routes/gpx", {
     method: "POST",
+    headers: {
+      "X-Requested-With": "XMLHttpRequest",
+    },
     body,
   });
   const text = await response.text();
@@ -122,4 +127,20 @@ export async function deleteRoute(id: string): Promise<void> {
     `/api/routes/${encodeURIComponent(id)}`,
     { method: "DELETE" },
   );
+}
+
+export async function getRouteImagery(
+  id: string,
+): Promise<RouteImageryManifest | null> {
+  try {
+    const response = await apiFetch<
+      RouteImageryManifest | { manifest?: RouteImageryManifest | null }
+    >(`/api/routes/${encodeURIComponent(id)}/imagery`);
+    if (response && typeof response === "object" && "manifest" in response) {
+      return response.manifest ?? null;
+    }
+    return response as RouteImageryManifest;
+  } catch {
+    return null;
+  }
 }

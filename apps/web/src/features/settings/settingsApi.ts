@@ -174,18 +174,25 @@ export async function disconnectGarmin(): Promise<void> {
   );
 }
 
-export async function syncGarminPage(): Promise<GarminSyncResult> {
-  return apiFetch<GarminSyncResult>(
-    "/api/garmin/sync",
-    {
-      method: "POST",
-      body: {
-        days: 30,
-        max_activities: 20,
-        include_biometrics: true,
-      },
+export async function syncGarminPage(options?: {
+  days?: number;
+  max_activities?: number;
+  include_biometrics?: boolean;
+}): Promise<GarminSyncResult> {
+  return apiFetch<GarminSyncResult>("/api/garmin/sync", {
+    method: "POST",
+    body: {
+      days: options?.days ?? 30,
+      max_activities: options?.max_activities ?? 20,
+      include_biometrics: options?.include_biometrics ?? true,
     },
-  );
+  });
+}
+
+export async function rebuildPmc(): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>("/api/import/rebuild-pmc", {
+    method: "POST",
+  });
 }
 
 export function garminRetryDelayMs(

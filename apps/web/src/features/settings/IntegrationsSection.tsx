@@ -9,6 +9,7 @@ import {
   garminRetryDelayMs,
   getGarminStatus,
   getStravaStatus,
+  rebuildPmc,
   syncGarminPage,
   type GarminStatus,
   type GarminSyncResult,
@@ -39,11 +40,18 @@ export function IntegrationsSection({
   const [garmin, setGarmin] = useState<GarminStatus | null>(null);
   const [strava, setStrava] = useState<StravaStatus | null>(null);
   const [apiKey, setApiKey] = useState("");
+  const [syncDays, setSyncDays] = useState(30);
   const [syncing, setSyncing] = useState(false);
+  const [rebuildingPmc, setRebuildingPmc] = useState(false);
+  const [confirmDisconnect, setConfirmDisconnect] = useState<
+    "garmin" | "strava" | null
+  >(null);
   const [statusKey, setStatusKey] = useState<string | null>(null);
   const [errorKey, setErrorKey] = useState<string | null>(null);
   const [remaining, setRemaining] = useState<number | null>(null);
+  const [importedCount, setImportedCount] = useState(0);
   const retryTimerRef = useRef<number | null>(null);
+  const cancelledRef = useRef(false);
   const pageCountRef = useRef(0);
   const retryCountRef = useRef(0);
 
@@ -77,71 +85,94 @@ export function IntegrationsSection({
     return clearRetryTimer;
   }, [refreshGarmin, refreshStrava]);
 
-  const runGarminSync = useCallback(async (automatic = false): Promise<void> => {
-    clearRetryTimer();
-    if (pageCountRef.current >= MAX_GARMIN_PAGES) {
-      setSyncing(false);
-      setStatusKey("settings.integrations.page_limit");
-      return;
-    }
-    setSyncing(true);
-    setErrorKey(null);
-    try {
-      const result = await (onSyncGarmin ?? syncGarminPage)();
-      pageCountRef.current += 1;
-      retryCountRef.current = 0;
-      setRemaining(result.remaining_activities);
-      if (result.rate_limited) {
-        throw new Error("429");
-      }
-      if (result.has_more && pageCountRef.current < MAX_GARMIN_PAGES) {
-        setStatusKey("settings.integrations.sync_more");
-        retryTimerRef.current = window.setTimeout(() => {
-          void runGarminSync(true);
-        }, 500);
+  const runGarminSync = useCallback(
+    async (days: number): Promise<void> => {
+      clearRetryTimer();
+      if (cancelledRef.current) {
+        setSyncing(false);
         return;
       }
-      setStatusKey("settings.integrations.sync_complete");
-      setSyncing(false);
-    } catch (error) {
-      if (error instanceof Error && error.message === "429") {
-        if (retryCountRef.current >= MAX_GARMIN_RETRIES) {
+      if (pageCountRef.current >= MAX_GARMIN_PAGES) {
+        setSyncing(false);
+        setStatusKey("settings.integrations.page_limit");
+        return;
+      }
+      setSyncing(true);
+      setErrorKey(null);
+      try {
+        const result = onSyncGarmin
+          ? await onSyncGarmin()
+          : await syncGarminPage({ days });
+        if (cancelledRef.current) {
           setSyncing(false);
-          setErrorKey("settings.integrations.rate_limited");
           return;
         }
-        const delay = garminRetryDelayMs(error, retryCountRef.current);
-        retryCountRef.current += 1;
-        setStatusKey("settings.integrations.rate_limited");
-        retryTimerRef.current = window.setTimeout(() => {
-          void runGarminSync(true);
-        }, delay);
-        return;
-      }
-      if (isRateLimitedError(error)) {
-        if (retryCountRef.current >= MAX_GARMIN_RETRIES) {
-          setSyncing(false);
-          setErrorKey("settings.integrations.rate_limited");
+        pageCountRef.current += 1;
+        retryCountRef.current = 0;
+        setRemaining(result.remaining_activities);
+        setImportedCount((c) => c + (result.activities_imported ?? 0));
+        if (result.rate_limited) throw new Error("429");
+        if (result.has_more && pageCountRef.current < MAX_GARMIN_PAGES) {
+          setStatusKey("settings.integrations.sync_more");
+          retryTimerRef.current = window.setTimeout(() => {
+            void runGarminSync(days);
+          }, 500);
           return;
         }
-        const delay = garminRetryDelayMs(error, retryCountRef.current);
-        retryCountRef.current += 1;
-        setStatusKey("settings.integrations.rate_limited");
-        retryTimerRef.current = window.setTimeout(() => {
-          void runGarminSync(true);
-        }, delay);
-        return;
+        setStatusKey("settings.integrations.sync_complete");
+        setSyncing(false);
+      } catch (error) {
+        if (
+          (error instanceof Error && error.message === "429") ||
+          isRateLimitedError(error)
+        ) {
+          if (retryCountRef.current >= MAX_GARMIN_RETRIES) {
+            setSyncing(false);
+            setErrorKey("settings.integrations.rate_limited");
+            return;
+          }
+          const delay = garminRetryDelayMs(error, retryCountRef.current);
+          retryCountRef.current += 1;
+          setStatusKey("settings.integrations.rate_limited");
+          retryTimerRef.current = window.setTimeout(() => {
+            void runGarminSync(days);
+          }, delay);
+          return;
+        }
+        setSyncing(false);
+        setErrorKey("settings.integrations.sync_failed");
       }
-      setSyncing(false);
-      setErrorKey("settings.integrations.sync_failed");
-    }
-  }, [onSyncGarmin]);
+    },
+    [onSyncGarmin],
+  );
 
   const startSync = (): void => {
+    cancelledRef.current = false;
     pageCountRef.current = 0;
     retryCountRef.current = 0;
     setRemaining(null);
-    void runGarminSync(false);
+    setImportedCount(0);
+    void runGarminSync(syncDays);
+  };
+
+  const cancelSync = (): void => {
+    cancelledRef.current = true;
+    clearRetryTimer();
+    setSyncing(false);
+    setStatusKey("settings.integrations.sync_cancelled");
+  };
+
+  const handleRebuildPmc = async () => {
+    setRebuildingPmc(true);
+    setErrorKey(null);
+    try {
+      await rebuildPmc();
+      setStatusKey("settings.integrations.pmc_rebuilt");
+    } catch {
+      setErrorKey("settings.integrations.sync_failed");
+    } finally {
+      setRebuildingPmc(false);
+    }
   };
 
   const connectGarminAccount = async (): Promise<void> => {
@@ -158,6 +189,7 @@ export function IntegrationsSection({
   const disconnectGarminAccount = async (): Promise<void> => {
     try {
       await (onDisconnectGarmin ?? disconnectGarmin)();
+      setConfirmDisconnect(null);
       await refreshGarmin();
       setStatusKey("settings.integrations.disconnected");
     } catch {
@@ -168,6 +200,7 @@ export function IntegrationsSection({
   const disconnectStravaAccount = async (): Promise<void> => {
     try {
       await (onDisconnectStrava ?? disconnectStrava)();
+      setConfirmDisconnect(null);
       await refreshStrava();
       setStatusKey("settings.integrations.disconnected");
     } catch {
@@ -176,31 +209,123 @@ export function IntegrationsSection({
   };
 
   return (
-    <section className="rounded-2xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-4">
+    <section className="pc-card">
       <div className="flex items-center justify-between gap-3">
-        <h2 className="text-base font-semibold">{t("settings.integrations.title")}</h2>
-        <button type="button" className="min-h-9 rounded-lg border border-[var(--pc-border)] px-3 text-sm" onClick={() => { void refreshGarmin(); void refreshStrava(); }}>
+        <h2 className="text-base font-semibold text-[var(--pc-text)]">
+          {t("settings.integrations.title")}
+        </h2>
+        <button
+          type="button"
+          className="btn-secondary min-h-8 px-3 text-xs"
+          onClick={() => {
+            void refreshGarmin();
+            void refreshStrava();
+          }}
+        >
           {t("common.refresh")}
         </button>
       </div>
-      {statusKey ? <p className="mt-3 text-sm text-[var(--pc-green)]" role="status">{t(statusKey)}</p> : null}
-      {errorKey ? <p className="mt-3 text-sm text-[var(--pc-rust)]" role="alert">{t(errorKey)}</p> : null}
+      {statusKey ? (
+        <p className="mt-3 text-sm text-[var(--pc-accent)]" role="status">
+          {t(statusKey)}
+        </p>
+      ) : null}
+      {errorKey ? (
+        <p className="mt-3 text-sm text-[var(--pc-rust)]" role="alert">
+          {t(errorKey)}
+        </p>
+      ) : null}
+
       <div className="mt-4 grid gap-4">
         <article className="grid gap-3 rounded-xl border border-[var(--pc-border)] p-3">
           <div className="flex items-center justify-between">
-            <h3 className="font-medium">Garmin</h3>
-            <span className="text-xs text-[var(--pc-muted)]">
-              {garmin?.connected ? t("settings.integrations.connected") : t("settings.integrations.disconnected")}
+            <h3 className="text-sm font-semibold">Garmin</h3>
+            <span className="pc-pill">
+              {garmin?.connected
+                ? t("settings.integrations.connected")
+                : t("settings.integrations.disconnected")}
             </span>
           </div>
+
           {garmin?.connected ? (
-            <div className="flex flex-wrap gap-2">
-              <button type="button" className="primary-button px-3" onClick={startSync} disabled={syncing}>
-                {syncing ? t("settings.integrations.syncing") : t("settings.integrations.sync")}
-              </button>
-              <button type="button" className="min-h-11 rounded-xl border border-[var(--pc-rust)] px-3 text-[var(--pc-rust)]" onClick={() => void disconnectGarminAccount()}>
-                {t("settings.integrations.disconnect")}
-              </button>
+            <div className="grid gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={syncDays}
+                  onChange={(event) => setSyncDays(Number(event.target.value))}
+                  className="min-h-9 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-2.5 text-xs"
+                  aria-label={t("settings.integrations.backfill_days")}
+                >
+                  {[7, 30, 90, 365].map((d) => (
+                    <option key={d} value={d}>
+                      {d} {t("analytics.days")}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn-primary min-h-9 px-3 text-xs"
+                  onClick={startSync}
+                  disabled={syncing}
+                >
+                  {syncing
+                    ? t("settings.integrations.syncing")
+                    : t("settings.integrations.sync")}
+                </button>
+                {syncing ? (
+                  <button
+                    type="button"
+                    className="btn-secondary min-h-9 px-3 text-xs"
+                    onClick={cancelSync}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  className="btn-secondary min-h-9 px-3 text-xs"
+                  onClick={() => void handleRebuildPmc()}
+                  disabled={rebuildingPmc}
+                >
+                  {t("settings.integrations.rebuild_pmc")}
+                </button>
+                {confirmDisconnect === "garmin" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="btn-danger min-h-9 px-2.5 text-xs"
+                      onClick={() => void disconnectGarminAccount()}
+                    >
+                      {t("settings.confirm_disconnect")}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary min-h-9 px-2.5 text-xs"
+                      onClick={() => setConfirmDisconnect(null)}
+                    >
+                      {t("common.cancel")}
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="ml-auto min-h-9 rounded-xl border border-[var(--pc-rust)]/40 px-3 text-xs text-[var(--pc-rust)] hover:bg-[var(--pc-rust-soft)]"
+                    onClick={() => setConfirmDisconnect("garmin")}
+                  >
+                    {t("settings.integrations.disconnect")}
+                  </button>
+                )}
+              </div>
+              {remaining !== null || importedCount > 0 ? (
+                <p className="text-xs tabular-nums text-[var(--pc-muted)]">
+                  {t("settings.integrations.imported_count", {
+                    count: importedCount,
+                  })}
+                  {remaining !== null
+                    ? ` · ${t("settings.integrations.remaining")}: ${remaining}`
+                    : ""}
+                </p>
+              ) : null}
             </div>
           ) : (
             <div className="flex flex-wrap gap-2">
@@ -209,32 +334,77 @@ export function IntegrationsSection({
                 value={apiKey}
                 onChange={(event) => setApiKey(event.target.value)}
                 placeholder={t("settings.integrations.api_key")}
-                className="min-h-11 flex-1 rounded-xl border border-[var(--pc-border)] px-3"
+                className="min-h-10 flex-1 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
               />
-              <button type="button" className="primary-button px-3" onClick={() => void connectGarminAccount()}>
+              <button
+                type="button"
+                className="btn-primary min-h-10 px-3 text-sm"
+                onClick={() => void connectGarminAccount()}
+              >
                 {t("settings.integrations.connect")}
               </button>
             </div>
           )}
-          {remaining !== null ? (
-            <p className="text-xs text-[var(--pc-muted)]">
-              {t("settings.integrations.remaining")}: {remaining}
-            </p>
-          ) : null}
         </article>
-        <article className="flex items-center justify-between gap-3 rounded-xl border border-[var(--pc-border)] p-3">
+
+        <article className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--pc-border)] p-3">
           <div>
-            <h3 className="font-medium">Strava</h3>
+            <h3 className="text-sm font-semibold">Strava</h3>
             <p className="text-xs text-[var(--pc-muted)]">
-              {strava?.connected ? t("settings.integrations.connected") : t("settings.integrations.disconnected")}
+              {strava?.connected
+                ? t("settings.integrations.connected")
+                : strava && !strava.configured
+                  ? t("settings.integrations.not_configured")
+                  : t("settings.integrations.disconnected")}
             </p>
           </div>
           {strava?.connected ? (
-            <button type="button" className="min-h-11 rounded-xl border border-[var(--pc-rust)] px-3 text-[var(--pc-rust)]" onClick={() => void disconnectStravaAccount()}>
-              {t("settings.integrations.disconnect")}
-            </button>
+            confirmDisconnect === "strava" ? (
+              <div className="flex gap-1.5">
+                <button
+                  type="button"
+                  className="btn-danger min-h-9 px-2.5 text-xs"
+                  onClick={() => void disconnectStravaAccount()}
+                >
+                  {t("settings.confirm_disconnect")}
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary min-h-9 px-2.5 text-xs"
+                  onClick={() => setConfirmDisconnect(null)}
+                >
+                  {t("common.cancel")}
+                </button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  className="btn-secondary min-h-9 px-3 text-xs"
+                  onClick={() => {
+                    window.location.assign("/api/strava/connect");
+                  }}
+                >
+                  {t("settings.integrations.reconnect")}
+                </button>
+                <button
+                  type="button"
+                  className="min-h-9 rounded-xl border border-[var(--pc-rust)]/40 px-3 text-xs text-[var(--pc-rust)] hover:bg-[var(--pc-rust-soft)]"
+                  onClick={() => setConfirmDisconnect("strava")}
+                >
+                  {t("settings.integrations.disconnect")}
+                </button>
+              </div>
+            )
           ) : (
-            <button type="button" className="primary-button px-3" onClick={() => { window.location.assign("/api/strava/connect"); }}>
+            <button
+              type="button"
+              className="btn-primary min-h-9 px-3 text-xs"
+              disabled={strava !== null && !strava.configured}
+              onClick={() => {
+                window.location.assign("/api/strava/connect");
+              }}
+            >
               {t("settings.integrations.connect")}
             </button>
           )}

@@ -53,15 +53,7 @@ export function PmcChart({
       initialFitness?.dailyPmc ??
       asPmcArray(initialPmc);
     return sortPmcPoints(array);
-  }, [
-    dailyPmc,
-    data,
-    fitness,
-    initialFitness,
-    initialPmc,
-    pmc,
-    points,
-  ]);
+  }, [dailyPmc, data, fitness, initialFitness, initialPmc, pmc, points]);
 
   if (resolved.length === 0) {
     return (
@@ -90,21 +82,24 @@ export function PmcChart({
     padding: [12, 12, 0, 12],
     scales: {
       x: { time: true },
-      y: { range: (_plot, min, max) => [Math.min(min, -10), Math.max(max, 10)] },
+      y: {
+        range: (_plot, min, max) => [Math.min(min, -10), Math.max(max, 10)],
+      },
     },
     axes: [
-      { stroke: "#6f7468", grid: { stroke: "#ddd5c5" } },
-      {
-        stroke: "#6f7468",
-        grid: { stroke: "#ddd5c5" },
-        size: 56,
-      },
+      { stroke: "#8e8e93", grid: { stroke: "#e5e5ea", width: 1 } },
+      { stroke: "#8e8e93", grid: { stroke: "#e5e5ea", width: 1 }, size: 52 },
     ],
     series: [
       {},
-      { label: t("analytics.ctl"), stroke: "#55705a", width: 2 },
-      { label: t("analytics.atl"), stroke: "#58768a", width: 2 },
-      { label: t("analytics.tsb"), stroke: "#a75f4f", width: 2 },
+      {
+        label: t("analytics.ctl"),
+        stroke: "#2f7657",
+        fill: "rgba(47, 118, 87, 0.08)",
+        width: 2.2,
+      },
+      { label: t("analytics.atl"), stroke: "#2c6478", width: 1.8 },
+      { label: t("analytics.tsb"), stroke: "#8f5f14", width: 1.6 },
     ],
   };
 

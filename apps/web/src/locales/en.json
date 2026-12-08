@@ -278,6 +278,16 @@
     "set_default": "Set default",
     "duplicate": "Duplicate",
     "delete": "Delete",
+    "confirm_delete": "Confirm",
+    "edit": "Edit",
+    "save": "Save",
+    "save_copy": "Save as copy",
+    "name": "Route name",
+    "loop": "Loop",
+    "search_placeholder": "Search routes...",
+    "load_and_ride": "Load and ride",
+    "prepare_virtual_view": "Prepare virtual view",
+    "indexing_imagery": "Indexing...",
     "trim_start": "Start",
     "trim_end": "End",
     "preview": "Route preview",
@@ -291,7 +301,8 @@
       "imported": "Route imported.",
       "duplicated": "Route duplicated.",
       "default_set": "Default route set.",
-      "deleted": "Route deleted."
+      "deleted": "Route deleted.",
+      "imagery_indexed": "Virtual view ready."
     },
     "errors": {
       "unsupported_file": "Choose a GPX file.",
@@ -299,10 +310,27 @@
       "load_failed": "The routes could not be loaded.",
       "detail_failed": "The route could not be loaded.",
       "save_failed": "The route could not be trimmed.",
-      "operation_failed": "The operation could not be completed."
+      "operation_failed": "The operation could not be completed.",
+      "imagery_failed": "Street imagery could not be indexed."
     }
   },
   "settings": {
+    "confirm_delete": "Confirm",
+    "confirm_disconnect": "Confirm",
+    "language": {
+      "title": "Language",
+      "subtitle": "Choose the interface language."
+    },
+    "mcp": {
+      "title": "Remote MCP Server",
+      "subtitle": "Connect an MCP-compatible assistant to your account.",
+      "copy": "Copy",
+      "copied": "Copied"
+    },
+    "account": {
+      "title": "Account",
+      "subtitle": "Manage your active session."
+    },
     "profile": {
       "title": "Profile",
       "display_name": "Display name",
@@ -311,6 +339,7 @@
       "metric": "Metric",
       "imperial": "Imperial",
       "primary_sports": "Primary sports",
+      "indoor_trainer": "Enable indoor trainer",
       "saved": "Profile saved.",
       "load_failed": "The profile could not be loaded.",
       "save_failed": "The profile could not be saved."
@@ -320,8 +349,10 @@
       "effective_from": "Effective from",
       "ftp": "FTP (W)",
       "lthr": "LTHR (bpm)",
+      "hrmax": "HRmax (bpm)",
       "pace": "Threshold pace (s/km)",
       "weight": "Weight (kg)",
+      "weight_lb": "Weight (lb)",
       "notes": "Notes",
       "add": "Add threshold",
       "delete": "Delete",
@@ -360,11 +391,18 @@
       "disconnected": "Disconnected",
       "api_key": "Garmin API key",
       "connect": "Connect",
+      "reconnect": "Reconnect",
       "disconnect": "Disconnect",
+      "not_configured": "Not configured on server",
+      "backfill_days": "Sync window",
       "sync": "Sync Garmin",
       "syncing": "Syncing...",
       "sync_complete": "Garmin sync complete.",
+      "sync_cancelled": "Sync cancelled.",
       "sync_more": "Garmin sync pagination in progress...",
+      "rebuild_pmc": "Rebuild PMC",
+      "pmc_rebuilt": "PMC rebuilt.",
+      "imported_count": "{{count}} imported",
       "remaining": "Remaining activities",
       "rate_limited": "Garmin is rate limiting. Retrying automatically.",
       "page_limit": "Page limit reached. Restart the sync.",
@@ -382,7 +420,12 @@
       "created": "Token created.",
       "deleted": "Token deleted.",
       "load_failed": "Tokens could not be loaded.",
-      "save_failed": "The token could not be saved."
+      "save_failed": "The token could not be saved.",
+      "scopes": {
+        "bridge": "Trainer Bridge",
+        "importer": "Importer",
+        "mcp": "MCP"
+      }
     },
     "notes": {
       "title": "Training notes",
@@ -655,9 +698,14 @@
     "title": "Trends",
     "subtitle": "Training load, peak power, and HRV.",
     "days": "d",
+    "range_label": "Analysis range",
+    "search_activities": "Search activities...",
+    "prev_page": "Previous",
+    "next_page": "Next",
     "pmc": "Training load (PMC)",
     "mmp": "Peak power",
     "hrv": "Resting HRV",
+    "hrv_trend": "7d trend",
     "timeseries": "Ride timeseries",
     "activities": "Activities",
     "ctl": "CTL",
@@ -699,6 +747,8 @@
     "extract_route": "Extract route",
     "fit_download": "Download FIT",
     "delete": "Delete",
+    "confirm_delete": "Confirm delete",
+    "laps": "Laps",
     "load_failed": "Activity details could not be loaded.",
     "save_failed": "The activity could not be saved.",
     "delete_failed": "The activity could not be deleted.",
@@ -728,6 +778,10 @@
     "current_hr": "Current HR",
     "last_rr": "Last RR",
     "rr_count": "RR intervals",
+    "ecg_status": "ECG status",
+    "streaming": "Streaming",
+    "idle": "Idle",
+    "battery": "Battery",
     "hr_chart": "Heart rate",
     "rr_chart": "RR intervals",
     "ecg_chart": "ECG",

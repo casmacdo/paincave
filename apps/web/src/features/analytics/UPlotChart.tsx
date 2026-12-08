@@ -31,15 +31,17 @@ export function UPlotChart({
     container.replaceChildren();
 
     if (data.length === 0) return;
+
+    const resolvedHeight = height ?? options.height;
+    const measureWidth = () =>
+      Math.max(240, Math.min(container.clientWidth || 720, 1280));
+
     try {
       plotRef.current = new uPlot(
         {
           ...options,
-          height: height ?? options.height,
-          width: Math.max(
-            280,
-            Math.min(container.clientWidth || 720, 1120),
-          ),
+          height: resolvedHeight,
+          width: measureWidth(),
         },
         data,
         container,
@@ -48,7 +50,20 @@ export function UPlotChart({
       container.replaceChildren();
     }
 
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && plotRef.current) {
+      observer = new ResizeObserver(() => {
+        if (!plotRef.current || !container) return;
+        const nextWidth = measureWidth();
+        if (nextWidth > 0) {
+          plotRef.current.setSize({ width: nextWidth, height: resolvedHeight });
+        }
+      });
+      observer.observe(container);
+    }
+
     return () => {
+      observer?.disconnect();
       plotRef.current?.destroy();
       plotRef.current = null;
     };
@@ -60,8 +75,8 @@ export function UPlotChart({
       role="img"
       aria-label={ariaLabel}
       data-testid={testId}
-      className="w-full overflow-hidden"
-      style={{ minHeight: height ?? options.height }}
+      className="w-full overflow-hidden rounded-xl border border-[var(--pc-border)] bg-[var(--pc-chart-bg)] p-2"
+      style={{ minHeight: (height ?? options.height) + 16 }}
     />
   );
 }

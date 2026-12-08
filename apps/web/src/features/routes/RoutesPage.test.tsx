@@ -29,7 +29,7 @@ const detail: RouteDetail = {
 };
 
 describe("RoutesPage", () => {
-  it("updates trim state locally and preserves the range input node", () => {
+  it("edits trim locally with explicit save and preserves range input node", () => {
     const onUpdate = vi.fn(async (_id: string, _payload: unknown) => detail);
     render(
       <I18nextProvider i18n={i18next}>
@@ -42,6 +42,7 @@ describe("RoutesPage", () => {
       </I18nextProvider>,
     );
 
+    fireEvent.click(screen.getByTestId("route-edit-button"));
     const start = screen.getByTestId("route-trim-start");
     const originalNode = start;
     fireEvent.change(start, { target: { value: "20" } });
@@ -49,6 +50,9 @@ describe("RoutesPage", () => {
 
     expect(screen.getByTestId("route-trim-start")).toBe(originalNode);
     expect(start).toHaveValue("20");
+    expect(onUpdate).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("route-edit-save"));
     expect(onUpdate).toHaveBeenCalledWith(
       "route-1",
       expect.objectContaining({

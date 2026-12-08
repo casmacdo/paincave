@@ -72,24 +72,24 @@ export function NotesSection({
   };
 
   return (
-    <section className="rounded-2xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-4">
+    <section className="pc-card">
       <div className="flex items-center justify-between gap-3">
-        <h2 className="text-base font-semibold">{t("settings.notes.title")}</h2>
-        <button type="button" className="min-h-9 rounded-lg border border-[var(--pc-border)] px-3 text-sm" onClick={() => void refresh()}>
+        <h2 className="text-base font-semibold text-[var(--pc-text)]">{t("settings.notes.title")}</h2>
+        <button type="button" className="btn-secondary min-h-8 px-3 text-xs" onClick={() => void refresh()}>
           {t("common.refresh")}
         </button>
       </div>
-      {statusKey ? <p className="mt-3 text-sm text-[var(--pc-green)]" role="status">{t(statusKey)}</p> : null}
+      {statusKey ? <p className="mt-3 text-sm text-[var(--pc-accent)]" role="status">{t(statusKey)}</p> : null}
       {errorKey ? <p className="mt-3 text-sm text-[var(--pc-rust)]" role="alert">{t(errorKey)}</p> : null}
-      <div className="mt-4 grid gap-3 sm:grid-cols-[180px_180px_minmax(0,1fr)_auto]">
-        <select value={category} onChange={(event) => setCategory(event.target.value)} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3">
+      <div className="mt-4 grid gap-2 sm:grid-cols-[140px_120px_minmax(0,1fr)_auto]">
+        <select value={category} onChange={(event) => setCategory(event.target.value)} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-2.5 text-sm">
           {["injury", "preference", "response", "equipment", "schedule", "health", "general"].map((value) => (
             <option key={value} value={value}>{t(`settings.notes.categories.${value}`)}</option>
           ))}
         </select>
-        <input value={sport} onChange={(event) => setSport(event.target.value)} placeholder={t("settings.notes.sport")} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3" />
-        <input value={content} onChange={(event) => setContent(event.target.value)} placeholder={t("settings.notes.content")} className="min-h-11 rounded-xl border border-[var(--pc-border)] px-3" />
-        <button type="button" className="primary-button px-3" onClick={() => void add()}>{t("settings.notes.add")}</button>
+        <input value={sport} onChange={(event) => setSport(event.target.value)} placeholder={t("settings.notes.sport")} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-2.5 text-sm" />
+        <input value={content} onChange={(event) => setContent(event.target.value)} placeholder={t("settings.notes.content")} className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-2.5 text-sm" />
+        <button type="button" className="btn-primary min-h-10 px-3 text-sm" onClick={() => void add()}>{t("settings.notes.add")}</button>
       </div>
       {loading ? (
         <p className="mt-3 text-sm text-[var(--pc-muted)]">{t("common.loading")}</p>
@@ -98,10 +98,13 @@ export function NotesSection({
           {notes.map((note) => (
             <article key={note.id} className="flex items-start justify-between gap-3 rounded-xl border border-[var(--pc-border)] p-3">
               <div>
-                <p className="text-xs text-[var(--pc-muted)]">{note.category}{note.sport ? ` · ${note.sport}` : ""}</p>
+                <p className="text-xs text-[var(--pc-muted)]">
+                  {t(`settings.notes.categories.${note.category}`, { defaultValue: note.category })}
+                  {note.sport ? ` · ${note.sport}` : ""}
+                </p>
                 <p className="mt-1 text-sm">{note.content}</p>
               </div>
-              <button type="button" className="min-h-9 rounded-lg border border-[var(--pc-rust)] px-2 text-xs text-[var(--pc-rust)]" onClick={() => void archive(note.id)}>
+              <button type="button" className="min-h-8 rounded-lg border border-[var(--pc-rust)]/40 px-2 text-xs text-[var(--pc-rust)] hover:bg-[var(--pc-rust-soft)]" onClick={() => void archive(note.id)}>
                 {t("settings.notes.archive")}
               </button>
             </article>

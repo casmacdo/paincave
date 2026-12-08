@@ -367,6 +367,7 @@ export function ActivityDetailModal({
         {record ? (
           <ActivityDetailPanel
             record={record}
+            detail={detailState}
             rideUuid={resolvedUuid}
             unitSystem={unitSystem}
             title={title}

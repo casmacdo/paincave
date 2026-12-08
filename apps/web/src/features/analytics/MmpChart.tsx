@@ -25,6 +25,8 @@ export interface MmpChartProps {
   testId?: string;
 }
 
+const LOG_TICKS = [5, 15, 30, 60, 180, 300, 600, 1200, 3600];
+
 export function MmpChart({
   mmp42d,
   mmp90d,
@@ -73,36 +75,44 @@ export function MmpChart({
     union.watts42d,
     union.watts90d,
   ];
+  const minDur = Math.max(1, union.durations[0] ?? 1);
+  const maxDur = Math.max(minDur + 1, union.durations[union.durations.length - 1] ?? 3600);
+
   const options: uPlot.Options = {
     width: 720,
     height: 240,
     padding: [12, 12, 0, 12],
     scales: {
-      x: {},
-      y: { range: (_plot, min, max) => [0, Math.max(max, 250)] },
+      x: { time: false, distr: 3, range: [minDur, maxDur] },
+      y: { range: (_plot, _min, max) => [0, Math.max(max * 1.08, 250)] },
     },
     axes: [
       {
-        stroke: "#6f7468",
-        grid: { stroke: "#ddd5c5" },
-        values: (_plot, ticks) =>
-          ticks.map((tick) => {
-            const index = union.durations.findIndex(
-              (duration) => duration === tick,
-            );
-            return index >= 0 ? formatMmpDuration(tick) : "";
-          }),
+        stroke: "#8e8e93",
+        grid: { stroke: "#e5e5ea", width: 1 },
+        splits: () => LOG_TICKS.filter((tick) => tick >= minDur && tick <= maxDur),
+        values: (_plot, ticks) => ticks.map((tick) => formatMmpDuration(tick)),
       },
       {
-        stroke: "#6f7468",
-        grid: { stroke: "#ddd5c5" },
-        size: 56,
+        stroke: "#8e8e93",
+        grid: { stroke: "#e5e5ea", width: 1 },
+        size: 52,
       },
     ],
     series: [
       {},
-      { label: t("analytics.mmp_42d"), stroke: "#55705a", width: 2 },
-      { label: t("analytics.mmp_90d"), stroke: "#58768a", width: 2 },
+      {
+        label: t("analytics.mmp_42d"),
+        stroke: "#2f7657",
+        fill: "rgba(47, 118, 87, 0.08)",
+        width: 2.2,
+      },
+      {
+        label: t("analytics.mmp_90d"),
+        stroke: "#2c6478",
+        width: 1.8,
+        dash: [5, 4],
+      },
     ],
   };
 

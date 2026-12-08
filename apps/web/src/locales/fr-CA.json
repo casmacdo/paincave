@@ -278,6 +278,16 @@
     "set_default": "Définir par défaut",
     "duplicate": "Dupliquer",
     "delete": "Supprimer",
+    "confirm_delete": "Confirmer",
+    "edit": "Modifier",
+    "save": "Enregistrer",
+    "save_copy": "Enregistrer comme copie",
+    "name": "Nom du parcours",
+    "loop": "Boucle",
+    "search_placeholder": "Rechercher un parcours...",
+    "load_and_ride": "Charger et rouler",
+    "prepare_virtual_view": "Préparer la vue virtuelle",
+    "indexing_imagery": "Indexation...",
     "trim_start": "Début",
     "trim_end": "Fin",
     "preview": "Aperçu du parcours",
@@ -291,7 +301,8 @@
       "imported": "Parcours importé.",
       "duplicated": "Parcours dupliqué.",
       "default_set": "Parcours par défaut défini.",
-      "deleted": "Parcours supprimé."
+      "deleted": "Parcours supprimé.",
+      "imagery_indexed": "Vue virtuelle préparée."
     },
     "errors": {
       "unsupported_file": "Choisissez un fichier GPX.",
@@ -299,10 +310,27 @@
       "load_failed": "Impossible de charger les parcours.",
       "detail_failed": "Impossible de charger le parcours.",
       "save_failed": "Impossible d'ajuster le parcours.",
-      "operation_failed": "Impossible de terminer cette opération."
+      "operation_failed": "Impossible de terminer cette opération.",
+      "imagery_failed": "Impossible d'indexer l'imagerie de rue."
     }
   },
   "settings": {
+    "confirm_delete": "Confirmer",
+    "confirm_disconnect": "Confirmer",
+    "language": {
+      "title": "Langue",
+      "subtitle": "Choisissez la langue de l'interface."
+    },
+    "mcp": {
+      "title": "Serveur MCP distant",
+      "subtitle": "Connectez un assistant compatible MCP à votre compte.",
+      "copy": "Copier",
+      "copied": "Copié"
+    },
+    "account": {
+      "title": "Compte",
+      "subtitle": "Gérez votre session active."
+    },
     "profile": {
       "title": "Profil",
       "display_name": "Nom affiché",
@@ -311,6 +339,7 @@
       "metric": "Métrique",
       "imperial": "Impérial",
       "primary_sports": "Sports principaux",
+      "indoor_trainer": "Activer l'entraîneur intérieur",
       "saved": "Profil enregistré.",
       "load_failed": "Impossible de charger le profil.",
       "save_failed": "Impossible d'enregistrer le profil."
@@ -320,8 +349,10 @@
       "effective_from": "Effet à partir du",
       "ftp": "FTP (W)",
       "lthr": "FC seuil (bpm)",
+      "hrmax": "FC max (bpm)",
       "pace": "Allure seuil (s/km)",
       "weight": "Poids (kg)",
+      "weight_lb": "Poids (lb)",
       "notes": "Notes",
       "add": "Ajouter un seuil",
       "delete": "Supprimer",
@@ -360,11 +391,18 @@
       "disconnected": "Déconnecté",
       "api_key": "Clé API Garmin",
       "connect": "Connecter",
+      "reconnect": "Reconnecter",
       "disconnect": "Déconnecter",
+      "not_configured": "Non configuré sur le serveur",
+      "backfill_days": "Période de synchronisation",
       "sync": "Synchroniser Garmin",
       "syncing": "Synchronisation...",
       "sync_complete": "Synchronisation Garmin terminée.",
+      "sync_cancelled": "Synchronisation annulée.",
       "sync_more": "Pagination Garmin en cours...",
+      "rebuild_pmc": "Recalculer PMC",
+      "pmc_rebuilt": "PMC recalculé.",
+      "imported_count": "{{count}} importées",
       "remaining": "Activités restantes",
       "rate_limited": "Garmin limite les demandes. Nouvelle tentative automatique.",
       "page_limit": "Limite de pages atteinte. Relancez la synchronisation.",
@@ -382,7 +420,12 @@
       "created": "Jeton créé.",
       "deleted": "Jeton supprimé.",
       "load_failed": "Impossible de charger les jetons.",
-      "save_failed": "Impossible d'enregistrer le jeton."
+      "save_failed": "Impossible d'enregistrer le jeton.",
+      "scopes": {
+        "bridge": "Pont entraîneur",
+        "importer": "Importateur",
+        "mcp": "MCP"
+      }
     },
     "notes": {
       "title": "Notes d'entraînement",
@@ -655,9 +698,14 @@
     "title": "Tendances",
     "subtitle": "Charge d'entraînement, puissance maximale et VFC.",
     "days": "j",
+    "range_label": "Période d'analyse",
+    "search_activities": "Rechercher une activité...",
+    "prev_page": "Précédent",
+    "next_page": "Suivant",
     "pmc": "Charge d'entraînement (PMC)",
     "mmp": "Puissance maximale",
     "hrv": "VFC au repos",
+    "hrv_trend": "Tendance 7 j",
     "timeseries": "Télémétrie de la séance",
     "activities": "Activités",
     "ctl": "CTL",
@@ -699,6 +747,8 @@
     "extract_route": "Extraire le parcours",
     "fit_download": "Télécharger FIT",
     "delete": "Supprimer",
+    "confirm_delete": "Confirmer la suppression",
+    "laps": "Tours",
     "load_failed": "Impossible de charger les détails de l'activité.",
     "save_failed": "Impossible d'enregistrer l'activité.",
     "delete_failed": "Impossible de supprimer l'activité.",
@@ -728,6 +778,10 @@
     "current_hr": "FC actuelle",
     "last_rr": "Dernier RR",
     "rr_count": "intervalles RR",
+    "ecg_status": "Statut ECG",
+    "streaming": "Actif",
+    "idle": "Inactif",
+    "battery": "Batterie",
     "hr_chart": "Fréquence cardiaque",
     "rr_chart": "Intervalles RR",
     "ecg_chart": "ECG",
