@@ -319,6 +319,14 @@ async fn websocket_rejects_evil_origin_and_non_loopback_host() -> anyhow::Result
         .await?;
     assert_eq!(bad_host.status(), reqwest::StatusCode::FORBIDDEN);
 
+    let health_url = format!("http://{}/health", handle.local_addr);
+    let bad_health_host = client
+        .get(&health_url)
+        .header("Host", "evil.example:8765")
+        .send()
+        .await?;
+    assert_eq!(bad_health_host.status(), reqwest::StatusCode::FORBIDDEN);
+
     let _ = handle.shutdown_tx.send(());
     Ok(())
 }

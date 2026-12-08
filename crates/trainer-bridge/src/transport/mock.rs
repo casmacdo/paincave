@@ -7,7 +7,29 @@ use crate::protocol::{
     HrvMeasurementPhase, HrvMeasurementStatus, LiveStreamKind, LiveStreamStatus,
     PolarAccelerometerSample, SensorConnectionState, SensorStatus, WorkoutStepMode,
 };
-use crate::transport::{RawSensorSample, TrainerTransport};
+use crate::transport::{
+    RawSensorSample, TrainerTransport, extend_capped, min_hrv_rr_count, push_capped,
+};
+
+fn generate_synthetic_ecg_second() -> Vec<i32> {
+    let mut ecg_samples = Vec::with_capacity(130);
+    for sample_index in 0..130usize {
+        let angle = (sample_index as f64 / 130.0) * std::f64::consts::TAU;
+        let baseline = (angle * 1.0).sin() * 35.0;
+        let beat_phase = sample_index % 65;
+        let spike = if beat_phase == 10 {
+            900.0
+        } else if beat_phase == 11 {
+            -300.0
+        } else if (38..=42).contains(&beat_phase) {
+            180.0
+        } else {
+            0.0
+        };
+        ecg_samples.push((baseline + spike).round() as i32);
+    }
+    ecg_samples
+}
 
 #[derive(Debug)]
 struct MockState {
@@ -231,24 +253,6 @@ impl TrainerTransport for MockTransport {
         Ok(())
     }
 
-    async fn read_hrv_status(&self) -> HrvMeasurementStatus {
-        let guard = self.state.lock().await;
-        HrvMeasurementStatus {
-            phase: guard.hrv_phase,
-            elapsed_s: guard.hrv_elapsed_s,
-            remaining_s: guard.hrv_duration_s.saturating_sub(guard.hrv_elapsed_s),
-            rr_count: guard.hrv_rr_count,
-            rmssd_ms: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(52),
-            average_hr_bpm: (guard.hrv_phase == HrvMeasurementPhase::Complete).then_some(58),
-            recent_hr_bpm: guard.hrv_hr_history_bpm.clone(),
-            recent_rr_ms: guard.hrv_rr_history_ms.clone(),
-            recent_ecg_uv: guard.hrv_ecg_samples_uv.clone(),
-            ecg_available: guard.hrv_phase == HrvMeasurementPhase::Measuring
-                || guard.hrv_phase == HrvMeasurementPhase::Complete,
-            ecg_running: guard.hrv_phase == HrvMeasurementPhase::Measuring,
-        }
-    }
-
     async fn advance_simulated_second(&self) {
         let mut guard = self.state.lock().await;
         guard.tick = guard.tick.saturating_add(1);
@@ -257,11 +261,13 @@ impl TrainerTransport for MockTransport {
             guard.hrv_elapsed_s = guard.hrv_elapsed_s.saturating_add(1);
             guard.hrv_rr_count = guard.hrv_rr_count.saturating_add(1);
             if guard.hrv_elapsed_s >= guard.hrv_duration_s {
-                guard.hrv_phase = if guard.hrv_rr_count >= 120 {
+                let min_rr = min_hrv_rr_count(guard.hrv_duration_s) as u32;
+                guard.hrv_phase = if guard.hrv_rr_count >= min_rr {
                     HrvMeasurementPhase::Complete
                 } else {
                     HrvMeasurementPhase::InsufficientData
                 };
+                guard.hrv_ecg_samples_uv.clear();
             }
         }
 
@@ -290,42 +296,18 @@ impl TrainerTransport for MockTransport {
 
         if guard.live_hr_requested {
             let hr_sample = guard.current_hr.round().clamp(55.0, 205.0) as u8;
-            guard.live_hr_history_bpm.push(hr_sample);
-            if guard.live_hr_history_bpm.len() > 240 {
-                let excess = guard.live_hr_history_bpm.len() - 240;
-                guard.live_hr_history_bpm.drain(0..excess);
-            }
+            push_capped(&mut guard.live_hr_history_bpm, hr_sample, 240);
         }
         if guard.live_rr_requested {
             let rr_sample = 900 + (guard.tick % 201) as u16;
-            guard.live_rr_history_ms.push(rr_sample);
-            if guard.live_rr_history_ms.len() > 300 {
-                let excess = guard.live_rr_history_ms.len() - 300;
-                guard.live_rr_history_ms.drain(0..excess);
-            }
+            push_capped(&mut guard.live_rr_history_ms, rr_sample, 300);
         }
         if guard.live_ecg_requested {
-            let mut ecg_samples = Vec::with_capacity(130);
-            for sample_index in 0..130usize {
-                let angle = (sample_index as f64 / 130.0) * std::f64::consts::TAU;
-                let baseline = (angle * 1.0).sin() * 35.0;
-                let beat_phase = sample_index % 65;
-                let spike = if beat_phase == 10 {
-                    900.0
-                } else if beat_phase == 11 {
-                    -300.0
-                } else if (38..=42).contains(&beat_phase) {
-                    180.0
-                } else {
-                    0.0
-                };
-                ecg_samples.push((baseline + spike).round() as i32);
-            }
-            guard.live_ecg_samples_uv.extend(ecg_samples);
-            if guard.live_ecg_samples_uv.len() > 2600 {
-                let excess = guard.live_ecg_samples_uv.len() - 2600;
-                guard.live_ecg_samples_uv.drain(0..excess);
-            }
+            extend_capped(
+                &mut guard.live_ecg_samples_uv,
+                generate_synthetic_ecg_second(),
+                2600,
+            );
         }
         if guard.live_acc_requested {
             let tick = guard.tick as f64;
@@ -334,48 +316,19 @@ impl TrainerTransport for MockTransport {
                 y_mg: ((tick.cos() * 300.0).round() as i16),
                 z_mg: 1000,
             };
-            guard.live_acc_samples.push(sample);
-            if guard.live_acc_samples.len() > 300 {
-                let excess = guard.live_acc_samples.len() - 300;
-                guard.live_acc_samples.drain(0..excess);
-            }
+            push_capped(&mut guard.live_acc_samples, sample, 300);
         }
 
         if guard.hrv_phase == HrvMeasurementPhase::Measuring {
             let hr_sample = guard.current_hr.round().clamp(55.0, 205.0) as u8;
             let rr_sample = 900 + (guard.tick % 201) as u16;
-            let mut ecg_samples = Vec::with_capacity(130);
-            for sample_index in 0..130usize {
-                let angle = (sample_index as f64 / 130.0) * std::f64::consts::TAU;
-                let baseline = (angle * 1.0).sin() * 35.0;
-                let beat_phase = sample_index % 65;
-                let spike = if beat_phase == 10 {
-                    900.0
-                } else if beat_phase == 11 {
-                    -300.0
-                } else if (38..=42).contains(&beat_phase) {
-                    180.0
-                } else {
-                    0.0
-                };
-                ecg_samples.push((baseline + spike).round() as i32);
-            }
-
-            guard.hrv_hr_history_bpm.push(hr_sample);
-            if guard.hrv_hr_history_bpm.len() > 240 {
-                let excess = guard.hrv_hr_history_bpm.len() - 240;
-                guard.hrv_hr_history_bpm.drain(0..excess);
-            }
-            guard.hrv_rr_history_ms.push(rr_sample);
-            if guard.hrv_rr_history_ms.len() > 300 {
-                let excess = guard.hrv_rr_history_ms.len() - 300;
-                guard.hrv_rr_history_ms.drain(0..excess);
-            }
-            guard.hrv_ecg_samples_uv.extend(ecg_samples);
-            if guard.hrv_ecg_samples_uv.len() > 2600 {
-                let excess = guard.hrv_ecg_samples_uv.len() - 2600;
-                guard.hrv_ecg_samples_uv.drain(0..excess);
-            }
+            push_capped(&mut guard.hrv_hr_history_bpm, hr_sample, 240);
+            push_capped(&mut guard.hrv_rr_history_ms, rr_sample, 300);
+            extend_capped(
+                &mut guard.hrv_ecg_samples_uv,
+                generate_synthetic_ecg_second(),
+                2600,
+            );
         }
     }
 }

@@ -163,7 +163,7 @@ impl SyntheticRoute {
             return;
         }
         self.cumulative_distance_m = if self.loop_route {
-            distance_m.max(0.0).rem_euclid(self.total_distance_m)
+            distance_m.max(0.0)
         } else {
             distance_m.clamp(0.0, self.total_distance_m)
         };
@@ -233,11 +233,10 @@ impl SyntheticRoute {
             0.0
         };
 
-        let segment = self
+        let idx = self
             .segments
-            .iter()
-            .find(|segment| mapped_distance < segment.end_distance_m)
-            .or_else(|| self.segments.last());
+            .partition_point(|segment| segment.end_distance_m <= mapped_distance);
+        let segment = self.segments.get(idx).or_else(|| self.segments.last());
         let Some(segment) = segment else {
             return SyntheticRoutePosition {
                 synthetic_route: true,
@@ -250,7 +249,7 @@ impl SyntheticRoute {
             };
         };
 
-        let segment_length = (segment.end_distance_m - segment.start_distance_m).max(1.0);
+        let segment_length = (segment.end_distance_m - segment.start_distance_m).max(1e-6);
         let fraction =
             ((mapped_distance - segment.start_distance_m) / segment_length).clamp(0.0, 1.0);
 
@@ -382,9 +381,11 @@ mod tests {
     #[test]
     fn route_can_restore_cumulative_distance_for_crash_recovery() {
         let mut route = SyntheticRoute::default();
-        route.restore_distance_m(750.0);
-        assert_eq!(route.distance_m(), 750.0);
+        let multi_lap = route.total_distance_m() * 2.0 + 750.0;
+        route.restore_distance_m(multi_lap);
+        assert!((route.distance_m() - multi_lap).abs() < 1e-9);
         let position = route.position_at(route.distance_m());
+        assert!((position.distance_m - multi_lap).abs() < 1e-9);
         assert!(position.lat_deg.is_finite());
         assert!(position.lon_deg.is_finite());
     }

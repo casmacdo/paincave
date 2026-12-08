@@ -144,6 +144,11 @@ pub struct HeartRateMeasurement {
 
 pub fn parse_heart_rate_measurement_with_rr(bytes: &[u8]) -> Option<HeartRateMeasurement> {
     let flags = *bytes.first()?;
+    // Polar H10 / BLE HRS: bits 1..=2 == 0b10 (0x04) indicates sensor contact is supported
+    // but NOT detected (strap off skin). Treat as no HR reading.
+    if (flags & 0x06) == 0x04 {
+        return None;
+    }
     let is_u16 = (flags & 0x01) != 0;
     let has_energy = (flags & 0x08) != 0;
     let has_rr_intervals = (flags & 0x10) != 0;
@@ -159,6 +164,9 @@ pub fn parse_heart_rate_measurement_with_rr(bytes: &[u8]) -> Option<HeartRateMea
         offset += 2;
         u16::from_le_bytes([lo, hi]).min(u16::from(u8::MAX)) as u8
     };
+    if bpm == 0 {
+        return None;
+    }
 
     if has_energy {
         if bytes.len() < offset + 2 {
@@ -180,8 +188,11 @@ pub fn parse_heart_rate_measurement_with_rr(bytes: &[u8]) -> Option<HeartRateMea
             if rr_units == 0 {
                 continue;
             }
-            let rr_ms = (u32::from(rr_units) * 1000u32 / 1024u32).clamp(300, 2000) as u16;
-            rr_intervals_ms.push(rr_ms);
+            let rr_ms = (u32::from(rr_units) * 1000u32 + 512u32) / 1024u32;
+            if !(300..=2000).contains(&rr_ms) {
+                continue;
+            }
+            rr_intervals_ms.push(rr_ms as u16);
         }
     }
 
@@ -443,6 +454,24 @@ mod tests {
                 rr_intervals_ms: vec![1000, 500],
             })
         );
+
+        // Out-of-range RR intervals (<300ms or >2000ms) are discarded, and valid ones are rounded
+        let filtered = parse_heart_rate_measurement_with_rr(&[
+            0x16, 65, 100, 0, // ~98 ms -> discarded
+            0x01, 0x04, // 1025 units = 1000.976 ms -> rounded to 1001 ms
+            0x00, 0x0c, // 3072 units = 3000 ms -> discarded
+        ]);
+        assert_eq!(
+            filtered,
+            Some(HeartRateMeasurement {
+                bpm: 65,
+                rr_intervals_ms: vec![1001],
+            })
+        );
+
+        // Skin contact off (flags & 0x06 == 0x04) or bpm == 0 treated as no HR reading
+        assert_eq!(parse_heart_rate_measurement_with_rr(&[0x04, 72]), None);
+        assert_eq!(parse_heart_rate_measurement_with_rr(&[0x06, 0]), None);
     }
 
     #[test]

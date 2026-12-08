@@ -9,9 +9,11 @@ pub mod transport;
 pub mod uploader;
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use tokio::sync::{Notify, RwLock, broadcast, mpsc};
+use tokio::task::JoinHandle;
 
 use crate::engine::workout::WorkoutEngine;
 use crate::protocol::{BridgeCommand, BridgeEvent, WorkoutExecutionState};
@@ -23,6 +25,27 @@ use crate::uploader::{UploaderConfig, run_uploader_loop_with_shutdown};
 pub struct RunningBridgeHandle {
     pub local_addr: std::net::SocketAddr,
     pub shutdown_tx: tokio::sync::oneshot::Sender<()>,
+    engine_handle: JoinHandle<()>,
+    uploader_handle: JoinHandle<()>,
+    server_handle: JoinHandle<()>,
+}
+
+impl RunningBridgeHandle {
+    pub async fn shutdown_and_wait(self, timeout: Duration) {
+        let _ = self.shutdown_tx.send(());
+        let engine_handle = self.engine_handle;
+        let uploader_handle = self.uploader_handle;
+        let server_handle = self.server_handle;
+        let wait_all = async {
+            let _ = tokio::join!(engine_handle, uploader_handle, server_handle);
+        };
+        if tokio::time::timeout(timeout, wait_all).await.is_err() {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis(),
+                "Timed out waiting for bridge background tasks to shut down"
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -60,6 +83,19 @@ pub async fn start_bridge_service_with_options(
     options: BridgeServiceOptions,
 ) -> anyhow::Result<RunningBridgeHandle> {
     let unfinished = store.detect_unfinished_rides()?;
+    let newest_unfinished = unfinished
+        .iter()
+        .max_by(|left, right| left.started_at.cmp(&right.started_at))
+        .cloned();
+    if let Ok(pruned) =
+        store.prune_empty_orphaned_rides(newest_unfinished.as_ref().map(|r| r.ride_uuid.as_str()))
+        && pruned > 0
+    {
+        tracing::info!(
+            pruned,
+            "Pruned empty orphaned unfinished rides from crash-recovery DB"
+        );
+    }
     for ride in &unfinished {
         tracing::warn!(
             ride_uuid = %ride.ride_uuid,
@@ -80,7 +116,7 @@ pub async fn start_bridge_service_with_options(
     let uploader_notify = Arc::clone(&upload_notify);
     let uploader_event_tx = event_tx.clone();
     let uploader_shutdown = shutdown_watch_rx.clone();
-    tokio::spawn(async move {
+    let uploader_handle = tokio::spawn(async move {
         run_uploader_loop_with_shutdown(
             uploader_store,
             uploader_config,
@@ -93,10 +129,7 @@ pub async fn start_bridge_service_with_options(
 
     let mut engine = WorkoutEngine::new(Arc::clone(&transport), store.clone(), upload_notify)
         .with_synthetic_route(options.synthetic_route);
-    if let Some(recovered) = unfinished
-        .iter()
-        .max_by(|left, right| left.started_at.cmp(&right.started_at))
-    {
+    if let Some(recovered) = newest_unfinished {
         match (
             store.load_ride_metadata(&recovered.ride_uuid),
             store.load_ride_samples(&recovered.ride_uuid),
@@ -135,13 +168,14 @@ pub async fn start_bridge_service_with_options(
     let mut engine_shutdown = shutdown_watch_rx;
     let tick_ms = (1000 / u64::from(time_scale.max(1))).max(5);
 
-    tokio::spawn(async move {
+    let engine_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
                 changed = engine_shutdown.changed() => {
                     if changed.is_err() || *engine_shutdown.borrow() {
+                        engine.release_trainer_load().await;
                         break;
                     }
                 }
@@ -190,6 +224,7 @@ pub async fn start_bridge_service_with_options(
         current_state,
         latest_session,
         latest_telemetry,
+        active_ws_clients: Arc::new(AtomicUsize::new(0)),
     };
 
     let router = build_router(server_state);
@@ -197,7 +232,7 @@ pub async fn start_bridge_service_with_options(
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let local_addr = listener.local_addr()?;
 
-    tokio::spawn(async move {
+    let server_handle = tokio::spawn(async move {
         let server = axum::serve(listener, router).with_graceful_shutdown(async move {
             let _ = shutdown_rx.await;
             let _ = shutdown_watch_tx.send(true);
@@ -210,5 +245,8 @@ pub async fn start_bridge_service_with_options(
     Ok(RunningBridgeHandle {
         local_addr,
         shutdown_tx,
+        engine_handle,
+        uploader_handle,
+        server_handle,
     })
 }

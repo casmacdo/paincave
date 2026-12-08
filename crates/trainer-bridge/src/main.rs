@@ -87,10 +87,11 @@ async fn main() -> anyhow::Result<()> {
             allowed_origin,
             synthetic_route,
         } => {
+            let (ble_shutdown_tx, ble_shutdown_rx) = tokio::sync::watch::channel(false);
             let transport: Arc<dyn TrainerTransport> = if mock {
                 Arc::new(MockTransport::new())
             } else {
-                Arc::new(BleTransport::new())
+                Arc::new(BleTransport::new_with_shutdown(ble_shutdown_rx))
             };
             let allowed_origin = allowed_origin.or_else(|| derive_allowed_origin(&api_url));
             let db_path = data_dir.join("bridge.db");
@@ -133,8 +134,10 @@ async fn main() -> anyhow::Result<()> {
                 tokio::signal::ctrl_c().await?;
             }
             tracing::info!("Shutting down trainer-bridge");
-            let _ = handle.shutdown_tx.send(());
-            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            handle
+                .shutdown_and_wait(std::time::Duration::from_secs(3))
+                .await;
+            let _ = ble_shutdown_tx.send(true);
         }
         Commands::ProbeBle { seconds } => {
             tracing::info!(

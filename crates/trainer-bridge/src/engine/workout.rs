@@ -2,136 +2,24 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::engine::erg_guard::{ErgGuard, ErgGuardOutcome};
+use crate::engine::recovery::{ActiveWorkoutMeta, PersistedActiveWorkoutState};
+use crate::engine::summary::build_ride_summary_with_metrics;
+use crate::engine::target::{
+    build_route_step, compute_sim_grade, default_free_ride_step, format_prefixed_step_label,
+};
 use crate::fit::encoder::encode_cycling_fit;
-use crate::physiology::compute_ride_metrics;
 use crate::protocol::{
     BridgeCommand, BridgeEvent, FlattenedStep, LiveHistoryPoint, OPEN_ENDED_STEP_DURATION_S,
-    RideUploadSummary, RoutePayload, TelemetrySample, UploadStatus, WorkoutExecutionState,
-    WorkoutStepMode,
+    RideUploadSummary, RoutePayload, SensorConnectionState, SensorStatus, TelemetrySample,
+    UploadStatus, WorkoutExecutionState, WorkoutStepMode,
 };
 use crate::route::{SyntheticRoute, SyntheticRoutePosition};
 use crate::storage::sqlite::SqliteStore;
-use crate::transport::TrainerTransport;
-
-#[derive(Debug, Clone)]
-struct ActiveWorkoutMeta {
-    workout_id: Option<String>,
-    planned_session_id: Option<String>,
-    name: String,
-    ftp_watts: u16,
-    lthr_bpm: Option<u16>,
-    hrmax_bpm: Option<u16>,
-    weight_kg: Option<f64>,
-}
-
-impl Default for ActiveWorkoutMeta {
-    fn default() -> Self {
-        Self {
-            workout_id: None,
-            planned_session_id: None,
-            name: "Free Ride".to_string(),
-            ftp_watts: 250,
-            lthr_bpm: Some(170),
-            hrmax_bpm: Some(190),
-            weight_kg: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PersistedActiveWorkoutState {
-    #[serde(default)]
-    workout_id: Option<String>,
-    #[serde(default)]
-    planned_session_id: Option<String>,
-    #[serde(default = "default_recovered_workout_name")]
-    name: String,
-    #[serde(default = "default_recovered_ftp")]
-    ftp_watts: u16,
-    #[serde(default)]
-    lthr_bpm: Option<u16>,
-    #[serde(default)]
-    hrmax_bpm: Option<u16>,
-    #[serde(default)]
-    weight_kg: Option<f64>,
-    #[serde(default)]
-    steps: Vec<FlattenedStep>,
-    #[serde(default)]
-    route: Option<RoutePayload>,
-    #[serde(default = "default_recovered_erg_bias")]
-    erg_bias_pct: u16,
-    #[serde(default)]
-    step_index: usize,
-    #[serde(default)]
-    step_elapsed_s: u32,
-    #[serde(default)]
-    elapsed_s: u32,
-    #[serde(default)]
-    manual_mode_override: Option<WorkoutStepMode>,
-    #[serde(default)]
-    manual_watts_override: Option<u16>,
-    #[serde(default)]
-    manual_grade_override: Option<f64>,
-    #[serde(default)]
-    manual_resistance_override: Option<f64>,
-    #[serde(default)]
-    session_route_active: bool,
-    #[serde(default)]
-    route_sim_mode: bool,
-    #[serde(default = "default_recovered_route_difficulty")]
-    route_trainer_difficulty_pct: u8,
-    #[serde(default)]
-    synthetic_route_distance_m: f64,
-}
-
-fn default_recovered_workout_name() -> String {
-    "Free Ride".to_string()
-}
-
-fn default_recovered_ftp() -> u16 {
-    250
-}
-
-fn default_recovered_erg_bias() -> u16 {
-    100
-}
-
-fn default_recovered_route_difficulty() -> u8 {
-    100
-}
-
-impl Default for PersistedActiveWorkoutState {
-    fn default() -> Self {
-        Self {
-            workout_id: None,
-            planned_session_id: None,
-            name: default_recovered_workout_name(),
-            ftp_watts: default_recovered_ftp(),
-            lthr_bpm: None,
-            hrmax_bpm: None,
-            weight_kg: None,
-            steps: Vec::new(),
-            route: None,
-            erg_bias_pct: default_recovered_erg_bias(),
-            step_index: 0,
-            step_elapsed_s: 0,
-            elapsed_s: 0,
-            manual_mode_override: None,
-            manual_watts_override: None,
-            manual_grade_override: None,
-            manual_resistance_override: None,
-            session_route_active: false,
-            route_sim_mode: false,
-            route_trainer_difficulty_pct: default_recovered_route_difficulty(),
-            synthetic_route_distance_m: 0.0,
-        }
-    }
-}
+use crate::transport::{RawSensorSample, TrainerTransport};
 
 pub struct WorkoutEngine {
     transport: Arc<dyn TrainerTransport>,
@@ -154,6 +42,8 @@ pub struct WorkoutEngine {
     last_sent_watts: Option<u16>,
     last_sent_grade: Option<f64>,
     last_sent_resistance: Option<f64>,
+    last_control_epoch: u64,
+    trainer_was_connected: bool,
     erg_guard: ErgGuard,
     samples: Vec<TelemetrySample>,
     watts_window_3s: VecDeque<u16>,
@@ -172,6 +62,7 @@ impl WorkoutEngine {
         store: SqliteStore,
         upload_notify: Arc<Notify>,
     ) -> Self {
+        let initial_control_epoch = transport.control_sync_epoch();
         Self {
             transport,
             store,
@@ -193,6 +84,8 @@ impl WorkoutEngine {
             last_sent_watts: None,
             last_sent_grade: None,
             last_sent_resistance: None,
+            last_control_epoch: initial_control_epoch,
+            trainer_was_connected: true,
             erg_guard: ErgGuard::new(),
             samples: Vec::new(),
             watts_window_3s: VecDeque::with_capacity(3),
@@ -217,6 +110,99 @@ impl WorkoutEngine {
         self.loaded_route_payload = None;
         self.synthetic_route = SyntheticRoute::default();
         self.last_route_position = None;
+    }
+
+    fn clear_manual_overrides(&mut self) {
+        self.manual_mode_override = None;
+        self.manual_watts_override = None;
+        self.manual_grade_override = None;
+        self.manual_resistance_override = None;
+    }
+
+    fn invalidate_last_sent_target(&mut self) {
+        self.last_sent_mode = None;
+        self.last_sent_watts = None;
+        self.last_sent_grade = None;
+        self.last_sent_resistance = None;
+    }
+
+    fn compute_watts_3s(&self) -> Option<u16> {
+        if self.watts_window_3s.is_empty() {
+            None
+        } else {
+            let sum: u32 = self.watts_window_3s.iter().map(|w| u32::from(*w)).sum();
+            Some((sum as f64 / self.watts_window_3s.len() as f64).round() as u16)
+        }
+    }
+
+    fn effective_desired_target(&self) -> (WorkoutStepMode, Option<u16>, Option<f64>, Option<f64>) {
+        let (mut mode, mut target_watts, mut target_grade, mut target_res) =
+            self.compute_desired_target();
+        if self.route_active() && self.route_sim_mode && self.manual_mode_override.is_none() {
+            mode = WorkoutStepMode::Slope;
+            target_watts = None;
+            target_grade = Some(compute_sim_grade(
+                &self.synthetic_route,
+                self.route_trainer_difficulty_pct,
+            ));
+            target_res = None;
+        }
+        (mode, target_watts, target_grade, target_res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_telemetry_event(
+        &self,
+        raw: RawSensorSample,
+        sensors: SensorStatus,
+        watts_3s: Option<u16>,
+        mode: WorkoutStepMode,
+        target_watts: Option<u16>,
+        target_grade: Option<f64>,
+        telemetry_route: Option<SyntheticRoutePosition>,
+    ) -> BridgeEvent {
+        let cur_step = self.steps.get(self.step_index);
+        BridgeEvent::Telemetry {
+            ts_ms: Utc::now().timestamp_millis(),
+            ride_uuid: self.ride_uuid.clone(),
+            workout_name: if self.state == WorkoutExecutionState::Idle {
+                None
+            } else {
+                Some(self.meta.name.clone())
+            },
+            state: self.state,
+            elapsed_s: self.elapsed_s,
+            step_index: self.step_index,
+            total_steps: self.steps.len(),
+            step_label: cur_step.map(|s| s.label.clone()),
+            step_elapsed_s: self.step_elapsed_s,
+            step_remaining_s: self.step_remaining_s(),
+            mode,
+            target_watts,
+            target_grade_pct: target_grade,
+            erg_bias_pct: self.erg_bias_pct,
+            target_cadence_rpm: cur_step.and_then(|s| s.cadence_rpm),
+            watts: raw.watts,
+            watts_3s,
+            cadence_rpm: raw.cadence_rpm,
+            hr_bpm: raw.hr_bpm,
+            speed_kph: telemetry_route.map_or(raw.speed_kph, |position| Some(position.speed_kph)),
+            synthetic_route: telemetry_route.is_some(),
+            lat_deg: telemetry_route.map(|position| position.lat_deg),
+            lon_deg: telemetry_route.map(|position| position.lon_deg),
+            elevation_m: telemetry_route.map(|position| position.elevation_m),
+            distance_m: telemetry_route.map(|position| position.distance_m),
+            grade_pct: telemetry_route.map(|position| position.grade_pct),
+            text_cue: cur_step.and_then(|s| s.text_cue.clone()),
+            sensors,
+            pending_uploads: self.store.pending_upload_count().unwrap_or(0),
+        }
+    }
+
+    pub async fn release_trainer_load(&mut self) {
+        let recovery_watts = ErgGuard::recovery_target(self.meta.ftp_watts).min(100);
+        self.apply_trainer_command(WorkoutStepMode::Erg, Some(recovery_watts), None, None)
+            .await;
     }
 
     pub fn session_state_event(&self) -> BridgeEvent {
@@ -244,69 +230,22 @@ impl WorkoutEngine {
 
     async fn snapshot_telemetry_event(&self) -> BridgeEvent {
         let (raw, sensors) = self.transport.read_sample().await;
-        let mut watts_3s = None;
-        if !self.watts_window_3s.is_empty() {
-            let sum: u32 = self.watts_window_3s.iter().map(|w| u32::from(*w)).sum();
-            watts_3s = Some((sum as f64 / self.watts_window_3s.len() as f64).round() as u16);
-        }
-
-        let (mut mode, mut target_watts, mut target_grade, _) = self.compute_desired_target();
-        let route_active = self.route_active();
-        if route_active && self.route_sim_mode && self.manual_mode_override.is_none() {
-            let current_grade = self
-                .synthetic_route
-                .position_at(self.synthetic_route.distance_m())
-                .grade_pct;
-            let scaled = (current_grade * f64::from(self.route_trainer_difficulty_pct) / 100.0)
-                .clamp(-10.0, 20.0);
-            mode = WorkoutStepMode::Slope;
-            target_watts = None;
-            target_grade = Some((scaled * 10.0).round() / 10.0);
-        }
-
-        let cur_step = self.steps.get(self.step_index);
-        let step_remaining_s = self.step_remaining_s();
-        let telemetry_route = if route_active {
+        let watts_3s = self.compute_watts_3s();
+        let (mode, target_watts, target_grade, _) = self.effective_desired_target();
+        let telemetry_route = if self.route_active() {
             self.last_route_position
         } else {
             None
         };
-
-        BridgeEvent::Telemetry {
-            ts_ms: Utc::now().timestamp_millis(),
-            ride_uuid: self.ride_uuid.clone(),
-            workout_name: if self.state == WorkoutExecutionState::Idle {
-                None
-            } else {
-                Some(self.meta.name.clone())
-            },
-            state: self.state,
-            elapsed_s: self.elapsed_s,
-            step_index: self.step_index,
-            total_steps: self.steps.len(),
-            step_label: cur_step.map(|s| s.label.clone()),
-            step_elapsed_s: self.step_elapsed_s,
-            step_remaining_s,
+        self.build_telemetry_event(
+            raw,
+            sensors,
+            watts_3s,
             mode,
             target_watts,
-            target_grade_pct: target_grade,
-            erg_bias_pct: self.erg_bias_pct,
-            target_cadence_rpm: cur_step.and_then(|s| s.cadence_rpm),
-            watts: raw.watts,
-            watts_3s,
-            cadence_rpm: raw.cadence_rpm,
-            hr_bpm: raw.hr_bpm,
-            speed_kph: telemetry_route.map_or(raw.speed_kph, |position| Some(position.speed_kph)),
-            synthetic_route: telemetry_route.is_some(),
-            lat_deg: telemetry_route.map(|position| position.lat_deg),
-            lon_deg: telemetry_route.map(|position| position.lon_deg),
-            elevation_m: telemetry_route.map(|position| position.elevation_m),
-            distance_m: telemetry_route.map(|position| position.distance_m),
-            grade_pct: telemetry_route.map(|position| position.grade_pct),
-            text_cue: cur_step.and_then(|s| s.text_cue.clone()),
-            sensors,
-            pending_uploads: self.store.pending_upload_count().unwrap_or(0),
-        }
+            target_grade,
+            telemetry_route,
+        )
     }
 
     pub fn with_synthetic_route(mut self, enabled: bool) -> Self {
@@ -339,20 +278,7 @@ impl WorkoutEngine {
             recovered.steps = fallback_steps;
         }
         if recovered.steps.is_empty() {
-            recovered.steps = vec![FlattenedStep {
-                step_index: 0,
-                label: "Free Ride".to_string(),
-                start_offset_s: 0,
-                duration_s: 3600,
-                mode: WorkoutStepMode::Erg,
-                watts_start: Some(150),
-                watts_end: Some(150),
-                grade_pct: None,
-                resistance_pct: None,
-                cadence_rpm: None,
-                text_cue: None,
-                is_work_interval: false,
-            }];
+            recovered.steps = vec![default_free_ride_step()];
         }
 
         self.reset_session();
@@ -439,8 +365,12 @@ impl WorkoutEngine {
             .rev()
             .find_map(|sample| sample.distance_m)
             .unwrap_or(recovered.synthetic_route_distance_m);
-        if self.session_route_active {
+        if self.route_active() {
             self.synthetic_route.restore_distance_m(route_distance);
+            self.last_route_position = Some(
+                self.synthetic_route
+                    .position_at(self.synthetic_route.distance_m()),
+            );
         }
 
         self.watts_window_3s.clear();
@@ -514,68 +444,20 @@ impl WorkoutEngine {
         notes: Option<String>,
         upload_strava: Option<bool>,
     ) -> Option<RideUploadSummary> {
-        let uuid = self.ride_uuid.clone()?;
-        let started = self.started_at?;
-        if self.samples.is_empty() && self.elapsed_s == 0 {
-            return None;
-        }
-        let metrics = compute_ride_metrics(
+        build_ride_summary_with_metrics(
+            self.ride_uuid.as_deref(),
+            self.started_at,
+            self.elapsed_s,
+            &self.meta,
+            &self.steps,
             &self.samples,
-            self.meta.ftp_watts,
-            self.meta.lthr_bpm,
-            self.meta.hrmax_bpm,
-            self.meta.weight_kg,
-            Some(&self.steps),
-        );
-        let (distance_m, elevation_gain_m, elevation_loss_m) =
-            compute_sample_distance_and_elevation(&self.samples);
-        let title = name_override
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(200).collect())
-            .unwrap_or_else(|| self.meta.name.clone());
-
-        Some(RideUploadSummary {
-            ride_uuid: uuid,
-            name: title,
-            source: "indoor_bridge".to_string(),
-            workout_id: self.meta.workout_id.clone(),
-            planned_session_id: self.meta.planned_session_id.clone(),
-            started_at: started.to_rfc3339(),
-            ride_day: started.format("%Y-%m-%d").to_string(),
-            duration_s: metrics.duration_s,
-            elapsed_s: metrics.elapsed_s,
-            work_kj: metrics.work_kj,
-            distance_m,
-            elevation_gain_m,
-            elevation_loss_m,
-            avg_power: metrics.avg_power,
-            np_watts: metrics.np_watts,
-            intensity_factor: metrics.intensity_factor,
-            tss: metrics.tss,
-            variability_index: metrics.variability_index,
-            avg_hr: metrics.avg_hr,
-            max_hr: metrics.max_hr,
-            efficiency_factor: metrics.efficiency_factor,
-            pw_hr_decoupling: metrics.pw_hr_decoupling,
-            hrr_60s: metrics.hrr_60s,
-            time_gt_90_hrmax_s: metrics.time_gt_90_hrmax_s,
-            avg_cadence: metrics.avg_cadence,
-            compliance_pct: metrics.compliance_pct,
-            power_zones: metrics.power_zones,
-            hr_zones: metrics.hr_zones,
-            quality_flags: metrics.quality_flags,
-            ftp_snapshot: self.meta.ftp_watts,
-            lthr_snapshot: self.meta.lthr_bpm,
-            hrmax_snapshot: self.meta.hrmax_bpm,
-            weight_kg_snapshot: self.meta.weight_kg,
+            name_override,
             rpe,
             feel,
-            notes: notes.unwrap_or_default(),
+            notes,
             upload_strava,
-            intervals: metrics.intervals,
-            peaks: metrics.peaks,
-        })
+        )
+        .map(|(summary, _)| summary)
     }
 
     fn reset_session(&mut self) {
@@ -585,16 +467,11 @@ impl WorkoutEngine {
         self.step_elapsed_s = 0;
         self.elapsed_s = 0;
         self.erg_bias_pct = 100;
-        self.manual_mode_override = None;
-        self.manual_watts_override = None;
-        self.manual_grade_override = None;
-        self.manual_resistance_override = None;
-        self.last_sent_mode = None;
-        self.last_sent_watts = None;
-        self.last_sent_grade = None;
-        self.last_sent_resistance = None;
+        self.clear_manual_overrides();
+        self.invalidate_last_sent_target();
         self.erg_guard.reset();
         self.samples.clear();
+        self.watts_window_3s.clear();
         self.synthetic_route.reset();
         self.last_route_position = None;
     }
@@ -617,7 +494,7 @@ impl WorkoutEngine {
         if self.steps.get(step_index).is_some() {
             self.step_index = step_index;
             self.step_elapsed_s = 0;
-            self.manual_mode_override = None;
+            self.clear_manual_overrides();
         }
     }
 
@@ -904,38 +781,7 @@ impl WorkoutEngine {
                     hrmax_bpm,
                     weight_kg,
                 };
-                let step = if route.sim_mode {
-                    FlattenedStep {
-                        step_index: 0,
-                        label: format!("SIM: {}", route.name),
-                        start_offset_s: 0,
-                        duration_s: OPEN_ENDED_STEP_DURATION_S,
-                        mode: WorkoutStepMode::Slope,
-                        watts_start: None,
-                        watts_end: None,
-                        grade_pct: Some(0.0),
-                        resistance_pct: None,
-                        cadence_rpm: None,
-                        text_cue: None,
-                        is_work_interval: false,
-                    }
-                } else {
-                    let endurance_w = ((u32::from(ftp_watts) * 65) / 100) as u16;
-                    FlattenedStep {
-                        step_index: 0,
-                        label: format!("Route: {}", route.name),
-                        start_offset_s: 0,
-                        duration_s: OPEN_ENDED_STEP_DURATION_S,
-                        mode: WorkoutStepMode::Erg,
-                        watts_start: Some(endurance_w),
-                        watts_end: Some(endurance_w),
-                        grade_pct: None,
-                        resistance_pct: None,
-                        cadence_rpm: None,
-                        text_cue: None,
-                        is_work_interval: false,
-                    }
-                };
+                let step = build_route_step(0, 0, &route.name, route.sim_mode, ftp_watts);
                 self.steps = vec![step];
                 self.state = WorkoutExecutionState::Armed;
                 events.push(self.session_state_event());
@@ -954,49 +800,14 @@ impl WorkoutEngine {
                     WorkoutExecutionState::Idle | WorkoutExecutionState::Armed
                 ) {
                     if self.steps.is_empty() {
-                        self.steps = vec![FlattenedStep {
-                            step_index: 0,
-                            label: "Free Ride".to_string(),
-                            start_offset_s: 0,
-                            duration_s: 3600,
-                            mode: WorkoutStepMode::Erg,
-                            watts_start: Some(150),
-                            watts_end: Some(150),
-                            grade_pct: None,
-                            resistance_pct: None,
-                            cadence_rpm: None,
-                            text_cue: None,
-                            is_work_interval: false,
-                        }];
+                        self.steps = vec![default_free_ride_step()];
                     }
                     self.reset_session();
                     let uuid = Uuid::new_v4().to_string();
                     let now = Utc::now();
                     let started_str = now.to_rfc3339();
-                    let meta_json = serde_json::to_string(&PersistedActiveWorkoutState {
-                        workout_id: self.meta.workout_id.clone(),
-                        planned_session_id: self.meta.planned_session_id.clone(),
-                        name: self.meta.name.clone(),
-                        ftp_watts: self.meta.ftp_watts,
-                        lthr_bpm: self.meta.lthr_bpm,
-                        hrmax_bpm: self.meta.hrmax_bpm,
-                        weight_kg: self.meta.weight_kg,
-                        steps: self.steps.clone(),
-                        route: self.loaded_route_payload.clone(),
-                        erg_bias_pct: self.erg_bias_pct,
-                        step_index: self.step_index,
-                        step_elapsed_s: self.step_elapsed_s,
-                        elapsed_s: self.elapsed_s,
-                        manual_mode_override: self.manual_mode_override,
-                        manual_watts_override: self.manual_watts_override,
-                        manual_grade_override: self.manual_grade_override,
-                        manual_resistance_override: self.manual_resistance_override,
-                        session_route_active: self.session_route_active,
-                        route_sim_mode: self.route_sim_mode,
-                        route_trainer_difficulty_pct: self.route_trainer_difficulty_pct,
-                        synthetic_route_distance_m: self.synthetic_route.distance_m(),
-                    })
-                    .unwrap_or_else(|_| "{}".to_string());
+                    let meta_json = serde_json::to_string(&self.persisted_active_workout_state())
+                        .unwrap_or_else(|_| "{}".to_string());
                     if let Err(err) =
                         self.store
                             .begin_ride(&uuid, &self.meta.name, &started_str, &meta_json)
@@ -1010,6 +821,9 @@ impl WorkoutEngine {
                     self.ride_uuid = Some(uuid);
                     self.started_at = Some(now);
                     self.state = WorkoutExecutionState::Running;
+                    if let Err(err) = self.transport.start_or_resume().await {
+                        tracing::warn!(error = %err, "Failed to send FTMS Start/Resume on Start");
+                    }
                     events.push(self.session_state_event());
                 }
             }
@@ -1027,6 +841,7 @@ impl WorkoutEngine {
                         None,
                     )
                     .await;
+                    self.persist_recovery_state();
                     events.push(self.snapshot_telemetry_event().await);
                 }
             }
@@ -1035,8 +850,18 @@ impl WorkoutEngine {
                     self.state,
                     WorkoutExecutionState::Paused | WorkoutExecutionState::AutoPaused
                 ) {
-                    self.erg_guard.reset();
+                    let (mode, target_watts, _, _) = self.effective_desired_target();
+                    if mode == WorkoutStepMode::Erg {
+                        self.erg_guard
+                            .begin_recovery_ramp(target_watts.unwrap_or(120));
+                    } else {
+                        self.erg_guard.reset();
+                    }
                     self.state = WorkoutExecutionState::Running;
+                    if let Err(err) = self.transport.start_or_resume().await {
+                        tracing::warn!(error = %err, "Failed to send FTMS Start/Resume on Resume");
+                    }
+                    self.persist_recovery_state();
                     events.push(self.snapshot_telemetry_event().await);
                 }
             }
@@ -1065,107 +890,110 @@ impl WorkoutEngine {
                     });
                     return events;
                 }
+                if self.steps.len() >= paincave_core::workout::MAX_FLATTENED_STEPS {
+                    events.push(BridgeEvent::Error {
+                        code: "MAX_STEPS_REACHED".to_string(),
+                        message: "Maximum workout step count reached".to_string(),
+                    });
+                    return events;
+                }
 
-                self.manual_mode_override = None;
-                self.manual_watts_override = None;
-                self.manual_grade_override = None;
-                self.manual_resistance_override = None;
+                self.clear_manual_overrides();
                 self.erg_guard.reset();
 
-                let route_name = route.name;
                 let route_step_index = self.steps.len();
-                let route_step = if self.route_sim_mode {
-                    FlattenedStep {
-                        step_index: route_step_index,
-                        label: format!("SIM: {route_name}"),
-                        start_offset_s: self.elapsed_s,
-                        duration_s: OPEN_ENDED_STEP_DURATION_S,
-                        mode: WorkoutStepMode::Slope,
-                        watts_start: None,
-                        watts_end: None,
-                        grade_pct: Some(0.0),
-                        resistance_pct: None,
-                        cadence_rpm: None,
-                        text_cue: None,
-                        is_work_interval: false,
-                    }
-                } else {
-                    let endurance_w = ((u32::from(self.meta.ftp_watts) * 65) / 100) as u16;
-                    FlattenedStep {
-                        step_index: route_step_index,
-                        label: format!("Route: {route_name}"),
-                        start_offset_s: self.elapsed_s,
-                        duration_s: OPEN_ENDED_STEP_DURATION_S,
-                        mode: WorkoutStepMode::Erg,
-                        watts_start: Some(endurance_w),
-                        watts_end: Some(endurance_w),
-                        grade_pct: None,
-                        resistance_pct: None,
-                        cadence_rpm: None,
-                        text_cue: None,
-                        is_work_interval: false,
-                    }
-                };
+                let route_step = build_route_step(
+                    route_step_index,
+                    self.elapsed_s,
+                    &route.name,
+                    self.route_sim_mode,
+                    self.meta.ftp_watts,
+                );
                 self.steps.push(route_step);
                 self.step_index = route_step_index;
                 self.step_elapsed_s = 0;
                 self.state = WorkoutExecutionState::Running;
 
-                let (mut mode, mut target_watts, mut target_grade, mut target_res) =
-                    self.compute_desired_target();
-                if self.route_sim_mode {
-                    let current_grade = self
-                        .synthetic_route
-                        .position_at(self.synthetic_route.distance_m())
-                        .grade_pct;
-                    let scaled = (current_grade * f64::from(self.route_trainer_difficulty_pct)
-                        / 100.0)
-                        .clamp(-10.0, 20.0);
-                    mode = WorkoutStepMode::Slope;
-                    target_watts = None;
-                    target_grade = Some((scaled * 10.0).round() / 10.0);
-                    target_res = None;
+                if let Err(err) = self.transport.start_or_resume().await {
+                    tracing::warn!(error = %err, "Failed to send FTMS Start/Resume on ContinueOnRoute");
                 }
+                let (mode, target_watts, target_grade, target_res) =
+                    self.effective_desired_target();
                 self.apply_trainer_command(mode, target_watts, target_grade, target_res)
                     .await;
+                self.persist_recovery_state();
                 events.push(self.session_state_event());
                 events.push(self.snapshot_telemetry_event().await);
             }
             BridgeCommand::SkipStep => {
-                if self.step_index + 1 < self.steps.len() {
+                if matches!(
+                    self.state,
+                    WorkoutExecutionState::Running
+                        | WorkoutExecutionState::Paused
+                        | WorkoutExecutionState::AutoPaused
+                ) && self.step_index + 1 < self.steps.len()
+                {
                     let next_index = self.step_index + 1;
                     self.move_to_step(next_index);
+                    self.persist_recovery_state();
                     events.push(self.snapshot_telemetry_event().await);
                 }
             }
             BridgeCommand::PrevStep => {
-                if self
-                    .current_step()
-                    .is_some_and(|step| step.duration_s == OPEN_ENDED_STEP_DURATION_S)
-                {
-                    events.push(self.snapshot_telemetry_event().await);
-                } else {
-                    if self.step_elapsed_s <= 5 && self.step_index > 0 {
-                        self.move_to_step(self.step_index - 1);
+                if matches!(
+                    self.state,
+                    WorkoutExecutionState::Running
+                        | WorkoutExecutionState::Paused
+                        | WorkoutExecutionState::AutoPaused
+                ) {
+                    if self
+                        .current_step()
+                        .is_some_and(|step| step.duration_s == OPEN_ENDED_STEP_DURATION_S)
+                    {
+                        events.push(self.snapshot_telemetry_event().await);
                     } else {
-                        self.move_to_step(self.step_index);
+                        if self.step_elapsed_s <= 5 && self.step_index > 0 {
+                            self.move_to_step(self.step_index - 1);
+                        } else {
+                            self.move_to_step(self.step_index);
+                        }
+                        self.persist_recovery_state();
+                        events.push(self.snapshot_telemetry_event().await);
                     }
-                    events.push(self.snapshot_telemetry_event().await);
                 }
             }
             BridgeCommand::ExtendStep { seconds } => {
-                if self.state == WorkoutExecutionState::Completed && seconds > 0 {
-                    if let Some(last) = self.steps.last_mut() {
-                        last.duration_s = last.duration_s.saturating_add(seconds as u32);
+                if self.state == WorkoutExecutionState::Completed {
+                    if seconds <= 0 {
+                        events.push(BridgeEvent::Error {
+                            code: "INVALID_EXTEND".to_string(),
+                            message: "Extension duration must be positive for a completed workout"
+                                .to_string(),
+                        });
+                        return events;
+                    }
+                    let last_idx = self.steps.len().saturating_sub(1);
+                    if let Some(last) = self.steps.get_mut(last_idx)
+                        && last.duration_s != OPEN_ENDED_STEP_DURATION_S
+                    {
+                        let max_dur = OPEN_ENDED_STEP_DURATION_S - 1;
+                        last.duration_s =
+                            last.duration_s.saturating_add(seconds as u32).min(max_dur);
+                        self.step_index = last_idx;
                         self.state = WorkoutExecutionState::Running;
                         self.erg_guard.reset();
+                        if let Err(err) = self.transport.start_or_resume().await {
+                            tracing::warn!(error = %err, "Failed to send FTMS Start/Resume on ExtendStep");
+                        }
+                        self.persist_recovery_state();
                         events.push(self.session_state_event());
                         events.push(self.snapshot_telemetry_event().await);
                     }
                 } else if let Some(step) = self.steps.get_mut(self.step_index)
                     && step.duration_s != OPEN_ENDED_STEP_DURATION_S
                 {
-                    let min_dur = i64::from(self.step_elapsed_s) + 5;
+                    let min_dur =
+                        i64::from(self.step_elapsed_s.saturating_add(5).min(step.duration_s));
                     let max_dur = i64::from(OPEN_ENDED_STEP_DURATION_S - 1);
                     let updated = (i64::from(step.duration_s) + i64::from(seconds))
                         .clamp(min_dur, max_dur) as u32;
@@ -1175,12 +1003,14 @@ impl WorkoutEngine {
                         later.start_offset_s = next_offset;
                         next_offset = next_offset.saturating_add(later.duration_s);
                     }
+                    self.persist_recovery_state();
                     events.push(self.session_state_event());
                     events.push(self.snapshot_telemetry_event().await);
                 }
             }
             BridgeCommand::SetErgBias { bias_pct } => {
                 self.erg_bias_pct = bias_pct.clamp(50, 150);
+                self.persist_recovery_state();
                 events.push(self.snapshot_telemetry_event().await);
             }
             BridgeCommand::SetManualTarget {
@@ -1193,12 +1023,13 @@ impl WorkoutEngine {
                 self.manual_watts_override = watts;
                 self.manual_grade_override = grade_pct;
                 self.manual_resistance_override = resistance_pct;
+                self.persist_recovery_state();
+                events.push(self.snapshot_telemetry_event().await);
             }
             BridgeCommand::ClearManualTarget => {
-                self.manual_mode_override = None;
-                self.manual_watts_override = None;
-                self.manual_grade_override = None;
-                self.manual_resistance_override = None;
+                self.clear_manual_overrides();
+                self.persist_recovery_state();
+                events.push(self.snapshot_telemetry_event().await);
             }
             BridgeCommand::SetRouteMode {
                 sim_mode,
@@ -1208,10 +1039,7 @@ impl WorkoutEngine {
                 if let Some(diff) = trainer_difficulty_pct {
                     self.route_trainer_difficulty_pct = diff.clamp(10, 100);
                 }
-                self.manual_mode_override = None;
-                self.manual_watts_override = None;
-                self.manual_grade_override = None;
-                self.manual_resistance_override = None;
+                self.clear_manual_overrides();
                 if let Some(ref mut payload) = self.loaded_route_payload {
                     payload.sim_mode = sim_mode;
                     payload.trainer_difficulty_pct = self.route_trainer_difficulty_pct;
@@ -1227,20 +1055,21 @@ impl WorkoutEngine {
                         .unwrap_or(&self.meta.name)
                         .to_owned();
                     if sim_mode {
-                        step.label = format!("SIM: {route_name}");
+                        step.label = format_prefixed_step_label("SIM: ", &route_name);
                         step.mode = WorkoutStepMode::Slope;
                         step.watts_start = None;
                         step.watts_end = None;
                         step.grade_pct = Some(0.0);
                     } else {
                         let endurance_w = ((u32::from(self.meta.ftp_watts) * 65) / 100) as u16;
-                        step.label = format!("Route: {route_name}");
+                        step.label = format_prefixed_step_label("Route: ", &route_name);
                         step.mode = WorkoutStepMode::Erg;
                         step.watts_start = Some(endurance_w);
                         step.watts_end = Some(endurance_w);
                         step.grade_pct = None;
                     }
                 }
+                self.persist_recovery_state();
                 events.push(self.session_state_event());
             }
             BridgeCommand::RequestRideSummary => {
@@ -1268,9 +1097,19 @@ impl WorkoutEngine {
                 notes,
                 upload_strava,
             } => {
-                let Some(summary) =
-                    self.build_current_ride_summary(name, rpe, feel, notes, upload_strava)
-                else {
+                let Some((summary, metrics)) = build_ride_summary_with_metrics(
+                    self.ride_uuid.as_deref(),
+                    self.started_at,
+                    self.elapsed_s,
+                    &self.meta,
+                    &self.steps,
+                    &self.samples,
+                    name,
+                    rpe,
+                    feel,
+                    notes,
+                    upload_strava,
+                ) else {
                     events.push(BridgeEvent::Error {
                         code: "NO_ACTIVE_RIDE".to_string(),
                         message: "No active ride data to save".to_string(),
@@ -1278,14 +1117,6 @@ impl WorkoutEngine {
                     return events;
                 };
                 if let Some(started) = self.started_at {
-                    let metrics = compute_ride_metrics(
-                        &self.samples,
-                        self.meta.ftp_watts,
-                        self.meta.lthr_bpm,
-                        self.meta.hrmax_bpm,
-                        self.meta.weight_kg,
-                        Some(&self.steps),
-                    );
                     let fit_bytes = encode_cycling_fit(started, &self.samples, &metrics);
                     let fit_len = fit_bytes.len();
                     let uuid = summary.ride_uuid.clone();
@@ -1322,6 +1153,7 @@ impl WorkoutEngine {
                         }
                     }
                 }
+                self.release_trainer_load().await;
                 self.reset_session();
                 self.clear_session_route();
                 self.steps.clear();
@@ -1330,9 +1162,16 @@ impl WorkoutEngine {
                 events.push(self.session_state_event());
             }
             BridgeCommand::Discard => {
-                if let Some(uuid) = &self.ride_uuid {
-                    let _ = self.store.discard_ride(uuid);
+                if let Some(uuid) = &self.ride_uuid
+                    && let Err(err) = self.store.discard_ride(uuid)
+                {
+                    events.push(BridgeEvent::Error {
+                        code: "DISCARD_FAILED".to_string(),
+                        message: err.to_string(),
+                    });
+                    return events;
                 }
+                self.release_trainer_load().await;
                 self.reset_session();
                 self.clear_session_route();
                 self.steps.clear();
@@ -1355,7 +1194,6 @@ impl WorkoutEngine {
                 }
             }
         }
-        self.persist_recovery_state();
         events
     }
 
@@ -1364,36 +1202,39 @@ impl WorkoutEngine {
         let (raw, sensors) = self.transport.read_sample().await;
         let mut route_position: Option<SyntheticRoutePosition> = None;
 
+        let prev_state = self.state;
+        let prev_step_index = self.step_index;
+
         if let Some(w) = raw.watts {
             if self.watts_window_3s.len() == 3 {
                 self.watts_window_3s.pop_front();
             }
             self.watts_window_3s.push_back(w);
-        }
-        let watts_3s = if self.watts_window_3s.is_empty() {
-            None
         } else {
-            let sum: u32 = self.watts_window_3s.iter().map(|w| u32::from(*w)).sum();
-            Some((sum as f64 / self.watts_window_3s.len() as f64).round() as u16)
-        };
-
-        let (mut mode, mut target_watts, mut target_grade, mut target_res) =
-            self.compute_desired_target();
-        let route_active = self.route_active();
-
-        if route_active && self.route_sim_mode && self.manual_mode_override.is_none() {
-            let current_grade = self
-                .synthetic_route
-                .position_at(self.synthetic_route.distance_m())
-                .grade_pct;
-            let scaled = (current_grade * f64::from(self.route_trainer_difficulty_pct) / 100.0)
-                .clamp(-10.0, 20.0);
-            let quantized = (scaled * 10.0).round() / 10.0;
-            mode = WorkoutStepMode::Slope;
-            target_watts = None;
-            target_grade = Some(quantized);
-            target_res = None;
+            self.watts_window_3s.clear();
         }
+        let watts_3s = self.compute_watts_3s();
+
+        // Invalidate cached FTMS targets on trainer disconnect, reconnect, or control write failure.
+        let current_epoch = self.transport.control_sync_epoch();
+        let trainer_connected = sensors.trainer == SensorConnectionState::Connected;
+        if !trainer_connected {
+            self.trainer_was_connected = false;
+            self.invalidate_last_sent_target();
+        } else if !self.trainer_was_connected || current_epoch != self.last_control_epoch {
+            self.trainer_was_connected = true;
+            self.last_control_epoch = current_epoch;
+            self.invalidate_last_sent_target();
+            if self.state == WorkoutExecutionState::Running
+                && let Err(err) = self.transport.start_or_resume().await
+            {
+                tracing::warn!(error = %err, "Failed to re-send FTMS Start/Resume after reconnect/sync");
+            }
+        }
+
+        let (mut mode, mut target_watts, mut target_grade, target_res) =
+            self.effective_desired_target();
+        let route_active = self.route_active();
 
         if matches!(
             self.state,
@@ -1430,11 +1271,18 @@ impl WorkoutEngine {
                     raw.cadence_rpm,
                     raw.watts,
                 );
-                self.state = WorkoutExecutionState::Running;
+                if self.state == WorkoutExecutionState::AutoPaused {
+                    self.state = WorkoutExecutionState::Paused;
+                }
             }
 
-            self.apply_trainer_command(mode, target_watts, target_grade, target_res)
-                .await;
+            if matches!(
+                self.state,
+                WorkoutExecutionState::Running | WorkoutExecutionState::AutoPaused
+            ) {
+                self.apply_trainer_command(mode, target_watts, target_grade, target_res)
+                    .await;
+            }
 
             if self.state == WorkoutExecutionState::Running {
                 let sample = if route_active {
@@ -1503,12 +1351,13 @@ impl WorkoutEngine {
                     if !open_ended_route && self.step_index + 1 < self.steps.len() {
                         self.step_index += 1;
                         self.step_elapsed_s = 0;
-                        self.manual_mode_override = None;
+                        self.clear_manual_overrides();
                     } else if !open_ended_route {
                         self.state = WorkoutExecutionState::Completed;
                         let cooldown_w = ((u32::from(self.meta.ftp_watts) * 45) / 100) as u16;
                         mode = WorkoutStepMode::Erg;
                         target_watts = Some(cooldown_w.min(120));
+                        target_grade = None;
                         self.apply_trainer_command(mode, target_watts, None, None)
                             .await;
                     }
@@ -1516,15 +1365,14 @@ impl WorkoutEngine {
             }
         }
 
-        let cur_step = self.steps.get(self.step_index);
-        let step_remaining = cur_step.map_or(0, |s| {
-            if s.duration_s == OPEN_ENDED_STEP_DURATION_S {
-                0
-            } else {
-                s.duration_s.saturating_sub(self.step_elapsed_s)
-            }
-        });
-        let pending_uploads = self.store.pending_upload_count().unwrap_or(0);
+        let state_changed = self.state != prev_state;
+        let step_changed = self.step_index != prev_step_index;
+        if state_changed
+            || step_changed
+            || (self.state == WorkoutExecutionState::Running && self.elapsed_s.is_multiple_of(10))
+        {
+            self.persist_recovery_state();
+        }
 
         let telemetry_route = if route_active {
             route_position.or(self.last_route_position)
@@ -1532,84 +1380,16 @@ impl WorkoutEngine {
             None
         };
 
-        self.persist_recovery_state();
-
-        BridgeEvent::Telemetry {
-            ts_ms: Utc::now().timestamp_millis(),
-            ride_uuid: self.ride_uuid.clone(),
-            workout_name: if self.state == WorkoutExecutionState::Idle {
-                None
-            } else {
-                Some(self.meta.name.clone())
-            },
-            state: self.state,
-            elapsed_s: self.elapsed_s,
-            step_index: self.step_index,
-            total_steps: self.steps.len(),
-            step_label: cur_step.map(|s| s.label.clone()),
-            step_elapsed_s: self.step_elapsed_s,
-            step_remaining_s: step_remaining,
+        self.build_telemetry_event(
+            raw,
+            sensors,
+            watts_3s,
             mode,
             target_watts,
-            target_grade_pct: target_grade,
-            erg_bias_pct: self.erg_bias_pct,
-            target_cadence_rpm: cur_step.and_then(|s| s.cadence_rpm),
-            watts: raw.watts,
-            watts_3s,
-            cadence_rpm: raw.cadence_rpm,
-            hr_bpm: raw.hr_bpm,
-            speed_kph: telemetry_route.map_or(raw.speed_kph, |position| Some(position.speed_kph)),
-            synthetic_route: telemetry_route.is_some(),
-            lat_deg: telemetry_route.map(|position| position.lat_deg),
-            lon_deg: telemetry_route.map(|position| position.lon_deg),
-            elevation_m: telemetry_route.map(|position| position.elevation_m),
-            distance_m: telemetry_route.map(|position| position.distance_m),
-            grade_pct: telemetry_route.map(|position| position.grade_pct),
-            text_cue: cur_step.and_then(|s| s.text_cue.clone()),
-            sensors,
-            pending_uploads,
-        }
+            target_grade,
+            telemetry_route,
+        )
     }
-}
-
-fn compute_sample_distance_and_elevation(
-    samples: &[TelemetrySample],
-) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let mut cumulative_distance_m = 0.0_f64;
-    let mut synthetic_distance_m: Option<f64> = None;
-    let mut prev_elevation_m: Option<f64> = None;
-    let mut total_ascent_m = 0.0_f64;
-    let mut total_descent_m = 0.0_f64;
-    let mut saw_elevation = false;
-
-    for sample in samples {
-        if sample.synthetic_route {
-            if let Some(d) = sample.distance_m.filter(|d| d.is_finite() && *d >= 0.0) {
-                synthetic_distance_m = Some(d);
-            }
-        } else if let Some(speed_kph) = sample.speed_kph.filter(|k| k.is_finite() && *k > 0.0) {
-            cumulative_distance_m += speed_kph / 3.6;
-        }
-        if let Some(elev) = sample.elevation_m.filter(|e| e.is_finite()) {
-            saw_elevation = true;
-            if let Some(prev) = prev_elevation_m {
-                let delta = elev - prev;
-                if delta > 0.0 {
-                    total_ascent_m += delta;
-                } else if delta < 0.0 {
-                    total_descent_m += -delta;
-                }
-            }
-            prev_elevation_m = Some(elev);
-        }
-    }
-
-    let distance_m = synthetic_distance_m
-        .or_else(|| (cumulative_distance_m > 0.0).then_some(cumulative_distance_m))
-        .map(|d| (d * 10.0).round() / 10.0);
-    let gain_m = saw_elevation.then(|| (total_ascent_m * 10.0).round() / 10.0);
-    let loss_m = saw_elevation.then(|| (total_descent_m * 10.0).round() / 10.0);
-    (distance_m, gain_m, loss_m)
 }
 
 #[cfg(test)]
@@ -2569,6 +2349,371 @@ mod tests {
         )));
         assert_eq!(engine.state(), WorkoutExecutionState::Running);
         assert_eq!(engine.samples.len(), 3);
+        Ok(())
+    }
+
+    struct RecordingTransport {
+        connected: std::sync::atomic::AtomicBool,
+        control_epoch: std::sync::atomic::AtomicU64,
+        start_or_resume_calls: std::sync::atomic::AtomicUsize,
+        erg_targets: tokio::sync::Mutex<Vec<u16>>,
+        watts: tokio::sync::Mutex<Option<u16>>,
+    }
+
+    impl RecordingTransport {
+        fn new() -> Self {
+            Self {
+                connected: std::sync::atomic::AtomicBool::new(true),
+                control_epoch: std::sync::atomic::AtomicU64::new(0),
+                start_or_resume_calls: std::sync::atomic::AtomicUsize::new(0),
+                erg_targets: tokio::sync::Mutex::new(Vec::new()),
+                watts: tokio::sync::Mutex::new(Some(200)),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TrainerTransport for RecordingTransport {
+        fn transport_name(&self) -> &'static str {
+            "recording"
+        }
+
+        async fn read_sample(&self) -> (RawSensorSample, SensorStatus) {
+            let watts = *self.watts.lock().await;
+            let connected = self.connected.load(std::sync::atomic::Ordering::Acquire);
+            (
+                RawSensorSample {
+                    watts,
+                    hr_bpm: Some(140),
+                    cadence_rpm: Some(90),
+                    speed_kph: Some(32.0),
+                },
+                SensorStatus {
+                    trainer: if connected {
+                        SensorConnectionState::Connected
+                    } else {
+                        SensorConnectionState::Disconnected
+                    },
+                    hr: SensorConnectionState::Connected,
+                    transport: "recording".to_string(),
+                    hrv: Default::default(),
+                    live_stream: Default::default(),
+                },
+            )
+        }
+
+        async fn start_or_resume(&self) -> Result<(), String> {
+            self.start_or_resume_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn control_sync_epoch(&self) -> u64 {
+            self.control_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        async fn set_erg_watts(&self, watts: u16) -> anyhow::Result<()> {
+            self.erg_targets.lock().await.push(watts);
+            Ok(())
+        }
+
+        async fn set_slope_grade(&self, _grade_pct: f64) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn set_resistance_pct(&self, _pct: f64) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        async fn scan_sensors(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn ftms_resyncs_on_control_epoch_and_reconnect_without_unsolicited_start()
+    -> anyhow::Result<()> {
+        let transport = Arc::new(RecordingTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport.clone(), store, notify);
+
+        // Armed/Idle reconnect must NOT send unsolicited Start/Resume
+        transport
+            .connected
+            .store(false, std::sync::atomic::Ordering::Release);
+        engine.tick_one_second().await;
+        transport
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        transport
+            .control_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        engine.tick_one_second().await;
+        assert_eq!(
+            transport
+                .start_or_resume_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+
+        // Start sends Start/Resume once and dispatches initial ERG target
+        engine
+            .handle_command(BridgeCommand::LoadWorkout {
+                workout_id: None,
+                planned_session_id: None,
+                name: "Sync Test".to_string(),
+                ftp_watts: 250,
+                lthr_bpm: None,
+                hrmax_bpm: None,
+                weight_kg: None,
+                steps: vec![FlattenedStep {
+                    step_index: 0,
+                    label: "Steady".to_string(),
+                    start_offset_s: 0,
+                    duration_s: 60,
+                    mode: WorkoutStepMode::Erg,
+                    watts_start: Some(220),
+                    watts_end: Some(220),
+                    grade_pct: None,
+                    resistance_pct: None,
+                    cadence_rpm: None,
+                    text_cue: None,
+                    is_work_interval: true,
+                }],
+                route: None,
+            })
+            .await;
+        engine.handle_command(BridgeCommand::Start).await;
+        assert_eq!(
+            transport
+                .start_or_resume_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        engine.tick_one_second().await;
+        assert_eq!(*transport.erg_targets.lock().await, vec![220]);
+
+        // Second tick with same target does not re-send
+        engine.tick_one_second().await;
+        assert_eq!(*transport.erg_targets.lock().await, vec![220]);
+
+        // Simulated FTMS write failure bumps control_epoch -> re-syncs Start/Resume and re-sends 220W
+        transport
+            .control_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        engine.tick_one_second().await;
+        assert_eq!(
+            transport
+                .start_or_resume_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(*transport.erg_targets.lock().await, vec![220, 220]);
+
+        // Simulated disconnect + reconnect re-syncs Start/Resume and target once connected
+        transport
+            .connected
+            .store(false, std::sync::atomic::Ordering::Release);
+        engine.tick_one_second().await;
+        transport
+            .connected
+            .store(true, std::sync::atomic::Ordering::Release);
+        transport
+            .control_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        engine.tick_one_second().await;
+        assert_eq!(
+            transport
+                .start_or_resume_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            3
+        );
+        assert_eq!(
+            transport.erg_targets.lock().await.last().copied(),
+            Some(220)
+        );
+
+        // Discard releases trainer load (<= 100W) before returning to Idle
+        engine.handle_command(BridgeCommand::Discard).await;
+        assert!(
+            transport
+                .erg_targets
+                .lock()
+                .await
+                .last()
+                .is_some_and(|&w| w <= 100)
+        );
+        assert_eq!(engine.state(), WorkoutExecutionState::Idle);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_lap_looping_route_crash_recovery_preserves_distance_and_position()
+    -> anyhow::Result<()> {
+        let transport = Arc::new(MockTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport, store, notify).with_synthetic_route(true);
+
+        let default_lap_m = SyntheticRoute::default().total_distance_m();
+        let multi_lap_distance = default_lap_m * 3.0 + 420.0;
+        let samples = vec![TelemetrySample {
+            t_s: 600,
+            watts: Some(210),
+            hr_bpm: Some(150),
+            cadence_rpm: Some(90),
+            speed_kph: Some(33.0),
+            target_watts: Some(210),
+            step_index: Some(0),
+            erg_bias_pct: Some(100),
+            synthetic_route: true,
+            lat_deg: Some(0.012),
+            lon_deg: Some(0.01),
+            elevation_m: Some(110.0),
+            distance_m: Some(multi_lap_distance),
+            grade_pct: Some(2.0),
+        }];
+
+        engine.recover_active_ride(
+            "uuid-multi-lap",
+            "Multi Lap",
+            "2026-11-27T12:00:00Z",
+            None,
+            samples,
+        );
+        assert!((engine.synthetic_route.distance_m() - multi_lap_distance).abs() < 1e-6);
+        assert!(engine.last_route_position.is_some());
+        let pos = engine
+            .last_route_position
+            .ok_or_else(|| anyhow::anyhow!("expected recovered last_route_position"))?;
+        assert!((pos.distance_m - multi_lap_distance).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn extend_prev_continue_on_route_and_stale_watts_3s_edge_cases() -> anyhow::Result<()> {
+        let transport = Arc::new(RecordingTransport::new());
+        let store = SqliteStore::open_in_memory()?;
+        let notify = Arc::new(Notify::new());
+        let mut engine = WorkoutEngine::new(transport.clone(), store.clone(), notify);
+
+        // SkipStep/PrevStep while Armed/Idle are ignored
+        let route = paincave_core::routes::mont_royal_circuit_preset();
+        let long_route_name = "R".repeat(200);
+        let payload = RoutePayload {
+            name: long_route_name,
+            points: route.points,
+            loop_route: true,
+            sim_mode: false,
+            trainer_difficulty_pct: 100,
+        };
+        engine
+            .handle_command(BridgeCommand::LoadWorkout {
+                workout_id: None,
+                planned_session_id: None,
+                name: "Edge Cases".to_string(),
+                ftp_watts: 250,
+                lthr_bpm: None,
+                hrmax_bpm: None,
+                weight_kg: None,
+                steps: vec![
+                    FlattenedStep {
+                        step_index: 0,
+                        label: "Short".to_string(),
+                        start_offset_s: 0,
+                        duration_s: 8,
+                        mode: WorkoutStepMode::Erg,
+                        watts_start: Some(200),
+                        watts_end: Some(200),
+                        grade_pct: None,
+                        resistance_pct: None,
+                        cadence_rpm: None,
+                        text_cue: None,
+                        is_work_interval: false,
+                    },
+                    FlattenedStep {
+                        step_index: 1,
+                        label: "Finish".to_string(),
+                        start_offset_s: 8,
+                        duration_s: 2,
+                        mode: WorkoutStepMode::Erg,
+                        watts_start: Some(200),
+                        watts_end: Some(200),
+                        grade_pct: None,
+                        resistance_pct: None,
+                        cadence_rpm: None,
+                        text_cue: None,
+                        is_work_interval: false,
+                    },
+                ],
+                route: Some(payload),
+            })
+            .await;
+
+        assert!(
+            engine
+                .handle_command(BridgeCommand::SkipStep)
+                .await
+                .is_empty()
+        );
+        assert_eq!(engine.step_index, 0);
+
+        engine.handle_command(BridgeCommand::Start).await;
+        // Run 6s of an 8s step, then shorten by -10s: must clamp to step.duration_s (8s), NOT lengthen to 6+5=11s!
+        for _ in 0..6 {
+            engine.tick_one_second().await;
+        }
+        engine
+            .handle_command(BridgeCommand::ExtendStep { seconds: -10 })
+            .await;
+        assert_eq!(engine.steps[0].duration_s, 8);
+
+        // When raw.watts becomes None, watts_3s clears instead of staying stale
+        *transport.watts.lock().await = None;
+        let ev = engine.tick_one_second().await;
+        if let BridgeEvent::Telemetry { watts_3s, .. } = ev {
+            assert_eq!(watts_3s, None);
+        } else {
+            anyhow::bail!("expected telemetry");
+        }
+        *transport.watts.lock().await = Some(200);
+
+        // Complete the workout
+        for _ in 0..3 {
+            engine.tick_one_second().await;
+        }
+        assert_eq!(engine.state(), WorkoutExecutionState::Completed);
+
+        // ExtendStep with seconds <= 0 when Completed is rejected
+        let bad_ext = engine
+            .handle_command(BridgeCommand::ExtendStep { seconds: -15 })
+            .await;
+        assert!(matches!(
+            &bad_ext[0],
+            BridgeEvent::Error { code, .. } if code == "INVALID_EXTEND"
+        ));
+        assert_eq!(engine.state(), WorkoutExecutionState::Completed);
+
+        // ContinueOnRoute truncates prefixed label to <= 160 chars
+        engine.handle_command(BridgeCommand::ContinueOnRoute).await;
+        assert_eq!(engine.state(), WorkoutExecutionState::Running);
+        let appended_label = engine
+            .steps
+            .last()
+            .map(|s| s.label.clone())
+            .unwrap_or_default();
+        assert!(appended_label.chars().count() <= 160);
+
+        // Discard error preserves in-memory state
+        store.drop_active_rides_for_test()?;
+        let discard_ev = engine.handle_command(BridgeCommand::Discard).await;
+        assert!(matches!(
+            &discard_ev[0],
+            BridgeEvent::Error { code, .. } if code == "DISCARD_FAILED"
+        ));
+        assert_eq!(engine.state(), WorkoutExecutionState::Running);
         Ok(())
     }
 }

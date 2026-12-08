@@ -33,6 +33,14 @@ impl ErgGuard {
         *self = Self::default();
     }
 
+    pub fn begin_recovery_ramp(&mut self, desired_watts: u16) {
+        self.auto_paused = false;
+        self.zero_cadence_streak = 0;
+        self.resume_cadence_streak = 0;
+        self.recovery_watts_at_resume = Self::recovery_target(desired_watts);
+        self.ramp_step = 1;
+    }
+
     pub fn recovery_target(desired_watts: u16) -> u16 {
         let forty_five_pct = ((u32::from(desired_watts) * 45) / 100) as u16;
         forty_five_pct.min(100).max(50.min(desired_watts))
@@ -67,12 +75,17 @@ impl ErgGuard {
         }
 
         let recovery = Self::recovery_target(desired_watts);
-        let (is_stopped, is_resuming) = match cadence_rpm {
-            Some(c) => (c == 0, c >= 40),
+        let active_power_override = watts.is_some_and(|w| w >= 30);
+        let (is_stopped, is_resuming, cadence_faltering) = match cadence_rpm {
+            Some(c) => (
+                c == 0 && !active_power_override,
+                c >= 40 || active_power_override,
+                c > 0 && c < 40,
+            ),
             None => {
                 // Trainers without crank-cadence sensors still report power when pedaling.
                 let active_power = watts.is_some_and(|w| w >= 20);
-                (!active_power, active_power)
+                (!active_power, active_power, false)
             }
         };
 
@@ -113,6 +126,11 @@ impl ErgGuard {
         }
 
         if self.ramp_step > 0 {
+            if cadence_faltering {
+                return ErgGuardOutcome::Normal {
+                    effective_watts: self.compute_ramped_watts(desired_watts),
+                };
+            }
             self.ramp_step += 1;
             if self.ramp_step > 3 {
                 self.ramp_step = 0;
@@ -222,5 +240,45 @@ mod tests {
         let resumed = guard.update_with_power(WorkoutStepMode::Erg, 23, 250, None, Some(150));
         assert!(matches!(resumed, ErgGuardOutcome::ResumedWithRamp { .. }));
         assert!(!guard.is_auto_paused());
+    }
+
+    #[test]
+    fn erg_guard_treats_power_gte_30w_as_pedaling_and_holds_ramp_when_cadence_falters() {
+        let mut guard = ErgGuard::new();
+        // Cadence reports Some(0) but rider produces 120W -> must NOT auto-pause
+        for sec in 10..15 {
+            assert_eq!(
+                guard.update_with_power(WorkoutStepMode::Erg, sec, 260, Some(0), Some(120)),
+                ErgGuardOutcome::Normal {
+                    effective_watts: 260
+                }
+            );
+            assert!(!guard.is_auto_paused());
+        }
+
+        // Manual resume starts a gentle recovery ramp; faltering cadence (<40 RPM) holds ramp
+        guard.begin_recovery_ramp(300);
+        let held = guard.update_with_power(WorkoutStepMode::Erg, 20, 300, Some(30), Some(120));
+        assert_eq!(
+            held,
+            ErgGuardOutcome::Normal {
+                effective_watts: 166
+            }
+        );
+        // Once cadence recovers >= 40 RPM, ramp advances cleanly
+        let step2 = guard.update_with_power(WorkoutStepMode::Erg, 21, 300, Some(80), Some(200));
+        assert_eq!(
+            step2,
+            ErgGuardOutcome::Normal {
+                effective_watts: 233
+            }
+        );
+        let step3 = guard.update_with_power(WorkoutStepMode::Erg, 22, 300, Some(85), Some(250));
+        assert_eq!(
+            step3,
+            ErgGuardOutcome::Normal {
+                effective_watts: 300
+            }
+        );
     }
 }
