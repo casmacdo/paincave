@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "adjacent_key_endurance_session": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "title": "StrengthGuardrailContext",
+  "type": "object"
+}

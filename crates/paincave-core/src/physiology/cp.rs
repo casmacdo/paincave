@@ -6,6 +6,7 @@ use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::MmpPoint;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct CriticalPowerEstimate {
     pub cp_watts: u16,
     pub w_prime_j: u32,

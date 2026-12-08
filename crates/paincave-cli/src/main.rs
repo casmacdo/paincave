@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 
+mod export_contracts;
 mod import_archive;
 mod sim_e2e;
 mod tasks;
@@ -21,6 +22,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Export TypeScript contracts and JSON Schemas from paincave-core.
+    ExportContracts,
     /// Run public-repo secret/PII hygiene, DAG, SQLite migration, clippy, and test verification.
     Verify {
         #[arg(long)]
@@ -99,6 +102,7 @@ pub fn repo_root() -> anyhow::Result<PathBuf> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     let result: Result<i32, anyhow::Error> = match cli.command {
+        Commands::ExportContracts => export_contracts::run(),
         Commands::Verify { strict } => verify::run(strict).map(|()| 0),
         Commands::NextTask {
             validate,

@@ -9,6 +9,7 @@ use crate::protocol::{
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RideMetricsResult {
     pub duration_s: u32,
     pub elapsed_s: u32,

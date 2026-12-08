@@ -36,6 +36,7 @@ static RE_GPX_ELE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct AnalyzedRoute {
     pub name: String,
     pub points: Vec<RoutePoint>,
@@ -48,6 +49,7 @@ pub struct AnalyzedRoute {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct BuiltInRoutePreset {
     pub id: String,
     pub description: String,

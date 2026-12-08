@@ -9,6 +9,7 @@ use crate::physiology::mmp::MMP_DURATIONS;
 pub const OPEN_ENDED_STEP_DURATION_S: u32 = u32::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkoutStepMode {
     Erg,
@@ -17,6 +18,7 @@ pub enum WorkoutStepMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SensorConnectionState {
     Disconnected,
@@ -26,6 +28,7 @@ pub enum SensorConnectionState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum HrvMeasurementPhase {
     #[default]
@@ -37,6 +40,7 @@ pub enum HrvMeasurementPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct HrvMeasurementStatus {
     #[serde(default)]
     pub phase: HrvMeasurementPhase,
@@ -63,6 +67,7 @@ pub struct HrvMeasurementStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LiveStreamKind {
     HeartRate,
@@ -72,6 +77,7 @@ pub enum LiveStreamKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct PolarAccelerometerSample {
     #[serde(default)]
     pub x_mg: i16,
@@ -82,6 +88,7 @@ pub struct PolarAccelerometerSample {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct LiveStreamStatus {
     #[serde(default)]
     pub hr_running: bool,
@@ -104,6 +111,7 @@ pub struct LiveStreamStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkoutExecutionState {
     Idle,
@@ -115,6 +123,7 @@ pub enum WorkoutExecutionState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum UploadStatus {
     Queued,
@@ -123,6 +132,7 @@ pub enum UploadStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum IntervalStatus {
     Completed,
@@ -131,6 +141,7 @@ pub enum IntervalStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RoutePoint {
     pub lat_deg: f64,
     pub lon_deg: f64,
@@ -171,6 +182,7 @@ fn default_trainer_difficulty_pct() -> u8 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RoutePayload {
     pub name: String,
     pub points: Vec<RoutePoint>,
@@ -201,6 +213,7 @@ impl RoutePayload {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct FlattenedStep {
     pub step_index: usize,
     pub label: String,
@@ -259,6 +272,7 @@ impl FlattenedStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BridgeCommand {
     ScanSensors,
@@ -546,6 +560,7 @@ fn validate_athlete_load_params(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct SensorStatus {
     pub trainer: SensorConnectionState,
     pub hr: SensorConnectionState,
@@ -557,6 +572,7 @@ pub struct SensorStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct LiveHistoryPoint {
     pub t_s: u32,
     pub watts: Option<u16>,
@@ -565,6 +581,7 @@ pub struct LiveHistoryPoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub enum BridgeEvent {
@@ -639,6 +656,7 @@ pub enum BridgeEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct TelemetrySample {
     pub t_s: u32,
     pub watts: Option<u16>,
@@ -667,6 +685,7 @@ pub struct TelemetrySample {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct AthleteThresholds {
     pub ftp_watts: u16,
     #[serde(default)]
@@ -678,6 +697,7 @@ pub struct AthleteThresholds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(default)]
 pub struct PowerZoneSeconds {
     pub z1: u32,
@@ -690,6 +710,7 @@ pub struct PowerZoneSeconds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(default)]
 pub struct HrZoneSeconds {
     pub z1: u32,
@@ -700,6 +721,7 @@ pub struct HrZoneSeconds {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(default)]
 pub struct QualityFlags {
     pub power_dropouts_s: u32,
@@ -708,6 +730,7 @@ pub struct QualityFlags {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct IntervalExecution {
     pub step_index: usize,
     pub label: String,
@@ -727,6 +750,7 @@ pub struct IntervalExecution {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct MmpPoint {
     pub duration_s: u32,
     pub watts: u16,
@@ -734,6 +758,7 @@ pub struct MmpPoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RideUploadSummary {
     pub ride_uuid: String,
     pub name: String,

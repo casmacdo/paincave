@@ -1,0 +1,253 @@
+{
+  "$defs": {
+    "RepeatLiteral": {
+      "enum": [
+        "repeat"
+      ],
+      "type": "string"
+    },
+    "RunAtomicStep": {
+      "additionalProperties": false,
+      "properties": {
+        "distance_m": {
+          "format": "uint32",
+          "maximum": 100000,
+          "minimum": 50,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "duration_s": {
+          "format": "uint32",
+          "maximum": 21600,
+          "minimum": 10,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "hr_range_bpm": {
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "hr_zone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunHrZone"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open_target": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "pace_range_s_per_km": {
+          "items": {
+            "format": "double",
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "pace_zone": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunPaceZone"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rpe": {
+          "format": "double",
+          "maximum": 10.0,
+          "minimum": 1.0,
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "text_cue": {
+          "maxLength": 200,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "type": {
+          "$ref": "#/$defs/RunAtomicStepType"
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "RunAtomicStepType": {
+      "enum": [
+        "warmup",
+        "steady",
+        "interval",
+        "recovery",
+        "cooldown"
+      ],
+      "type": "string"
+    },
+    "RunHrZone": {
+      "enum": [
+        "Z1",
+        "Z2",
+        "Z3",
+        "Z4",
+        "Z5"
+      ],
+      "type": "string"
+    },
+    "RunPaceZone": {
+      "enum": [
+        "recovery",
+        "easy",
+        "marathon",
+        "threshold",
+        "interval",
+        "repetition"
+      ],
+      "type": "string"
+    },
+    "RunRepeatStep": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "format": "uint16",
+          "maximum": 50,
+          "minimum": 2,
+          "type": "integer"
+        },
+        "label": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/RunAtomicStep"
+          },
+          "maxItems": 12,
+          "minItems": 1,
+          "type": "array"
+        },
+        "type": {
+          "$ref": "#/$defs/RepeatLiteral"
+        }
+      },
+      "required": [
+        "type",
+        "count",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "RunWorkoutCategory": {
+      "enum": [
+        "recovery",
+        "easy",
+        "long_run",
+        "tempo",
+        "threshold",
+        "intervals",
+        "hills",
+        "strides",
+        "race",
+        "custom"
+      ],
+      "type": "string"
+    },
+    "RunWorkoutStep": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RunRepeatStep"
+        },
+        {
+          "$ref": "#/$defs/RunAtomicStep"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "category": {
+      "$ref": "#/$defs/RunWorkoutCategory",
+      "default": "custom"
+    },
+    "description": {
+      "default": "",
+      "maxLength": 1000,
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 120,
+      "minLength": 1,
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "maximum": 1,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "sport": {
+      "pattern": "^running$",
+      "type": "string"
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/RunWorkoutStep"
+      },
+      "maxItems": 100,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "sport",
+    "name",
+    "steps"
+  ],
+  "title": "RunWorkoutSpec",
+  "type": "object"
+}

@@ -5,6 +5,7 @@ use crate::physiology::{js_round, to_fixed_dp};
 use crate::protocol::{HrZoneSeconds, TelemetrySample};
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RunningThresholds {
     pub threshold_pace_s_per_km: Option<f64>,
     pub lthr_bpm: Option<u16>,
@@ -13,6 +14,7 @@ pub struct RunningThresholds {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RunningLapSummary {
     pub lap_index: usize,
     pub duration_s: u32,
@@ -28,6 +30,7 @@ pub struct RunningLapSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RunningBestEffort {
     pub distance_m: u32,
     pub duration_s: u32,
@@ -35,6 +38,7 @@ pub struct RunningBestEffort {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunningTssMethod {
     Rtss,
@@ -43,6 +47,7 @@ pub enum RunningTssMethod {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RunningMetricsResult {
     pub duration_s: u32,
     pub elapsed_s: u32,

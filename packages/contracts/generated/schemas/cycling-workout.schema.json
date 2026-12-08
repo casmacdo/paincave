@@ -1,0 +1,370 @@
+{
+  "$defs": {
+    "AtomicStep": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cadence_rpm": {
+              "format": "uint16",
+              "maximum": 140,
+              "minimum": 40,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "duration_s": {
+              "format": "uint32",
+              "maximum": 14400,
+              "minimum": 5,
+              "type": "integer"
+            },
+            "label": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target_ftp": {
+              "format": "double",
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "target_watts": {
+              "format": "uint16",
+              "maximum": 2500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "text_cue": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "steady",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "duration_s"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cadence_rpm": {
+              "format": "uint16",
+              "maximum": 140,
+              "minimum": 40,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "duration_s": {
+              "format": "uint32",
+              "maximum": 7200,
+              "minimum": 10,
+              "type": "integer"
+            },
+            "end_ftp": {
+              "format": "double",
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "end_watts": {
+              "format": "uint16",
+              "maximum": 2500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "label": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "start_ftp": {
+              "format": "double",
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "start_watts": {
+              "format": "uint16",
+              "maximum": 2500,
+              "minimum": 1,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "text_cue": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "ramp",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "duration_s"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cadence_rpm": {
+              "format": "uint16",
+              "maximum": 140,
+              "minimum": 40,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "duration_s": {
+              "format": "uint32",
+              "maximum": 14400,
+              "minimum": 5,
+              "type": "integer"
+            },
+            "grade_pct": {
+              "format": "double",
+              "maximum": 20.0,
+              "minimum": -10.0,
+              "type": "number"
+            },
+            "label": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text_cue": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "slope",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "duration_s",
+            "grade_pct"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cadence_rpm": {
+              "format": "uint16",
+              "maximum": 140,
+              "minimum": 40,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "duration_s": {
+              "format": "uint32",
+              "maximum": 14400,
+              "minimum": 5,
+              "type": "integer"
+            },
+            "label": {
+              "maxLength": 80,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "resistance_pct": {
+              "format": "double",
+              "maximum": 100.0,
+              "minimum": 0.0,
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "text_cue": {
+              "maxLength": 200,
+              "minLength": 1,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "const": "free_ride",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "duration_s"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "RepeatLiteral": {
+      "enum": [
+        "repeat"
+      ],
+      "type": "string"
+    },
+    "RepeatTagStep": {
+      "additionalProperties": false,
+      "properties": {
+        "count": {
+          "format": "uint16",
+          "maximum": 50,
+          "minimum": 2,
+          "type": "integer"
+        },
+        "label": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/AtomicStep"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        },
+        "type": {
+          "$ref": "#/$defs/RepeatLiteral"
+        }
+      },
+      "required": [
+        "type",
+        "count",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "WorkoutCategory": {
+      "enum": [
+        "recovery",
+        "endurance",
+        "tempo",
+        "sweet_spot",
+        "threshold",
+        "vo2max",
+        "anaerobic",
+        "sprint",
+        "test",
+        "custom"
+      ],
+      "type": "string"
+    },
+    "WorkoutStep": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RepeatTagStep"
+        },
+        {
+          "$ref": "#/$defs/AtomicStep"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "category": {
+      "$ref": "#/$defs/WorkoutCategory",
+      "default": "custom"
+    },
+    "description": {
+      "default": "",
+      "maxLength": 1000,
+      "type": "string"
+    },
+    "name": {
+      "maxLength": 120,
+      "minLength": 1,
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "maximum": 1,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "sport": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "steps": {
+      "items": {
+        "$ref": "#/$defs/WorkoutStep"
+      },
+      "maxItems": 100,
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema_version",
+    "name",
+    "steps"
+  ],
+  "title": "WorkoutSpec",
+  "type": "object"
+}

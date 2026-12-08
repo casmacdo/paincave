@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "adjacent_key_endurance_session": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "adjacent_quality_run": {
+      "type": "boolean"
+    },
+    "ftp_watts": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hrmax_bpm": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "lthr_bpm": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "planned_week_km_before_this": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "recent_weekly_km": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "threshold_pace_s_per_km": {
+      "format": "double",
+      "type": [
+        "number",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "ftp_watts",
+    "adjacent_quality_run"
+  ],
+  "title": "MultiSportGuardrailContext",
+  "type": "object"
+}

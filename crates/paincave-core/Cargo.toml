@@ -9,6 +9,10 @@ description = "Pure-Rust, WASM-compatible domain core for PainCave (physiology, 
 [lints]
 workspace = true
 
+[features]
+default = ["codegen"]
+codegen = ["dep:schemars", "dep:ts-rs"]
+
 [dependencies]
 aes-gcm = "0.10"
 base64 = "0.22"
@@ -19,9 +23,11 @@ hmac = "0.12"
 regex = { version = "1.11", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+schemars = { version = "1.2.3", optional = true }
 sha2 = "0.10"
 subtle = "2.6"
 thiserror = "2.0"
+ts-rs = { version = "12.0.1", optional = true }
 uuid = { version = "1.11", features = ["v4", "serde", "js"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

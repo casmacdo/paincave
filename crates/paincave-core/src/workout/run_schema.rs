@@ -32,6 +32,7 @@ pub const RUN_HR_ZONES: [&str; 5] = ["Z1", "Z2", "Z3", "Z4", "Z5"];
 pub const DEFAULT_THRESHOLD_PACE_S_PER_KM: f64 = 270.0;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunWorkoutCategory {
     Recovery,
@@ -65,6 +66,7 @@ impl RunWorkoutCategory {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunPaceZone {
     Recovery,
@@ -100,6 +102,7 @@ impl RunPaceZone {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub enum RunHrZone {
     Z1,
     Z2,
@@ -131,6 +134,7 @@ impl RunHrZone {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunAtomicStepType {
     Warmup,
@@ -153,13 +157,16 @@ impl RunAtomicStepType {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RunAtomicStep {
     #[serde(rename = "type")]
     pub step_type: RunAtomicStepType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 10, max = 21600)))]
     pub duration_s: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 50, max = 100000)))]
     pub distance_m: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_zone: Option<RunPaceZone>,
@@ -170,12 +177,15 @@ pub struct RunAtomicStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hr_range_bpm: Option<[u16; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1.0, max = 10.0)))]
     pub rpe: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_target: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 200)))]
     pub text_cue: Option<String>,
 }
 
@@ -247,13 +257,17 @@ impl RunAtomicStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RunRepeatStep {
     #[serde(rename = "type")]
     pub step_type: RepeatLiteral,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
+    #[cfg_attr(feature = "codegen", schemars(range(min = 2, max = 50)))]
     pub count: u16,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 12)))]
     pub steps: Vec<RunAtomicStep>,
 }
 
@@ -279,6 +293,9 @@ impl RunRepeatStep {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(feature = "codegen", ts(untagged))]
+#[cfg_attr(feature = "codegen", schemars(untagged))]
 pub enum RunWorkoutStep {
     Repeat(RunRepeatStep),
     Atomic(RunAtomicStep),
@@ -345,15 +362,21 @@ impl RunWorkoutStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RunWorkoutSpec {
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 1)))]
     pub schema_version: u32,
+    #[cfg_attr(feature = "codegen", schemars(regex(pattern = "^running$")))]
     pub sport: String,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 120)))]
     pub name: String,
     #[serde(default)]
+    #[cfg_attr(feature = "codegen", schemars(length(max = 1000)))]
     pub description: String,
     #[serde(default)]
     pub category: RunWorkoutCategory,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 100)))]
     pub steps: Vec<RunWorkoutStep>,
 }
 
@@ -388,6 +411,7 @@ impl RunWorkoutSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct FlattenedRunStep {
     pub step_index: usize,
     #[serde(rename = "type")]
@@ -404,6 +428,7 @@ pub struct FlattenedRunStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RunWorkoutLoadPrediction {
     pub duration_s: u32,
     pub distance_m: u32,

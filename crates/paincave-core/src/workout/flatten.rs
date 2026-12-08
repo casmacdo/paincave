@@ -8,6 +8,7 @@ pub const MAX_FLATTENED_STEPS: usize = 1_000;
 const MAX_WORKOUT_DURATION_S: u32 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct WorkoutLoadPrediction {
     pub duration_s: u32,
     pub np_watts: u16,

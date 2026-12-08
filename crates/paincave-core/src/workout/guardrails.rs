@@ -13,6 +13,7 @@ use crate::workout::schema::{AtomicStep, WorkoutSpec, WorkoutStep};
 use crate::workout::strength_schema::{StrengthWorkoutSpec, predict_strength_workout_load};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkoutSport {
     Cycling,
@@ -146,6 +147,9 @@ mod strict_workout_schema_tests {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(feature = "codegen", ts(untagged))]
+#[cfg_attr(feature = "codegen", schemars(untagged))]
 pub enum AnyWorkoutSpec {
     Running(RunWorkoutSpec),
     Strength(StrengthWorkoutSpec),
@@ -238,6 +242,7 @@ impl AnyWorkoutSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct GuardrailResult {
     pub valid: bool,
     pub errors: Vec<String>,
@@ -246,6 +251,7 @@ pub struct GuardrailResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RunGuardrailContext {
     pub threshold_pace_s_per_km: Option<f64>,
     pub lthr_bpm: Option<u16>,
@@ -256,6 +262,7 @@ pub struct RunGuardrailContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct RunGuardrailResult {
     pub valid: bool,
     pub errors: Vec<String>,
@@ -264,11 +271,13 @@ pub struct RunGuardrailResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct StrengthGuardrailContext {
     pub adjacent_key_endurance_session: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct StrengthGuardrailResult {
     pub valid: bool,
     pub errors: Vec<String>,
@@ -277,6 +286,7 @@ pub struct StrengthGuardrailResult {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct MultiSportGuardrailContext {
     pub ftp_watts: u16,
     pub threshold_pace_s_per_km: Option<f64>,
@@ -289,6 +299,7 @@ pub struct MultiSportGuardrailContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct PredictedMultiSportLoad {
     pub duration_s: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,6 +319,7 @@ pub struct PredictedMultiSportLoad {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct MultiSportGuardrailResult {
     pub valid: bool,
     pub sport: WorkoutSport,

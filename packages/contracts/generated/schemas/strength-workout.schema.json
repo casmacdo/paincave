@@ -1,0 +1,205 @@
+{
+  "$defs": {
+    "StrengthBlock": {
+      "additionalProperties": false,
+      "properties": {
+        "block_type": {
+          "$ref": "#/$defs/StrengthBlockType",
+          "default": "main"
+        },
+        "exercises": {
+          "items": {
+            "$ref": "#/$defs/StrengthExercise"
+          },
+          "maxItems": 20,
+          "minItems": 1,
+          "type": "array"
+        },
+        "label": {
+          "maxLength": 80,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "exercises"
+      ],
+      "type": "object"
+    },
+    "StrengthBlockType": {
+      "enum": [
+        "warmup",
+        "main",
+        "superset",
+        "circuit",
+        "accessory",
+        "mobility"
+      ],
+      "type": "string"
+    },
+    "StrengthExercise": {
+      "additionalProperties": false,
+      "properties": {
+        "load_notes": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "movement_pattern": {
+          "$ref": "#/$defs/StrengthMovementPattern",
+          "default": "full_body"
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "notes": {
+          "maxLength": 240,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reps": {
+          "$ref": "#/$defs/StrengthReps"
+        },
+        "rest_s": {
+          "default": 90,
+          "format": "uint16",
+          "maximum": 600,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sets": {
+          "format": "uint16",
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "target_rpe_or_rir": {
+          "maxLength": 40,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tempo": {
+          "maxLength": 24,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "sets",
+        "reps"
+      ],
+      "type": "object"
+    },
+    "StrengthMovementPattern": {
+      "enum": [
+        "squat",
+        "hinge",
+        "lunge",
+        "push",
+        "pull",
+        "core",
+        "plyo",
+        "carry",
+        "full_body",
+        "mobility"
+      ],
+      "type": "string"
+    },
+    "StrengthReps": {
+      "anyOf": [
+        {
+          "format": "uint16",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "maxLength": 40,
+          "minLength": 1,
+          "type": "string"
+        }
+      ]
+    },
+    "StrengthWorkoutCategory": {
+      "enum": [
+        "full_body",
+        "lower_body",
+        "upper_body",
+        "core_stability",
+        "power_plyo",
+        "mobility_prehab",
+        "custom"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "blocks": {
+      "items": {
+        "$ref": "#/$defs/StrengthBlock"
+      },
+      "maxItems": 12,
+      "minItems": 1,
+      "type": "array"
+    },
+    "category": {
+      "$ref": "#/$defs/StrengthWorkoutCategory",
+      "default": "custom"
+    },
+    "description": {
+      "default": "",
+      "maxLength": 1000,
+      "type": "string"
+    },
+    "estimated_duration_min": {
+      "format": "uint16",
+      "maximum": 180,
+      "minimum": 10,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "name": {
+      "maxLength": 120,
+      "minLength": 1,
+      "type": "string"
+    },
+    "schema_version": {
+      "format": "uint32",
+      "maximum": 1,
+      "minimum": 1,
+      "type": "integer"
+    },
+    "sport": {
+      "pattern": "^strength$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema_version",
+    "sport",
+    "name",
+    "blocks"
+  ],
+  "title": "StrengthWorkoutSpec",
+  "type": "object"
+}

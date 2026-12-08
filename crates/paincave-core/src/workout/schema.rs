@@ -15,6 +15,7 @@ pub const WORKOUT_CATEGORIES: [&str; 10] = [
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkoutCategory {
     Recovery,
@@ -64,69 +65,98 @@ impl WorkoutCategory {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SteadyStep {
+    #[cfg_attr(feature = "codegen", schemars(range(min = 5, max = 14400)))]
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 0.0, max = 5.0)))]
     pub target_ftp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 2500)))]
     pub target_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 40, max = 140)))]
     pub cadence_rpm: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 200)))]
     pub text_cue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RampStep {
+    #[cfg_attr(feature = "codegen", schemars(range(min = 10, max = 7200)))]
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 0.0, max = 5.0)))]
     pub start_ftp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 0.0, max = 5.0)))]
     pub end_ftp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 2500)))]
     pub start_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 2500)))]
     pub end_watts: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 40, max = 140)))]
     pub cadence_rpm: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 200)))]
     pub text_cue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct SlopeStep {
+    #[cfg_attr(feature = "codegen", schemars(range(min = 5, max = 14400)))]
     pub duration_s: u32,
+    #[cfg_attr(feature = "codegen", schemars(range(min = -10.0, max = 20.0)))]
     pub grade_pct: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 40, max = 140)))]
     pub cadence_rpm: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 200)))]
     pub text_cue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FreeRideStep {
+    #[cfg_attr(feature = "codegen", schemars(range(min = 5, max = 14400)))]
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 0.0, max = 100.0)))]
     pub resistance_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 40, max = 140)))]
     pub cadence_rpm: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 200)))]
     pub text_cue: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AtomicStep {
@@ -281,11 +311,15 @@ impl AtomicStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RepeatStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
+    #[cfg_attr(feature = "codegen", schemars(range(min = 2, max = 50)))]
     pub count: u16,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 20)))]
     pub steps: Vec<AtomicStep>,
 }
 
@@ -311,6 +345,9 @@ impl RepeatStep {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
+#[cfg_attr(feature = "codegen", ts(untagged))]
+#[cfg_attr(feature = "codegen", schemars(untagged))]
 pub enum WorkoutStep {
     Repeat(RepeatTagStep),
     Atomic(AtomicStep),
@@ -318,17 +355,22 @@ pub enum WorkoutStep {
 
 // Helper for unambiguous tagged repeat vs atomic deserialization
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct RepeatTagStep {
     #[serde(rename = "type")]
     pub step_type: RepeatLiteral,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: Option<String>,
+    #[cfg_attr(feature = "codegen", schemars(range(min = 2, max = 50)))]
     pub count: u16,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 20)))]
     pub steps: Vec<AtomicStep>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RepeatLiteral {
     #[default]
@@ -421,16 +463,21 @@ impl WorkoutStep {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct WorkoutSpec {
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 1)))]
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sport: Option<String>,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 120)))]
     pub name: String,
     #[serde(default)]
+    #[cfg_attr(feature = "codegen", schemars(length(max = 1000)))]
     pub description: String,
     #[serde(default)]
     pub category: WorkoutCategory,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 100)))]
     pub steps: Vec<WorkoutStep>,
 }
 

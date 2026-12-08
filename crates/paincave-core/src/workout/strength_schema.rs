@@ -39,6 +39,7 @@ pub const STRENGTH_MOVEMENT_PATTERNS: [&str; 10] = [
 ];
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StrengthWorkoutCategory {
     FullBody,
@@ -66,6 +67,7 @@ impl StrengthWorkoutCategory {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StrengthMovementPattern {
     Squat,
@@ -82,6 +84,7 @@ pub enum StrengthMovementPattern {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StrengthBlockType {
     Warmup,
@@ -107,10 +110,11 @@ impl StrengthBlockType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum StrengthReps {
-    Int(u16),
-    Text(String),
+    Int(#[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 200)))] u16),
+    Text(#[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 40)))] String),
 }
 
 impl StrengthReps {
@@ -144,22 +148,30 @@ fn default_rest_s() -> u16 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StrengthExercise {
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 120)))]
     pub name: String,
     #[serde(default)]
     pub movement_pattern: StrengthMovementPattern,
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 20)))]
     pub sets: u16,
     pub reps: StrengthReps,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 40)))]
     pub target_rpe_or_rir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 120)))]
     pub load_notes: Option<String>,
     #[serde(default = "default_rest_s")]
+    #[cfg_attr(feature = "codegen", schemars(range(max = 600)))]
     pub rest_s: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 24)))]
     pub tempo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 240)))]
     pub notes: Option<String>,
 }
 
@@ -202,11 +214,14 @@ impl StrengthExercise {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StrengthBlock {
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 80)))]
     pub label: String,
     #[serde(default)]
     pub block_type: StrengthBlockType,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 20)))]
     pub exercises: Vec<StrengthExercise>,
 }
 
@@ -227,17 +242,24 @@ impl StrengthBlock {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StrengthWorkoutSpec {
+    #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 1)))]
     pub schema_version: u32,
+    #[cfg_attr(feature = "codegen", schemars(regex(pattern = "^strength$")))]
     pub sport: String,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 120)))]
     pub name: String,
     #[serde(default)]
+    #[cfg_attr(feature = "codegen", schemars(length(max = 1000)))]
     pub description: String,
     #[serde(default)]
     pub category: StrengthWorkoutCategory,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(range(min = 10, max = 180)))]
     pub estimated_duration_min: Option<u16>,
+    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 12)))]
     pub blocks: Vec<StrengthBlock>,
 }
 
@@ -273,6 +295,7 @@ impl StrengthWorkoutSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct StrengthWorkoutLoadPrediction {
     pub duration_s: u32,
     pub np_watts: Option<u16>,

@@ -6,12 +6,14 @@ use serde::{Deserialize, Serialize};
 use crate::physiology::to_fixed_dp;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct DailyTssInput {
     pub day: String,
     pub total_tss: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "codegen", derive(ts_rs::TS, schemars::JsonSchema))]
 pub struct DailyPmcPoint {
     pub day: String,
     pub total_tss: f64,

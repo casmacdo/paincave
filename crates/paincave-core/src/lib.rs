@@ -10,6 +10,11 @@ pub mod workout;
 
 pub const PAINCAVE_SCHEMA_VERSION: u32 = 1;
 
+#[cfg(feature = "codegen")]
+pub use schemars;
+#[cfg(feature = "codegen")]
+pub use ts_rs;
+
 pub use crypto::*;
 pub use fit::*;
 pub use import::*;
