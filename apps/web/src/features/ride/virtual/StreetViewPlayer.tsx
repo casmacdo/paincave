@@ -25,6 +25,7 @@ export interface StreetViewPlayerProps {
   currentFrame?: RouteImageryFrame | null;
   nextFrame?: RouteImageryFrame | null;
   frameProgress?: number;
+  resolveImageUrl?: (frame: RouteImageryFrame) => string;
   onFallback?: (reason: "offline" | "imagery_unavailable") => void;
   onImageError?: (frame: RouteImageryFrame) => void;
 }
@@ -143,6 +144,7 @@ export function StreetViewPlayer({
   currentFrame,
   nextFrame,
   frameProgress,
+  resolveImageUrl,
   onFallback,
   onImageError,
 }: StreetViewPlayerProps) {
@@ -191,14 +193,28 @@ export function StreetViewPlayer({
       previousRef.current &&
       previousRef.current.image_id !== resolvedCurrent.image_id
     ) {
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reducedMotion || crossfadeMs <= 0) {
+        previousRef.current = resolvedCurrent;
+        setPreviousFrame(null);
+        setCrossfading(false);
+        return undefined;
+      }
       setPreviousFrame(previousRef.current);
-      setCrossfading(true);
+      setCrossfading(false);
+      const raf = window.requestAnimationFrame(() => setCrossfading(true));
       const timeout = window.setTimeout(() => {
         setCrossfading(false);
         setPreviousFrame(null);
-      }, Math.max(0, crossfadeMs));
+      }, crossfadeMs);
       previousRef.current = resolvedCurrent;
-      return () => window.clearTimeout(timeout);
+      return () => {
+        window.cancelAnimationFrame(raf);
+        window.clearTimeout(timeout);
+      };
     }
     previousRef.current = resolvedCurrent;
     return undefined;
@@ -258,7 +274,7 @@ export function StreetViewPlayer({
     >
       <img
         key={`current-${resolvedCurrent.image_id}`}
-        src={resolvedCurrent.image_url}
+        src={resolveImageUrl ? resolveImageUrl(resolvedCurrent) : resolvedCurrent.image_url}
         alt=""
         draggable={false}
         onError={() => handleFrameError(resolvedCurrent)}
@@ -272,7 +288,7 @@ export function StreetViewPlayer({
       {previousFrame && previousFrame.image_id !== resolvedCurrent.image_id ? (
         <img
           key={`previous-${previousFrame.image_id}`}
-          src={previousFrame.image_url}
+          src={resolveImageUrl ? resolveImageUrl(previousFrame) : previousFrame.image_url}
           alt=""
           draggable={false}
           className="pointer-events-none absolute inset-0 h-full w-full object-cover"

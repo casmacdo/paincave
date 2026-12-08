@@ -1,30 +1,17 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
-import type {
-  BridgeCommand,
-  RouteImageryManifest,
-} from "@paincave/contracts";
-import { FinishRideModal } from "../../components/FinishRideModal";
+import type { BridgeCommand, RouteImageryManifest } from "@paincave/contracts";
+import { useOptionalSharedBridge } from "../../bridge/BridgeContext";
 import { useBridgeClient } from "../../bridge/useBridgeClient";
-import {
-  playCountdownBeep,
-  playTransitionChime,
-} from "../../lib/audioCues";
+import { FinishRideModal } from "../../components/FinishRideModal";
+import { useAthlete } from "../../context/AthleteContext";
+import { playCountdownBeep, playTransitionChime } from "../../lib/audioCues";
 import { LiveHudCards } from "./LiveHudCards";
 import { LiveWorkoutChart } from "./LiveWorkoutChart";
-import {
-  RideTransportControls,
-  type RideMode,
-} from "./RideTransportControls";
-import {
-  WorkoutPickerDrawer,
-  type WorkoutPickerItem,
-} from "./WorkoutPickerDrawer";
-import {
-  RoutePickerDrawer,
-  type RoutePickerItem,
-} from "./RoutePickerDrawer";
+import { RouteInlinePicker, WorkoutInlinePicker } from "./RideInlinePickers";
+import { RideTransportControls, type RideMode } from "./RideTransportControls";
+import { StepProgressCard } from "./StepProgressCard";
 import { VirtualRideView } from "./virtual/VirtualRideView";
 
 interface WakeLockSentinel {
@@ -47,34 +34,41 @@ export interface RidePageProps {
 export function RidePage({
   authenticated = true,
   bridgeUrl,
-  audioEnabled = true,
+  audioEnabled: initialAudio = true,
   imageryManifest,
 }: RidePageProps) {
   const { t } = useTranslation();
-  const bridge = useBridgeClient({
-    authenticated,
+  const sharedBridge = useOptionalSharedBridge();
+  const localBridge = useBridgeClient({
+    authenticated: !sharedBridge && authenticated,
     url: bridgeUrl,
   });
+  const bridge = sharedBridge ?? localBridge;
+  const athlete = useAthlete();
+
   const telemetry = bridge.snapshot.telemetry;
   const route = bridge.snapshot.loadedRoute;
   const steps = bridge.snapshot.loadedSteps;
+  const routePos = bridge.snapshot.routePosition;
+
   const [simDifficulty, setSimDifficulty] = useState(
     route?.trainer_difficulty_pct ?? 100,
   );
   const [mode, setMode] = useState<RideMode>(
-    telemetry?.mode === "slope"
-      ? "sim"
-      : telemetry?.mode === "erg"
-        ? "erg"
-        : "erg",
+    telemetry?.mode === "slope" ? "sim" : "erg",
   );
   const [manualWatts, setManualWatts] = useState(200);
   const [manualGrade, setManualGrade] = useState(2);
   const [manualResistance, setManualResistance] = useState(25);
   const [workoutPickerOpen, setWorkoutPickerOpen] = useState(false);
   const [routePickerOpen, setRoutePickerOpen] = useState(false);
+  const [loadingSelection, setLoadingSelection] = useState(false);
   const [finishOpen, setFinishOpen] = useState(false);
+  const [audioEnabled, setAudioEnabled] = useState(initialAudio);
+  const [fullscreen, setFullscreen] = useState(false);
+
   const promptedRideUuidRef = useRef<string | null>(null);
+  const defaultRouteLoadedRef = useRef(false);
   const wakeLockRef = useRef<WakeLockSentinel | null>(null);
   const lastCueStepRef = useRef<number | null>(null);
   const lastCountdownRef = useRef<number | null>(null);
@@ -87,11 +81,29 @@ export function RidePage({
   }, [route, telemetry?.mode]);
 
   useEffect(() => {
+    if (
+      !sharedBridge ||
+      !bridge.connected ||
+      defaultRouteLoadedRef.current ||
+      route ||
+      steps.length > 0 ||
+      (telemetry && telemetry.state !== "idle")
+    ) {
+      return;
+    }
+    if (!athlete.defaultRouteId) return;
+    defaultRouteLoadedRef.current = true;
+    void sharedBridge.launchRouteOnTrainer(athlete.defaultRouteId, {
+      simMode: true,
+      difficultyPct: 100,
+    });
+  }, [sharedBridge, bridge.connected, route, steps.length, telemetry, athlete.defaultRouteId]);
+
+  useEffect(() => {
     if (!("wakeLock" in navigator)) return;
-    const navigatorWithWakeLock =
-      navigator as Navigator & WakeLockNavigator;
+    const nav = navigator as Navigator & WakeLockNavigator;
     let released = false;
-    navigatorWithWakeLock.wakeLock
+    nav.wakeLock
       ?.request("screen")
       .then((sentinel) => {
         if (released) {
@@ -135,309 +147,386 @@ export function RidePage({
       promptedRideUuidRef.current !== telemetry.ride_uuid
     ) {
       promptedRideUuidRef.current = telemetry.ride_uuid;
+      bridge.send({ type: "request_ride_summary" });
       setFinishOpen(true);
     }
-  }, [telemetry]);
+  }, [bridge, telemetry]);
+
+  const openFinishModal = useCallback(() => {
+    if (telemetry?.state === "running" || telemetry?.state === "auto_paused") {
+      bridge.send({ type: "pause" });
+    }
+    bridge.send({ type: "request_ride_summary" });
+    setFinishOpen(true);
+  }, [bridge, telemetry?.state]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (finishOpen) return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+        return;
+      }
+
+      if (event.key === "Escape" && fullscreen) {
+        setFullscreen(false);
+        return;
+      }
+      if (event.key === "m" || event.key === "M") {
+        setAudioEnabled((prev) => !prev);
+        return;
+      }
+      if (event.key === "f" || event.key === "F") {
+        setFullscreen((prev) => !prev);
+        return;
+      }
+      if (event.key === " ") {
+        event.preventDefault();
+        const st = telemetry?.state ?? "idle";
+        if (st === "running" || st === "auto_paused") bridge.send({ type: "pause" });
+        else if (st === "paused") bridge.send({ type: "resume" });
+        else if (st === "idle" || st === "armed") bridge.send({ type: "start" });
+        return;
+      }
+      if (event.key === "ArrowRight") {
+        event.preventDefault();
+        bridge.send({ type: "skip_step" });
+        return;
+      }
       if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
       event.preventDefault();
       const direction = event.key === "ArrowUp" ? 1 : -1;
 
-      if (mode === "erg" || telemetry?.mode === "erg") {
-        const bias = telemetry?.erg_bias_pct ?? 100;
-        const next = Math.max(
-          50,
-          Math.min(150, bias + direction * 5),
-        );
+      if (mode === "sim" && route) {
+        const nextDiff = Math.max(10, Math.min(100, simDifficulty + direction * 5));
+        setSimDifficulty(nextDiff);
         bridge.send({
-          type: "set_erg_bias",
-          bias_pct: next,
+          type: "set_route_mode",
+          sim_mode: true,
+          trainer_difficulty_pct: nextDiff,
         });
         return;
       }
 
-      if (mode === "sim" || telemetry?.mode === "slope") {
-        const grade = Math.max(
-          -10,
-          Math.min(
-            20,
-            (telemetry?.target_grade_pct ?? manualGrade) + direction,
-          ),
-        );
-        setManualGrade(grade);
-        bridge.send({
-          type: "set_manual_target",
-          mode: "slope",
-          watts: null,
-          grade_pct: grade,
-          resistance_pct: null,
-        });
-      }
+      const bias = telemetry?.erg_bias_pct ?? 100;
+      const nextBias = Math.max(50, Math.min(150, bias + direction * 5));
+      bridge.send({ type: "set_erg_bias", bias_pct: nextBias });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [bridge, manualGrade, mode, telemetry]);
+  }, [bridge, finishOpen, fullscreen, mode, route, simDifficulty, telemetry]);
 
   const changeMode = (nextMode: RideMode) => {
+    if (nextMode === "sim" && !route) return;
     setMode(nextMode);
     if (nextMode === "erg") {
       bridge.send({ type: "clear_manual_target" });
+      if (steps.length <= 1) {
+        bridge.send({
+          type: "set_manual_target",
+          mode: "erg",
+          watts: Math.round(athlete.ftpWatts * 0.65),
+          grade_pct: null,
+          resistance_pct: null,
+        });
+      }
       bridge.send({
         type: "set_route_mode",
         sim_mode: false,
         trainer_difficulty_pct: null,
       });
     } else if (nextMode === "sim") {
+      bridge.send({ type: "clear_manual_target" });
       bridge.send({
         type: "set_route_mode",
         sim_mode: true,
         trainer_difficulty_pct: simDifficulty,
       });
-    } else {
-      bridge.send({
-        type: "set_manual_target",
-        mode: "erg",
-        watts: manualWatts,
-        grade_pct: null,
-        resistance_pct: null,
-      });
     }
   };
 
-  const workoutItems: WorkoutPickerItem[] =
-    bridge.snapshot.loadedWorkoutName
-      ? [
-          {
-            id: "loaded-workout",
-            name: bridge.snapshot.loadedWorkoutName,
-          },
-        ]
-      : [];
-  const routeItems: RoutePickerItem[] =
-    route
-      ? [
-          {
-            id: "loaded-route",
-            name: route.name,
-          },
-        ]
-      : [];
+  const returnToAutomatic = () => {
+    bridge.send({ type: "clear_manual_target" });
+    setMode(route && steps.length <= 1 ? "sim" : "erg");
+  };
 
-  const autoPaused = telemetry?.state === "auto_paused";
-  const textCue = telemetry?.text_cue?.trim();
+  const virtualDistance = routePos?.distance_m ?? telemetry?.distance_m ?? null;
+  const virtualSpeed = routePos?.speed_kph ?? telemetry?.speed_kph ?? null;
+  const virtualBearing = routePos?.bearing_deg ?? telemetry?.bearing_deg ?? null;
   const virtualGrade =
-    mode === "sim" || telemetry?.mode === "slope"
-      ? telemetry?.target_grade_pct ??
-        telemetry?.grade_pct ??
-        manualGrade
-      : telemetry?.target_grade_pct ??
-        telemetry?.grade_pct ??
-        null;
+    routePos?.grade_pct ??
+    telemetry?.target_grade_pct ??
+    telemetry?.grade_pct ??
+    (mode === "sim" ? manualGrade : null);
+
+  const workoutSurface = (
+    <div className="grid gap-3">
+      <LiveWorkoutChart
+        steps={steps}
+        liveHistory={bridge.snapshot.liveHistory}
+        liveWatts={telemetry?.watts ?? null}
+        liveTargetWatts={telemetry?.target_watts ?? null}
+        ftpWatts={athlete.ftpWatts}
+        stepIndex={telemetry?.step_index ?? null}
+        stepElapsedS={telemetry?.step_elapsed_s ?? null}
+        elapsedS={telemetry?.elapsed_s ?? null}
+        height={240}
+        interactive
+      />
+      <StepProgressCard telemetry={telemetry} steps={steps} />
+    </div>
+  );
+
+  const virtualSurface = route ? (
+    <VirtualRideView
+      route={route}
+      imageryManifest={imageryManifest}
+      distanceM={virtualDistance}
+      speedKph={virtualSpeed}
+      bearingDeg={virtualBearing}
+      gradePct={virtualGrade}
+      height={380}
+    />
+  ) : null;
 
   return (
-    <main
-      className="destination trainer-workspace"
+    <div
+      className={fullscreen ? "pc-fullscreen-hud grid gap-4" : "grid gap-4"}
       data-testid="ride-page"
     >
-      <header className="destination-header">
-        <p className="eyebrow">{t("nav.trainer")}</p>
-        <h1>{t("ride.title")}</h1>
-        <p>
-          {bridge.connected
-            ? t("ride.connected")
-            : t("ride.disconnected")}
-        </p>
-      </header>
+      <RideTransportControls
+        telemetry={telemetry}
+        mode={mode}
+        hasRoute={Boolean(route)}
+        audioEnabled={audioEnabled}
+        fullscreen={fullscreen}
+        workoutPickerOpen={workoutPickerOpen}
+        routePickerOpen={routePickerOpen}
+        onModeChange={changeMode}
+        send={bridge.send}
+        onFinish={openFinishModal}
+        onToggleAudio={() => setAudioEnabled((prev) => !prev)}
+        onToggleFullscreen={() => setFullscreen((prev) => !prev)}
+        onToggleWorkoutPicker={() => {
+          setRoutePickerOpen(false);
+          setWorkoutPickerOpen((prev) => !prev);
+        }}
+        onToggleRoutePicker={() => {
+          setWorkoutPickerOpen(false);
+          setRoutePickerOpen((prev) => !prev);
+        }}
+      />
 
-      <div className="grid gap-4">
-        <RideTransportControls
-          telemetry={telemetry}
-          mode={mode}
-          onModeChange={changeMode}
-          send={bridge.send}
-          onFinish={() => setFinishOpen(true)}
-          onOpenWorkoutPicker={() => setWorkoutPickerOpen(true)}
-          onOpenRoutePicker={() => setRoutePickerOpen(true)}
-        />
-
-        <div
-          data-testid="auto-pause-banner"
-          role="status"
-          className={
-            autoPaused
-              ? "rounded-xl border border-amber-400 bg-amber-100 px-4 py-3 text-amber-950"
-              : "rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-4 py-3"
+      <WorkoutInlinePicker
+        open={workoutPickerOpen}
+        loading={loadingSelection}
+        onClose={() => setWorkoutPickerOpen(false)}
+        onSelect={async (workout) => {
+          if (!sharedBridge) {
+            setWorkoutPickerOpen(false);
+            return;
           }
-        >
-          <strong>
-            {autoPaused
-              ? t("ride.auto_pause_active")
-              : t("ride.auto_pause_ready")}
-          </strong>
-          <span className="ml-2 text-sm text-[var(--pc-muted)]">
-            {t("ride.auto_pause_hint")}
-          </span>
-        </div>
+          setLoadingSelection(true);
+          try {
+            await sharedBridge.launchWorkoutOnTrainer(workout.id, {
+              workoutName: workout.name,
+            });
+            setWorkoutPickerOpen(false);
+          } finally {
+            setLoadingSelection(false);
+          }
+        }}
+      />
 
-        <div
-          data-testid="text-cue-banner"
-          role="status"
-          className="rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-4 py-3"
-        >
-          {textCue || t("ride.no_text_cue")}
-        </div>
+      <RouteInlinePicker
+        open={routePickerOpen}
+        loading={loadingSelection}
+        onClose={() => setRoutePickerOpen(false)}
+        onSelect={async (selectedRoute) => {
+          if (!sharedBridge) {
+            setRoutePickerOpen(false);
+            return;
+          }
+          setLoadingSelection(true);
+          try {
+            await sharedBridge.launchRouteOnTrainer(selectedRoute.id, {
+              simMode: true,
+              difficultyPct: simDifficulty,
+            });
+            setMode("sim");
+            setRoutePickerOpen(false);
+          } finally {
+            setLoadingSelection(false);
+          }
+        }}
+      />
 
-        <LiveHudCards telemetry={telemetry} />
+      <LiveHudCards
+        telemetry={telemetry}
+        ftpWatts={athlete.ftpWatts}
+        weightKg={athlete.weightKg}
+        routePosition={routePos}
+      />
 
-        {route ? (
-          <VirtualRideView
-            route={route}
-            imageryManifest={imageryManifest}
-            distanceM={telemetry?.distance_m}
-            speedKph={telemetry?.speed_kph}
-            bearingDeg={telemetry?.bearing_deg}
-            gradePct={virtualGrade}
-            height={360}
-          />
-        ) : null}
+      {mode === "sim" && route ? (
+        <>
+          {virtualSurface}
+          <label className="pc-card grid gap-2">
+            <span className="flex items-center justify-between text-sm">
+              <span>{t("ride.sim_difficulty")}</span>
+              <strong className="tabular-nums">{simDifficulty}%</strong>
+            </span>
+            <input
+              type="range"
+              min="10"
+              max="100"
+              step="1"
+              value={simDifficulty}
+              aria-label={t("ride.sim_difficulty")}
+              onChange={(event) => {
+                const next = Number(event.currentTarget.value);
+                setSimDifficulty(next);
+                bridge.send({
+                  type: "set_route_mode",
+                  sim_mode: true,
+                  trainer_difficulty_pct: next,
+                });
+              }}
+            />
+          </label>
+          {steps.length > 0 ? workoutSurface : null}
+        </>
+      ) : (
+        <>
+          {workoutSurface}
+          {virtualSurface}
+        </>
+      )}
 
-        <label className="grid gap-2 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-4 py-3">
-          <span className="flex items-center justify-between text-sm">
-            <span>{t("ride.sim_difficulty")}</span>
-            <strong>{simDifficulty}%</strong>
-          </span>
-          <input
-            type="range"
-            min="10"
-            max="100"
-            step="1"
-            value={simDifficulty}
-            aria-label={t("ride.sim_difficulty")}
-            onChange={(event) => {
-              const next = Number(event.currentTarget.value);
-              setSimDifficulty(next);
-              bridge.send({
-                type: "set_route_mode",
-                sim_mode: true,
-                trainer_difficulty_pct: next,
-              });
-            }}
-          />
-        </label>
-
-        {mode === "manual" ? (
-          <section
-            className="grid gap-3 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-4 md:grid-cols-3"
-            data-testid="manual-controls"
-          >
-            <label className="grid gap-1 text-sm">
-              <span>{t("ride.manual_watts")}</span>
-              <input
-                type="number"
-                min="0"
-                max="2500"
-                value={manualWatts}
-                onChange={(event) => {
-                  const watts = Math.max(
-                    0,
-                    Math.min(2500, Number(event.currentTarget.value)),
-                  );
-                  setManualWatts(watts);
+      {mode === "manual" ? (
+        <section className="pc-card grid gap-3" data-testid="manual-controls">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="pc-h2 m-0">{t("ride.mode_manual")}</h2>
+            <button
+              type="button"
+              className="pc-btn pc-btn-sm"
+              onClick={returnToAutomatic}
+            >
+              {t("ride.return_automatic")}
+            </button>
+          </div>
+          <div className="grid gap-3 md:grid-cols-3">
+            <div className="flex items-end gap-2">
+              <label className="grid flex-1 gap-1 text-sm">
+                <span className="text-xs text-[var(--pc-text-muted)]">
+                  {t("ride.manual_watts")}
+                </span>
+                <input
+                  type="number"
+                  min="0"
+                  max="2500"
+                  value={manualWatts}
+                  onChange={(event) =>
+                    setManualWatts(Math.max(0, Math.min(2500, Number(event.currentTarget.value))))
+                  }
+                  className="rounded-lg border border-[var(--pc-border)] px-3 py-1.5"
+                />
+              </label>
+              <button
+                type="button"
+                className="pc-btn pc-btn-primary pc-btn-sm"
+                onClick={() =>
                   bridge.send({
                     type: "set_manual_target",
                     mode: "erg",
-                    watts,
+                    watts: manualWatts,
                     grade_pct: null,
                     resistance_pct: null,
-                  } satisfies BridgeCommand);
-                }}
-              />
-            </label>
-            {route ? (
-              <label className="grid gap-1 text-sm">
-                <span>{t("ride.manual_grade")}</span>
+                  } satisfies BridgeCommand)
+                }
+              >
+                {t("ride.set_target")}
+              </button>
+            </div>
+
+            <div className="flex items-end gap-2">
+              <label className="grid flex-1 gap-1 text-sm">
+                <span className="text-xs text-[var(--pc-text-muted)]">
+                  {t("ride.manual_grade")}
+                </span>
                 <input
                   type="number"
                   min="-10"
                   max="20"
+                  step="0.5"
                   value={manualGrade}
-                  onChange={(event) => {
-                    const grade = Math.max(
-                      -10,
-                      Math.min(20, Number(event.currentTarget.value)),
-                    );
-                    setManualGrade(grade);
-                    bridge.send({
-                      type: "set_manual_target",
-                      mode: "slope",
-                      watts: null,
-                      grade_pct: grade,
-                      resistance_pct: null,
-                    });
-                  }}
+                  onChange={(event) =>
+                    setManualGrade(Math.max(-10, Math.min(20, Number(event.currentTarget.value))))
+                  }
+                  className="rounded-lg border border-[var(--pc-border)] px-3 py-1.5"
                 />
               </label>
-            ) : null}
-            <label className="grid gap-1 text-sm">
-              <span>{t("ride.manual_resistance")}</span>
-              <input
-                type="number"
-                min="0"
-                max="100"
-                value={manualResistance}
-                onChange={(event) => {
-                  const resistance = Math.max(
-                    0,
-                    Math.min(100, Number(event.currentTarget.value)),
-                  );
-                  setManualResistance(resistance);
+              <button
+                type="button"
+                className="pc-btn pc-btn-primary pc-btn-sm"
+                onClick={() =>
+                  bridge.send({
+                    type: "set_manual_target",
+                    mode: "slope",
+                    watts: null,
+                    grade_pct: manualGrade,
+                    resistance_pct: null,
+                  })
+                }
+              >
+                {t("ride.set_target")}
+              </button>
+            </div>
+
+            <div className="flex items-end gap-2">
+              <label className="grid flex-1 gap-1 text-sm">
+                <span className="text-xs text-[var(--pc-text-muted)]">
+                  {t("ride.manual_resistance")}
+                </span>
+                <input
+                  type="number"
+                  min="0"
+                  max="100"
+                  value={manualResistance}
+                  onChange={(event) =>
+                    setManualResistance(Math.max(0, Math.min(100, Number(event.currentTarget.value))))
+                  }
+                  className="rounded-lg border border-[var(--pc-border)] px-3 py-1.5"
+                />
+              </label>
+              <button
+                type="button"
+                className="pc-btn pc-btn-primary pc-btn-sm"
+                onClick={() =>
                   bridge.send({
                     type: "set_manual_target",
                     mode: "resistance",
                     watts: null,
                     grade_pct: null,
-                    resistance_pct: resistance,
-                  });
-                }}
-              />
-            </label>
-          </section>
-        ) : null}
+                    resistance_pct: manualResistance,
+                  })
+                }
+              >
+                {t("ride.set_target")}
+              </button>
+            </div>
+          </div>
+        </section>
+      ) : null}
 
-        <div className="grid gap-4 lg:grid-cols-2">
-          <LiveWorkoutChart
-            steps={steps}
-            liveHistory={bridge.snapshot.liveHistory}
-            liveWatts={telemetry?.watts ?? null}
-            liveTargetWatts={telemetry?.target_watts ?? null}
-            height={220}
-            interactive
-          />
-        </div>
-      </div>
-
-      <WorkoutPickerDrawer
-        open={workoutPickerOpen}
-        items={workoutItems}
-        loadedWorkoutName={bridge.snapshot.loadedWorkoutName}
-        onClose={() => setWorkoutPickerOpen(false)}
-        onSelect={() => setWorkoutPickerOpen(false)}
-      />
-      <RoutePickerDrawer
-        open={routePickerOpen}
-        items={routeItems}
-        loadedRouteName={route?.name}
-        onClose={() => setRoutePickerOpen(false)}
-        onSelect={() => setRoutePickerOpen(false)}
-      />
       <FinishRideModal
         open={finishOpen}
         bridge={bridge}
+        ftpWatts={athlete.ftpWatts}
         retryTimeoutMs={8000}
         onClose={() => setFinishOpen(false)}
       />
-    </main>
+    </div>
   );
 }

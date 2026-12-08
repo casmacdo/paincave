@@ -67,7 +67,13 @@ export function getNextFrameGap(
   );
   if (frames.length === 0) return Number.POSITIVE_INFINITY;
   const next = frames.find((frame) => frame.distance_m > distanceM + 0.001);
-  if (!next) return Number.POSITIVE_INFINITY;
+  if (!next) {
+    const last = frames[frames.length - 1];
+    if (last && distanceM >= last.distance_m && distanceM - last.distance_m <= 25) {
+      return 0;
+    }
+    return Number.POSITIVE_INFINITY;
+  }
   return Math.max(0, next.distance_m - distanceM);
 }
 
@@ -260,6 +266,10 @@ export function VirtualRideStage({
           bearingDeg={resolvedBearing}
           offline={browserOffline}
           height={height}
+          resolveImageUrl={(frame) => {
+            const cached = prefetcherRef.current?.get(frame.image_url);
+            return typeof cached === "string" ? cached : frame.image_url;
+          }}
           onFallback={(reason) => {
             if (reason === "imagery_unavailable") {
               setImageUnavailable(true);

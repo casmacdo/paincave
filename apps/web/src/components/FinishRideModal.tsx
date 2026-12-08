@@ -3,6 +3,8 @@ import { useTranslation } from "react-i18next";
 
 import type { BridgeCommand } from "@paincave/contracts";
 import type { BridgeSnapshot } from "../bridge/bridgeState";
+import { LiveWorkoutChart } from "../features/ride/LiveWorkoutChart";
+import { formatClock } from "../features/ride/powerZones";
 
 export const FINISH_UPLOAD_RETRY_TIMEOUT_MS = 8000;
 export const RETRY_UPLOAD_TIMEOUT_MS = FINISH_UPLOAD_RETRY_TIMEOUT_MS;
@@ -19,6 +21,7 @@ export interface FinishRideModalProps {
   bridge?: FinishRideBridge;
   snapshot?: BridgeSnapshot;
   sendCommand?: (command: BridgeCommand) => boolean;
+  ftpWatts?: number;
   retryTimeoutMs?: number;
   stravaConnected?: boolean;
   onClose: () => void;
@@ -47,6 +50,7 @@ export function FinishRideModal({
   bridge,
   snapshot: snapshotOverride,
   sendCommand,
+  ftpWatts = 250,
   retryTimeoutMs = FINISH_UPLOAD_RETRY_TIMEOUT_MS,
   stravaConnected = false,
   onClose,
@@ -54,8 +58,9 @@ export function FinishRideModal({
 }: FinishRideModalProps) {
   const { t } = useTranslation();
   const snapshot = snapshotOverride ?? bridge?.snapshot;
+  const summary = snapshot?.summaryPreview?.summary ?? null;
   const initialName =
-    snapshot?.summaryPreview?.summary.name ??
+    summary?.name ??
     snapshot?.loadedWorkoutName ??
     "";
   const [name, setName] = useState(initialName);
@@ -63,6 +68,8 @@ export function FinishRideModal({
   const [rpe, setRpe] = useState<number | null>(null);
   const [feel, setFeel] = useState<number | null>(null);
   const [notes, setNotes] = useState("");
+  const [uploadStrava, setUploadStrava] = useState(stravaConnected);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [phase, setPhase] = useState<FinishPhase>({ type: "review" });
   const timeoutRef = useRef<number | null>(null);
   const baselineSavedUuidRef = useRef(snapshot?.lastSaved?.rideUuid ?? null);
@@ -152,7 +159,7 @@ export function FinishRideModal({
       rpe,
       feel,
       notes: notes.trim().length > 0 ? notes.trim() : null,
-      upload_strava: stravaConnected,
+      upload_strava: uploadStrava,
     });
     if (!sent) {
       setPhase({
@@ -198,7 +205,7 @@ export function FinishRideModal({
       className="fixed inset-0 z-50 grid place-items-center bg-black/20 p-4"
       data-testid="finish-ride-modal"
     >
-      <section className="w-full max-w-lg rounded-2xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-5 shadow-xl">
+      <section className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-[var(--pc-border)] bg-[var(--pc-card)] p-5 shadow-xl">
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-xl font-semibold">{t("finish_ride.title")}</h2>
           {phase.type !== "saving" ? (
@@ -220,28 +227,110 @@ export function FinishRideModal({
           </div>
         ) : phase.type === "result" ? (
           <div className="space-y-4" aria-live="polite">
-            <p>{t("finish_ride.saved")}</p>
-            {onViewActivity ? (
+            <p className="font-medium text-[var(--pc-text)]">
+              {snapshot?.lastSaved?.uploadStatus === "queued"
+                ? t("finish_ride.saved_queued")
+                : snapshot?.lastSaved?.uploadStatus === "failed"
+                  ? t("finish_ride.saved_failed")
+                  : t("finish_ride.saved")}
+            </p>
+            {snapshot?.lastUploadUpdate?.error ? (
+              <p className="notice notice-error" role="alert">
+                {snapshot.lastUploadUpdate.error}
+              </p>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              {snapshot?.lastSaved?.uploadStatus === "failed" ? (
+                <button
+                  type="button"
+                  className="pc-btn"
+                  onClick={retryUpload}
+                >
+                  {t("finish_ride.retry")}
+                </button>
+              ) : null}
+              {onViewActivity ? (
+                <button
+                  type="button"
+                  className="primary-button px-5"
+                  onClick={() => onViewActivity(phase.rideUuid)}
+                >
+                  {t("finish_ride.view_activity")}
+                </button>
+              ) : null}
               <button
                 type="button"
-                className="primary-button px-5"
-                onClick={() => onViewActivity(phase.rideUuid)}
+                className="pc-btn"
+                onClick={closeAndClear}
               >
-                {t("finish_ride.view_activity")}
+                {t("finish_ride.close")}
               </button>
-            ) : null}
-            <button
-              type="button"
-              className="min-h-11 rounded-xl border border-[var(--pc-border)] px-4"
-              onClick={closeAndClear}
-            >
-              {t("finish_ride.close")}
-            </button>
+            </div>
           </div>
         ) : (
           <div className="space-y-4">
+            {summary ? (
+              <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
+                <div className="pc-inset p-2">
+                  <div className="pc-hud-label">{t("ride.elapsed")}</div>
+                  <strong className="text-sm tabular-nums">{formatClock(summary.duration_s)}</strong>
+                </div>
+                <div className="pc-inset p-2">
+                  <div className="pc-hud-label">NP / Avg</div>
+                  <strong className="text-sm tabular-nums">
+                    {summary.np_watts ?? summary.avg_power ?? "—"} W
+                  </strong>
+                </div>
+                <div className="pc-inset p-2">
+                  <div className="pc-hud-label">TSS / IF</div>
+                  <strong className="text-sm tabular-nums">
+                    {Math.round(summary.tss)}
+                    {summary.intensity_factor ? ` · ${summary.intensity_factor.toFixed(2)}` : ""}
+                  </strong>
+                </div>
+                <div className="pc-inset p-2">
+                  <div className="pc-hud-label">{t("ride.heart_rate")}</div>
+                  <strong className="text-sm tabular-nums">
+                    {summary.avg_hr ?? "—"} / {summary.max_hr ?? "—"}
+                  </strong>
+                </div>
+                <div className="pc-inset p-2">
+                  <div className="pc-hud-label">kJ</div>
+                  <strong className="text-sm tabular-nums">{Math.round(summary.work_kj)}</strong>
+                </div>
+                <div className="pc-inset p-2">
+                  <div className="pc-hud-label">{t("ride.distance")}</div>
+                  <strong className="text-sm tabular-nums">
+                    {typeof summary.distance_m === "number"
+                      ? `${(summary.distance_m / 1000).toFixed(1)} km`
+                      : "—"}
+                  </strong>
+                </div>
+              </div>
+            ) : null}
+            {snapshot && (snapshot.loadedSteps.length > 0 || snapshot.liveHistory.length > 1) ? (
+              <LiveWorkoutChart
+                steps={snapshot.loadedSteps}
+                liveHistory={snapshot.liveHistory}
+                ftpWatts={ftpWatts}
+                height={110}
+                compact
+                interactive={false}
+              />
+            ) : null}
+            {summary && summary.peaks.length > 0 ? (
+              <div className="flex flex-wrap gap-1.5">
+                {summary.peaks
+                  .filter((peak) => [5, 60, 300, 1200].includes(peak.duration_s))
+                  .map((peak) => (
+                    <span key={peak.duration_s} className="pc-pill text-xs tabular-nums">
+                      {peak.duration_s < 60 ? `${peak.duration_s}s` : `${peak.duration_s / 60}m`}: {peak.watts} W
+                    </span>
+                  ))}
+              </div>
+            ) : null}
             {phase.type === "error" ? (
-              <p className="rounded-xl border border-[var(--pc-rust)] p-3 text-sm text-[var(--pc-rust)]" role="alert">
+              <p className="notice notice-error" role="alert">
                 {phase.message}
               </p>
             ) : null}
@@ -332,23 +421,66 @@ export function FinishRideModal({
               />
             </label>
 
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className="primary-button px-5"
-                onClick={saveRide}
-              >
-                {t("finish_ride.save")}
-              </button>
-              {phase.type === "error" ? (
+            {stravaConnected ? (
+              <label className="flex items-center gap-2 text-sm">
+                <input
+                  type="checkbox"
+                  checked={uploadStrava}
+                  onChange={(event) => setUploadStrava(event.currentTarget.checked)}
+                />
+                <span>{t("finish_ride.upload_strava")}</span>
+              </label>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  className="min-h-11 rounded-xl border border-[var(--pc-border)] px-4"
-                  onClick={retryUpload}
+                  className="primary-button px-5"
+                  onClick={saveRide}
                 >
-                  {t("finish_ride.retry")}
+                  {t("finish_ride.save")}
                 </button>
-              ) : null}
+                {phase.type === "error" ? (
+                  <button
+                    type="button"
+                    className="pc-btn"
+                    onClick={retryUpload}
+                  >
+                    {t("finish_ride.retry")}
+                  </button>
+                ) : null}
+              </div>
+              {confirmDiscard ? (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    className="pc-btn pc-btn-danger pc-btn-sm"
+                    onClick={() => {
+                      send?.({ type: "discard" });
+                      setConfirmDiscard(false);
+                      onClose();
+                    }}
+                  >
+                    {t("ride.confirm_discard")}
+                  </button>
+                  <button
+                    type="button"
+                    className="pc-btn pc-btn-sm"
+                    onClick={() => setConfirmDiscard(false)}
+                  >
+                    {t("common.cancel")}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="pc-btn pc-btn-ghost pc-btn-sm"
+                  onClick={() => setConfirmDiscard(true)}
+                >
+                  {t("ride.discard")}
+                </button>
+              )}
             </div>
           </div>
         )}

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { useTranslation } from "react-i18next";
 
 import type {
   RouteImageryManifest,
@@ -34,12 +35,13 @@ export function VirtualRideView({
   gradePct,
   height = 360,
 }: VirtualRideViewProps) {
-  const [rideView, setRideView] =
-    useState<VirtualRideHudView>("street");
+  const { t } = useTranslation();
+  const [rideView, setRideView] = useState<VirtualRideHudView>("street");
   const [resolvedImageryManifest, setResolvedImageryManifest] =
     useState<RouteImageryManifest | null>(imageryManifest ?? null);
   const [fallbackReason, setFallbackReason] =
     useState<VirtualRideHudFallback>(null);
+  const [hoverDistanceM, setHoverDistanceM] = useState<number | null>(null);
 
   useEffect(() => {
     if (imageryManifest !== undefined) {
@@ -66,37 +68,69 @@ export function VirtualRideView({
 
   if (!route) return null;
 
+  const visibleFallback: VirtualRideHudFallback =
+    rideView === "3d"
+      ? fallbackReason === "offline"
+        ? "offline"
+        : null
+      : fallbackReason;
+
   return (
     <section
-      className="relative rounded-2xl"
+      className="grid gap-3"
       data-testid="virtual-ride-view"
     >
       {rideView === "classic" ? (
-        <div className="relative">
-          <div className="grid gap-4 md:grid-cols-2">
+        <>
+          <div className="pc-card flex flex-wrap items-center justify-between gap-2 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <strong className="text-sm text-[var(--pc-text)]">{route.name}</strong>
+              {route.loop_route ? (
+                <span className="pc-pill text-[11px]">{t("routes.loop_badge")}</span>
+              ) : null}
+            </div>
+            <div
+              className="pc-segmented"
+              role="group"
+              aria-label={t("ride.virtual_view")}
+            >
+              {([
+                ["street", "ride.virtual_street"],
+                ["3d", "ride.virtual_3d"],
+                ["classic", "ride.virtual_classic"],
+              ] as const).map(([mode, labelKey]) => (
+                <button
+                  type="button"
+                  key={mode}
+                  aria-pressed={rideView === mode}
+                  data-testid={`virtual-view-${mode}`}
+                  className={
+                    rideView === mode ? "pc-segment-btn active" : "pc-segment-btn"
+                  }
+                  onClick={() => setRideView(mode)}
+                >
+                  {t(labelKey)}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div className="grid gap-3 lg:grid-cols-2">
             <MapLibreMap
               route={route}
               currentDistanceM={distanceM}
-              height={220}
+              hoverDistanceM={hoverDistanceM}
+              height={240}
             />
             <RouteElevationMap
               route={route}
               riderDistanceM={distanceM}
-              height={220}
+              onHoverDistanceChange={setHoverDistanceM}
+              height={180}
             />
           </div>
-          <VirtualRideHud
-            route={route}
-            distanceM={distanceM}
-            speedKph={speedKph}
-            gradePct={gradePct}
-            viewMode="classic"
-            fallbackReason={null}
-            onViewModeChange={setRideView}
-          />
-        </div>
+        </>
       ) : (
-        <div className="relative overflow-hidden rounded-2xl">
+        <div className="relative overflow-hidden rounded-2xl border border-[var(--pc-border)]">
           <VirtualRideStage
             manifest={resolvedImageryManifest}
             route={route}
@@ -105,9 +139,7 @@ export function VirtualRideView({
             bearingDeg={bearingDeg}
             viewMode={rideView}
             height={height}
-            onFallbackChange={(reason) =>
-              setFallbackReason(reason)
-            }
+            onFallbackChange={(reason) => setFallbackReason(reason)}
           />
           <VirtualRideHud
             route={route}
@@ -115,7 +147,7 @@ export function VirtualRideView({
             speedKph={speedKph}
             gradePct={gradePct}
             viewMode={rideView}
-            fallbackReason={fallbackReason}
+            fallbackReason={visibleFallback}
             onViewModeChange={setRideView}
           />
         </div>

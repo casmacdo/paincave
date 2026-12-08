@@ -193,7 +193,7 @@ export function MapLibre3DFollow({
     let map: import("maplibre-gl").Map | null = null;
     setMapReady(false);
     setMapUnavailable(false);
-    if (!route || route.points.length < 2) {
+    if (!route || route.points.length < 2 || offline) {
       setMapUnavailable(true);
       onUnavailable?.();
       return undefined;
@@ -259,6 +259,28 @@ export function MapLibre3DFollow({
                   },
                 });
               }
+              if (!instance.getSource("virtual-3d-route")) {
+                instance.addSource("virtual-3d-route", {
+                  type: "geojson",
+                  data: {
+                    type: "Feature",
+                    properties: {},
+                    geometry: {
+                      type: "LineString",
+                      coordinates: route.points.map((pt) => [pt.lon_deg, pt.lat_deg]),
+                    },
+                  },
+                });
+                instance.addLayer({
+                  id: "virtual-3d-route-line",
+                  type: "line",
+                  source: "virtual-3d-route",
+                  paint: {
+                    "line-color": "#387556",
+                    "line-width": 5,
+                  },
+                });
+              }
               setMapReady(true);
             } catch {
               setMapUnavailable(true);
@@ -291,6 +313,7 @@ export function MapLibre3DFollow({
     };
   }, [
     mapStyleUrl,
+    offline,
     route,
     terrainUrl,
   ]);
@@ -305,18 +328,13 @@ export function MapLibre3DFollow({
     const bearing = normalizeBearing(
       bearingProvided ? resolvedBearing : position.bearingDeg,
     );
-    const duration = resolvedSpeed > 0
-      ? Math.max(120, Math.min(250, 250))
-      : 250;
-    if (typeof map.setPitch === "function") map.setPitch(65);
-    if (typeof map.setBearing === "function") map.setBearing(bearing);
     if (typeof map.easeTo === "function") {
       map.easeTo({
         center: [position.lonDeg, position.latDeg],
         zoom: 17.5,
         pitch: 65,
         bearing,
-        duration,
+        duration: 240,
       });
     }
   }, [mapReady, position, resolvedBearing, resolvedSpeed]);
