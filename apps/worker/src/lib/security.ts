@@ -1,11 +1,11 @@
 export const SECURITY_CSP =
   "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; " +
   "script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-  "img-src 'self' data: blob: https://*.mapillary.com https://*.panoramax.xyz https://*.panoramax.fr " +
-  "https://panoramax.openstreetmap.fr https://*.openfreemap.org https://s3.amazonaws.com " +
+  "img-src 'self' data: blob: https://*.mapillary.com https://*.fbcdn.net https://*.panoramax.xyz https://*.panoramax.fr " +
+  "https://panoramax.ign.fr https://panoramax.openstreetmap.fr https://*.openfreemap.org https://s3.amazonaws.com " +
   "https://*.tile.openstreetmap.org https://demotiles.maplibre.org; " +
-  "connect-src 'self' ws: wss: https://*.mapillary.com https://*.panoramax.xyz https://*.panoramax.fr " +
-  "https://panoramax.openstreetmap.fr https://*.openfreemap.org https://s3.amazonaws.com " +
+  "connect-src 'self' ws: wss: https://*.mapillary.com https://*.fbcdn.net https://*.panoramax.xyz https://*.panoramax.fr " +
+  "https://panoramax.ign.fr https://panoramax.openstreetmap.fr https://*.openfreemap.org https://s3.amazonaws.com " +
   "https://*.tile.openstreetmap.org https://demotiles.maplibre.org; " +
   "font-src 'self' data:; worker-src 'self' blob:";
 

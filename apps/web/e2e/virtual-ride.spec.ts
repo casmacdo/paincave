@@ -239,6 +239,18 @@ async function mockVirtualRide(page: Page): Promise<void> {
       }
     }
 
+    let simulatedOnline = true;
+    Object.defineProperty(navigator, "onLine", {
+      configurable: true,
+      get: () => simulatedOnline,
+    });
+    window.addEventListener("offline", () => {
+      simulatedOnline = false;
+    });
+    window.addEventListener("online", () => {
+      simulatedOnline = true;
+    });
+
     Object.defineProperty(window, "WebSocket", {
       configurable: true,
       value: MockWebSocket,
@@ -309,6 +321,9 @@ test("virtual ride advances frames and falls back with a responsive HUD", async 
     .toHaveAttribute("data-view", "3d");
 
   await context.setOffline(true);
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("offline"));
+  });
   await expect(page.getByTestId("virtual-offline-notice")).toBeVisible({
     timeout: 5000,
   });
