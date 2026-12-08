@@ -115,3 +115,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 15:41 UTC — R1-01 (`in_progress` -> `done`)
 - Scaffolded apps/web with Vite, React 19, strict TypeScript, Tailwind v4, TanStack Query, i18next fr-CA/en, typed API helpers, auth and preserved trainer routes, navigation SW, and idle auto-update; typecheck, 15 Vitest tests, build, task verify, and repository verify pass
+
+## 2026-12-08 15:53 UTC — R1-02 (`in_progress` -> `done`)
+- Implemented the post-auth bridge WebSocket state machine with 10-second sessionStorage throttling and reconnect cleanup, uPlot Live Ride HUD with stable SIM controls and unified y-axis, cached audio/WakeLock/keyboard shortcuts, and bounded Retry Upload finish modal; R1-02 task verification and full verify.sh pass

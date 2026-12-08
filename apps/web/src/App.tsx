@@ -18,6 +18,7 @@ import {
 } from "react-router-dom";
 
 import { AuthScreen } from "./components/AuthScreen";
+import { RidePage } from "./features/ride/RidePage";
 import { useAutoUpdate } from "./hooks/useAutoUpdate";
 import { apiClient, type AuthState } from "./lib/api";
 import {
@@ -99,7 +100,7 @@ export function TrainerWorkspace() {
           </Link>
         ))}
       </nav>
-      <TrainerTabPane tab={tab} />
+      {tab !== "ride" ? <TrainerTabPane tab={tab} /> : null}
       <Outlet />
     </main>
   );
@@ -153,7 +154,7 @@ function AppRoutes() {
       <Route path="/settings" element={<DestinationPage pageKey="settings" />} />
       <Route path="/trainer" element={<TrainerWorkspace />}>
         <Route index element={<Navigate to="ride" replace />} />
-        <Route path="ride" element={null} />
+        <Route path="ride" element={<RidePage authenticated />} />
         <Route path="routes" element={null} />
         <Route path="bridge" element={null} />
       </Route>
