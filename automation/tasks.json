@@ -1085,11 +1085,13 @@
       "milestone": "R2",
       "roadmap_doc": "docs/roadmap/03-worker-ts-do-sqlite.md",
       "title": "Implement Garmin and Strava integrations via UserVaultDO Alarms",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R2-03"
       ],
       "verify_cmd": "npm --workspace apps/worker run typecheck && npm --workspace apps/worker run test",
+      "notes": "Implemented Garmin/Strava routes and clients, UserVaultDO alarm chunking, Polar H10 preservation, and 401 retry coverage; task and repository verification pass",
+      "updated_at": "2026-12-08T19:52:38.278Z",
       "acceptance_criteria": [
         "Garmin sync chunks 1 activity per DO Alarm tick within Workers Free Tier CPU/subrequest budgets",
         "Garmin serializes rate_limited + has_more, filters negative sentinels, handles HTTP 204, and preserves polar_h10 HRV/RHR",

@@ -20,9 +20,11 @@ import type { WorkerEnv } from "./lib/types";
 import { registerAthleteRoutes } from "./routes/athlete";
 import { registerCalendarRoutes } from "./routes/calendar";
 import { registerFitnessRoutes } from "./routes/fitness";
+import { registerGarminRoutes } from "./routes/garmin";
 import { registerImportRoutes } from "./routes/import";
 import { registerRideRoutes } from "./routes/rides";
 import { registerRouteRoutes } from "./routes/routes";
+import { registerStravaRoutes } from "./routes/strava";
 import { registerWorkoutRoutes } from "./routes/workouts";
 import { installAppErrorHandler } from "./services/errors";
 
@@ -189,6 +191,8 @@ export function createApp(env: WorkerEnv) {
   registerFitnessRoutes(app, env);
   registerRouteRoutes(app, env);
   registerImportRoutes(app, env);
+  registerGarminRoutes(app, env);
+  registerStravaRoutes(app, env);
 
   app.all("/api/auth/*", async (context) => {
     if (!resolveAuthSecret(env)) {

@@ -189,10 +189,12 @@ export class UserVaultDO extends DurableObject<Env> {
   private readonly migrationsReady: Promise<void>;
   private readonly sql: SqlStorage;
   private readonly userId: string;
+  private readonly vaultState: DurableObjectState;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.vaultState = ctx;
     this.userId = ctx.id.name ?? "unknown";
     this.migrationsReady = ctx.blockConcurrencyWhile(async () => {
       await runUserVaultMigrations(this.sql);
@@ -261,6 +263,142 @@ export class UserVaultDO extends DurableObject<Env> {
       );
     }
     return new Response("Not implemented", { status: 501 });
+  }
+
+  async setGarminSyncCursor(
+    cursor: string | null,
+  ): Promise<{ ok: true }> {
+    await this.ready();
+    this.sql.exec(
+      `UPDATE provider_connections
+       SET sync_cursor = ?, updated_at = ?
+       WHERE provider = 'garmin_personal'`,
+      cursor,
+      nowIso(),
+    );
+    return { ok: true };
+  }
+
+  async updateGarminConnection(
+    metadata: object,
+  ): Promise<VaultJsonObject | null> {
+    await this.ready();
+    const record = isRecord(metadata) ? metadata : {};
+    const updates: string[] = [];
+    const bindings: SqlStorageValue[] = [];
+    for (const [column, keys] of [
+      ["last_sync_at", ["last_sync_at", "lastSyncAt"]],
+      ["last_error", ["last_error", "lastError"]],
+      ["sync_cursor", ["sync_cursor", "syncCursor"]],
+    ] as const) {
+      if (Object.prototype.hasOwnProperty.call(record, keys[0])
+        || Object.prototype.hasOwnProperty.call(record, keys[1])) {
+        updates.push(`${column} = ?`);
+        bindings.push(readNullableString(record, keys));
+      }
+    }
+    if (updates.length > 0) {
+      updates.push("updated_at = ?");
+      bindings.push(nowIso(), "garmin_personal");
+      this.sql.exec(
+        `UPDATE provider_connections SET ${updates.join(", ")}
+         WHERE provider = ?`,
+        ...bindings,
+      );
+    }
+    return this.getProviderCredentials("garmin_personal");
+  }
+
+  async registerStravaOAuthState(
+    stateHash: string,
+    expiresAt: number,
+  ): Promise<{ ok: true }> {
+    await this.ready();
+    await this.vaultState.storage.put(
+      `strava_state:${stateHash}`,
+      expiresAt,
+    );
+    return { ok: true };
+  }
+
+  async consumeStravaOAuthState(
+    stateHash: string,
+  ): Promise<{ ok: true; consumed: boolean }> {
+    await this.ready();
+    const key = `strava_state:${stateHash}`;
+    const expiresAt = await this.vaultState.storage.get<number>(key);
+    if (expiresAt === undefined) {
+      return { ok: true, consumed: false };
+    }
+    await this.vaultState.storage.delete(key);
+    if (expiresAt < Math.floor(Date.now() / 1000)) {
+      return { ok: true, consumed: false };
+    }
+    return { ok: true, consumed: true };
+  }
+
+  async scheduleGarminAlarm(
+    delayMs = 100,
+  ): Promise<{ ok: true }> {
+    await this.ready();
+    const delay = Math.max(100, Math.min(300000, Math.floor(delayMs)));
+    await this.vaultState.storage.setAlarm(Date.now() + delay);
+    return { ok: true };
+  }
+
+  async scheduleStravaAlarm(
+    delayMs = 30000,
+  ): Promise<{ ok: true }> {
+    await this.ready();
+    const delay = Math.max(100, Math.min(300000, Math.floor(delayMs)));
+    await this.vaultState.storage.setAlarm(Date.now() + delay);
+    return { ok: true };
+  }
+
+  override async alarm(): Promise<void> {
+    await this.ready();
+    const row = this.rows(
+      `SELECT sync_cursor FROM provider_connections
+       WHERE provider = 'garmin_personal'`,
+    )[0];
+    if (row !== undefined && typeof row.sync_cursor === "string") {
+      const { syncGarminAlarmTick } = await import(
+        "../services/garminSync"
+      );
+      const result = await syncGarminAlarmTick({
+        env: this.env,
+        vault: this,
+        userId: this.userId,
+      });
+      if (result?.has_more) {
+        await this.scheduleGarminAlarm(100);
+      }
+      return;
+    }
+    const pending = this.rows(
+      `SELECT ride_uuid FROM rides
+       WHERE strava_upload_status = 'pending'
+       ORDER BY updated_at ASC LIMIT 1`,
+    )[0];
+    if (pending === undefined) return;
+    const rideUuid = rowString(pending, "ride_uuid");
+    if (!rideUuid) return;
+    const { uploadFitToStrava } = await import(
+      "../services/stravaClient"
+    );
+    const outcome = await uploadFitToStrava(
+      this.env,
+      this,
+      rideUuid,
+    );
+    if (outcome?.status === "pending") {
+      await this.scheduleStravaAlarm(30000);
+    }
+  }
+
+  async runAlarmTick(): Promise<{ ok: true }> {
+    await this.alarm();
+    return { ok: true };
   }
 
   async getProfile(): Promise<VaultJsonObject> {
@@ -802,9 +940,19 @@ export class UserVaultDO extends DurableObject<Env> {
       np_watts: readNullableNumber(input, ["np_watts", "npWatts"]),
       intensity_factor: readNullableNumber(input, ["intensity_factor", "intensityFactor"]),
       tss: readNumber(input, ["tss"], 0),
+      variability_index: readNullableNumber(input, ["variability_index", "variabilityIndex"]),
       avg_hr: readNullableNumber(input, ["avg_hr", "avgHr"]),
       max_hr: readNullableNumber(input, ["max_hr", "maxHr"]),
+      efficiency_factor: readNullableNumber(input, ["efficiency_factor", "efficiencyFactor"]),
+      pw_hr_decoupling: readNullableNumber(input, ["pw_hr_decoupling", "pwHrDecoupling"]),
+      hrr_60s: readNullableNumber(input, ["hrr_60s", "hrr60s"]),
+      time_gt_90_hrmax_s: readNumber(
+        input,
+        ["time_gt_90_hrmax_s", "timeGt90HrmaxS"],
+        0,
+      ),
       avg_cadence: readNullableNumber(input, ["avg_cadence", "avgCadence"]),
+      compliance_pct: readNullableNumber(input, ["compliance_pct", "compliancePct"]),
       power_zones_json: jsonValue(["power_zones_json", "powerZones"], "{}"),
       hr_zones_json: jsonValue(["hr_zones_json", "hrZones"], "{}"),
       quality_flags_json: jsonValue(["quality_flags_json", "qualityFlags"], "{}"),
@@ -820,6 +968,15 @@ export class UserVaultDO extends DurableObject<Env> {
         ["strava_upload_status", "stravaUploadStatus"],
         "not_connected",
       ),
+      strava_upload_id: readNullableString(
+        input,
+        ["strava_upload_id", "stravaUploadId"],
+      ),
+      strava_activity_id: readNullableString(
+        input,
+        ["strava_activity_id", "stravaActivityId"],
+      ),
+      strava_error: readNullableString(input, ["strava_error", "stravaError"]),
       sport: readString(input, ["sport"], "cycling"),
       sub_sport: readNullableString(input, ["sub_sport", "subSport"]),
       external_provider: readNullableString(input, ["external_provider", "externalProvider"]),
@@ -827,9 +984,22 @@ export class UserVaultDO extends DurableObject<Env> {
       distance_m: readNullableNumber(input, ["distance_m", "distanceM"]),
       elevation_gain_m: readNullableNumber(input, ["elevation_gain_m", "elevationGainM"]),
       elevation_loss_m: readNullableNumber(input, ["elevation_loss_m", "elevationLossM"]),
+      avg_pace_s_per_km: readNullableNumber(
+        input,
+        ["avg_pace_s_per_km", "avgPaceSPerKm"],
+      ),
+      gap_s_per_km: readNullableNumber(input, ["gap_s_per_km", "gapSPerKm"]),
+      pa_hr_decoupling: readNullableNumber(
+        input,
+        ["pa_hr_decoupling", "paHrDecoupling"],
+      ),
       running_dynamics_json: jsonValue(
         ["running_dynamics_json", "runningDynamics"],
         "{}",
+      ),
+      threshold_pace_snapshot: readNullableNumber(
+        input,
+        ["threshold_pace_snapshot", "thresholdPaceSnapshot"],
       ),
       updated_at: nowIso(),
     });
@@ -897,6 +1067,34 @@ export class UserVaultDO extends DurableObject<Env> {
     if (Object.prototype.hasOwnProperty.call(input, "feel")) {
       updates.push("feel = ?");
       bindings.push(readNullableNumber(input, ["feel"]));
+    }
+    if (Object.prototype.hasOwnProperty.call(input, "strava_upload_status")
+      || Object.prototype.hasOwnProperty.call(input, "stravaUploadStatus")) {
+      const status = readString(
+        input,
+        ["strava_upload_status", "stravaUploadStatus"],
+        "not_connected",
+      );
+      if (!["not_connected", "pending", "uploaded", "failed", "skipped"].includes(status)) {
+        throw new Error("Invalid Strava upload status");
+      }
+      updates.push("strava_upload_status = ?");
+      bindings.push(status);
+    }
+    if (Object.prototype.hasOwnProperty.call(input, "strava_upload_id")
+      || Object.prototype.hasOwnProperty.call(input, "stravaUploadId")) {
+      updates.push("strava_upload_id = ?");
+      bindings.push(readNullableString(input, ["strava_upload_id", "stravaUploadId"]));
+    }
+    if (Object.prototype.hasOwnProperty.call(input, "strava_activity_id")
+      || Object.prototype.hasOwnProperty.call(input, "stravaActivityId")) {
+      updates.push("strava_activity_id = ?");
+      bindings.push(readNullableString(input, ["strava_activity_id", "stravaActivityId"]));
+    }
+    if (Object.prototype.hasOwnProperty.call(input, "strava_error")
+      || Object.prototype.hasOwnProperty.call(input, "stravaError")) {
+      updates.push("strava_error = ?");
+      bindings.push(readNullableString(input, ["strava_error", "stravaError"]));
     }
     if (updates.length === 0) return this.getRide(rideUuid);
     updates.push("updated_at = ?");
@@ -1075,16 +1273,44 @@ export class UserVaultDO extends DurableObject<Env> {
     const record = isRecord(input) ? input : {};
     const day = readString(input, ["day"], "");
     if (!isValidDay(day)) throw new Error("day must be YYYY-MM-DD");
-    const raw = isRecord(record.raw)
+    let raw = isRecord(record.raw)
       ? record.raw
       : isRecord(record.raw_json)
         ? record.raw_json
         : {};
+    const incomingSource = readString(
+      input,
+      ["source"],
+      "garmin_personal",
+    );
+    const existing = this.rows(
+      "SELECT * FROM daily_biometrics WHERE day = ?",
+      [day],
+    )[0];
+    let hrv = readNullableNumber(input, ["hrv_rmssd_ms", "hrvRmssdMs"]);
+    let restingHr = readNullableNumber(
+      input,
+      ["resting_hr_bpm", "restingHrBpm"],
+    );
+    let source = incomingSource;
+    if (existing
+      && rowString(existing, "source") === "polar_h10"
+      && incomingSource === "garmin_personal") {
+      hrv = typeof existing.hrv_rmssd_ms === "number"
+        ? existing.hrv_rmssd_ms
+        : hrv;
+      restingHr = typeof existing.resting_hr_bpm === "number"
+        ? existing.resting_hr_bpm
+        : restingHr;
+      source = "polar_h10";
+      const existingRaw = parseJson(existing.raw_json);
+      if (isRecord(existingRaw)) raw = existingRaw;
+    }
     this.upsert("daily_biometrics", "day", {
       day,
-      hrv_rmssd_ms: readNullableNumber(input, ["hrv_rmssd_ms", "hrvRmssdMs"]),
+      hrv_rmssd_ms: hrv,
       hrv_status: readNullableString(input, ["hrv_status", "hrvStatus"]),
-      resting_hr_bpm: readNullableNumber(input, ["resting_hr_bpm", "restingHrBpm"]),
+      resting_hr_bpm: restingHr,
       sleep_duration_s: readNullableNumber(input, ["sleep_duration_s", "sleepDurationS"]),
       sleep_deep_s: readNullableNumber(input, ["sleep_deep_s", "sleepDeepS"]),
       sleep_rem_s: readNullableNumber(input, ["sleep_rem_s", "sleepRemS"]),
@@ -1100,7 +1326,7 @@ export class UserVaultDO extends DurableObject<Env> {
       weight_kg: readNullableNumber(input, ["weight_kg", "weightKg"]),
       cycle_phase: readNullableString(input, ["cycle_phase", "cyclePhase"]),
       raw_json: JSON.stringify(raw),
-      source: readString(input, ["source"], "garmin_personal"),
+      source,
       updated_at: nowIso(),
     });
     const row = this.rows(
@@ -1199,18 +1425,45 @@ export class UserVaultDO extends DurableObject<Env> {
       provider,
       credentials,
     );
+    const existing = this.rows(
+      "SELECT * FROM provider_connections WHERE provider = ?",
+      [provider],
+    )[0];
+    const existingExpires = typeof existing?.expires_at === "number"
+      ? existing.expires_at
+      : null;
+    const hasMetadata = (keys: readonly string[]): boolean =>
+      keys.some((key) => Object.prototype.hasOwnProperty.call(metadata, key));
+    const expiresAt = hasMetadata(["expires_at", "expiresAt"])
+      ? readNullableNumber(metadata, ["expires_at", "expiresAt"])
+      : existingExpires;
+    const scope = hasMetadata(["scope"])
+      ? readString(metadata, ["scope"], "")
+      : existing ? rowString(existing, "scope") : "";
+    const externalAthleteId = hasMetadata([
+      "external_athlete_id",
+      "externalAthleteId",
+    ])
+      ? readNullableString(metadata, ["external_athlete_id", "externalAthleteId"])
+      : existing ? rowString(existing, "external_athlete_id") || null : null;
+    const lastSyncAt = hasMetadata(["last_sync_at", "lastSyncAt"])
+      ? readNullableString(metadata, ["last_sync_at", "lastSyncAt"])
+      : existing ? rowString(existing, "last_sync_at") || null : null;
+    const syncCursor = hasMetadata(["sync_cursor", "syncCursor"])
+      ? readNullableString(metadata, ["sync_cursor", "syncCursor"])
+      : existing ? rowString(existing, "sync_cursor") || null : null;
+    const lastError = hasMetadata(["last_error", "lastError"])
+      ? readNullableString(metadata, ["last_error", "lastError"])
+      : existing ? rowString(existing, "last_error") || null : null;
     this.upsert("provider_connections", "provider", {
       provider,
       credentials_encrypted: encrypted,
-      expires_at: readNullableNumber(metadata, ["expires_at", "expiresAt"]),
-      scope: readString(metadata, ["scope"], ""),
-      external_athlete_id: readNullableString(
-        metadata,
-        ["external_athlete_id", "externalAthleteId"],
-      ),
-      last_sync_at: readNullableString(metadata, ["last_sync_at", "lastSyncAt"]),
-      sync_cursor: readNullableString(metadata, ["sync_cursor", "syncCursor"]),
-      last_error: readNullableString(metadata, ["last_error", "lastError"]),
+      expires_at: expiresAt,
+      scope,
+      external_athlete_id: externalAthleteId,
+      last_sync_at: lastSyncAt,
+      sync_cursor: syncCursor,
+      last_error: lastError,
       updated_at: nowIso(),
     });
     return (await this.getProviderCredentials(provider)) ?? {};

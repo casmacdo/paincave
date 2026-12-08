@@ -139,3 +139,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 19:05 UTC — R2-03 (`in_progress` -> `done`)
 - Implemented Hono REST parity for athlete, workouts, calendar, rides, fitness, routes, and import; native R2 uploads, null PATCH semantics, route trim versioning, exact PMC, and sanitized Set-Cookie errors; task and repository verification pass
+
+## 2026-12-08 19:52 UTC — R2-04 (`in_progress` -> `done`)
+- Implemented Garmin/Strava routes and clients, UserVaultDO alarm chunking, Polar H10 preservation, and 401 retry coverage; task and repository verification pass
