@@ -21,7 +21,8 @@
     "trends": "Trends",
     "measurements": "Measurements",
     "settings": "Settings",
-    "trainer": "Trainer"
+    "trainer": "Trainer",
+    "back_to_overview": "Back to Overview"
   },
   "auth": {
     "sign_in": "Sign in",
@@ -34,6 +35,7 @@
     "not_configured": "Authentication is not configured.",
     "google_unavailable": "Google sign-in is unavailable.",
     "please_wait": "Please wait...",
+    "redirecting_google": "Redirecting to Google...",
     "error": "Sign-in could not be completed.",
     "sign_out": "Sign out"
   },
@@ -458,7 +460,21 @@
     "subtitle": "Training workspace.",
     "ride": "Ride",
     "routes": "Routes",
-    "bridge": "Bridge"
+    "bridge": "Bridge",
+    "bridge_subtitle": "Local WebSocket bridge and BLE sensors.",
+    "bridge_url": "Bridge WebSocket URL",
+    "bridge_connect": "Connect",
+    "bridge_reconnect": "Reconnect",
+    "preset_ble": "BLE (:8765)",
+    "preset_mock": "Mock (:18765)",
+    "scan_sensors": "Scan sensors",
+    "retry_uploads": "Retry uploads ({{count}})",
+    "sensor_trainer": "Trainer",
+    "sensor_hr": "Heart rate monitor",
+    "sensor_ready": "Ready",
+    "sensor_waiting": "Waiting",
+    "battery": "Battery: {{pct}}%",
+    "pending_uploads": "Pending uploads"
   },
   "ride": {
     "title": "Live Ride",

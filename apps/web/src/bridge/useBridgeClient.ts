@@ -312,12 +312,15 @@ export function useBridgeClient(
         true,
         Date.now(),
       );
+      const isLoadCommand =
+        command.type === "load_workout" || command.type === "load_route";
       const next = {
         ...transition.state,
-        pendingCommands: [
-          ...transition.state.pendingCommands,
-          command,
-        ],
+        pendingCommands: isLoadCommand
+          ? [command]
+          : command.type === "discard"
+            ? []
+            : transition.state.pendingCommands,
       };
       commitState(next);
       if (transition.persistDirty) {

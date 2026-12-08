@@ -21,7 +21,8 @@
     "trends": "Tendances",
     "measurements": "Mesures",
     "settings": "Réglages",
-    "trainer": "Entraîneur"
+    "trainer": "Entraîneur",
+    "back_to_overview": "Retour à la vue d'ensemble"
   },
   "auth": {
     "sign_in": "Connexion",
@@ -34,6 +35,7 @@
     "not_configured": "L'authentification n'est pas configurée.",
     "google_unavailable": "La connexion Google n'est pas disponible.",
     "please_wait": "Veuillez patienter...",
+    "redirecting_google": "Redirection vers Google...",
     "error": "Impossible de terminer la connexion.",
     "sign_out": "Se déconnecter"
   },
@@ -458,7 +460,21 @@
     "subtitle": "Espace de travail d'entraînement.",
     "ride": "Séance",
     "routes": "Parcours",
-    "bridge": "Pont"
+    "bridge": "Pont",
+    "bridge_subtitle": "Connexion locale WebSocket et capteurs BLE.",
+    "bridge_url": "Adresse WebSocket du pont",
+    "bridge_connect": "Connecter",
+    "bridge_reconnect": "Reconnecter",
+    "preset_ble": "BLE (:8765)",
+    "preset_mock": "Simulateur (:18765)",
+    "scan_sensors": "Rechercher les capteurs",
+    "retry_uploads": "Relancer les envois ({{count}})",
+    "sensor_trainer": "Entraîneur",
+    "sensor_hr": "Cardiofréquencemètre",
+    "sensor_ready": "Prêt",
+    "sensor_waiting": "En attente",
+    "battery": "Batterie : {{pct}} %",
+    "pending_uploads": "Envois en attente"
   },
   "ride": {
     "title": "Séance en direct",

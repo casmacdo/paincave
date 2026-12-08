@@ -8,30 +8,31 @@ import { useTranslation } from "react-i18next";
 import {
   BrowserRouter,
   Link,
-  NavLink,
   Navigate,
-  Outlet,
   Route,
   Routes,
   useLocation,
   useNavigate,
 } from "react-router-dom";
 
+import {
+  BridgeProvider,
+  useOptionalSharedBridge,
+} from "./bridge/BridgeContext";
 import { AuthScreen } from "./components/AuthScreen";
+import { PageHeader } from "./components/PageHeader";
+import { AthleteProvider } from "./context/AthleteContext";
 import { AnalyticsPage } from "./features/analytics/AnalyticsPage";
 import { CalendarPage } from "./features/calendar/CalendarPage";
 import { MeasurementsPage } from "./features/measurements/MeasurementsPage";
 import { OverviewPage } from "./features/overview/OverviewPage";
 import { RidePage } from "./features/ride/RidePage";
+import { TrainerBridgePanel } from "./features/ride/TrainerBridgePanel";
 import { RoutesPage } from "./features/routes/RoutesPage";
 import { SettingsPage } from "./features/settings/SettingsPage";
 import { WorkoutsPage } from "./features/workouts/WorkoutsPage";
 import { useAutoUpdate } from "./hooks/useAutoUpdate";
 import { apiClient, type AuthState } from "./lib/api";
-import {
-  changeAppLanguage,
-  SUPPORTED_LANGUAGES,
-} from "./lib/i18n";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -63,19 +64,10 @@ function legacyHashPath(hash: string): string | null {
   return null;
 }
 
-export function TrainerTabPane({ tab }: { tab: TrainerTab }) {
-  const { t } = useTranslation();
-  return (
-    <section className="trainer-pane" data-tab={tab}>
-      <h2>{t(`trainer.${tab}`)}</h2>
-      <p>{t("trainer.subtitle")}</p>
-    </section>
-  );
-}
-
 export function TrainerWorkspace() {
   const { t } = useTranslation();
   const location = useLocation();
+  const bridge = useOptionalSharedBridge();
   const tab: TrainerTab = location.pathname.endsWith("/routes")
     ? "routes"
     : location.pathname.endsWith("/bridge")
@@ -84,55 +76,75 @@ export function TrainerWorkspace() {
 
   return (
     <main
-      className="destination trainer-workspace"
+      className="pc-main trainer-workspace"
       data-testid="trainer-workspace"
       data-tab={tab}
     >
-      <header className="destination-header">
-        <p className="eyebrow">{t("nav.trainer")}</p>
-        <h1>{t("trainer.title")}</h1>
-        <p>{t("trainer.subtitle")}</p>
-      </header>
-      <nav className="segmented-nav" aria-label={t("trainer.title")}>
-        {TRAINER_TABS.map((trainerTab) => (
-          <Link
-            key={trainerTab}
-            to={`/trainer/${trainerTab}`}
-            className={
-              tab === trainerTab ? "segment-button active" : "segment-button"
-            }
-            aria-current={tab === trainerTab ? "page" : undefined}
-          >
-            {t(`trainer.${trainerTab}`)}
-          </Link>
-        ))}
-      </nav>
-      {tab === "bridge" ? <TrainerTabPane tab={tab} /> : null}
-      <Outlet />
+      <PageHeader
+        title={t("trainer.title")}
+        subtitle={t("trainer.subtitle")}
+        backTo="/overview"
+        actions={
+          <div className="flex flex-wrap items-center gap-3">
+            <span
+              className={
+                bridge?.connected ? "pc-pill pc-pill-green" : "pc-pill pc-pill-red"
+              }
+            >
+              <span
+                className={
+                  bridge?.connected
+                    ? "pc-dot pc-dot-online"
+                    : "pc-dot pc-dot-offline"
+                }
+                aria-hidden="true"
+              />
+              {bridge?.connected ? t("ride.connected") : t("ride.disconnected")}
+            </span>
+            <nav className="pc-segmented" aria-label={t("trainer.title")}>
+              {TRAINER_TABS.map((trainerTab) => (
+                <Link
+                  key={trainerTab}
+                  to={`/trainer/${trainerTab}`}
+                  className={
+                    tab === trainerTab
+                      ? "pc-segment-btn active"
+                      : "pc-segment-btn"
+                  }
+                  aria-current={tab === trainerTab ? "page" : undefined}
+                >
+                  {t(`trainer.${trainerTab}`)}
+                </Link>
+              ))}
+            </nav>
+          </div>
+        }
+      />
+
+      <div className={tab === "ride" ? undefined : "hidden"} aria-hidden={tab !== "ride"}>
+        <RidePage authenticated />
+      </div>
+      {tab === "routes" ? <RoutesPage /> : null}
+      {tab === "bridge" ? <TrainerBridgePanel /> : null}
     </main>
   );
 }
 
-interface PageProps {
-  pageKey:
-    | "overview"
-    | "workouts"
-    | "calendar"
-    | "trends"
-    | "measurements"
-    | "settings";
-}
-
-export function DestinationPage({ pageKey }: PageProps) {
-  const { t } = useTranslation();
+function CalendarRoute() {
+  const navigate = useNavigate();
+  const bridge = useOptionalSharedBridge();
   return (
-    <main className="destination">
-      <header className="destination-header">
-        <p className="eyebrow">{t("app.name")}</p>
-        <h1>{t(`pages.${pageKey}.title`)}</h1>
-        <p>{t(`pages.${pageKey}.subtitle`)}</p>
-      </header>
-    </main>
+    <CalendarPage
+      onLoadTrainer={(workout) => {
+        if (bridge && workout?.id) {
+          void bridge.launchWorkoutOnTrainer(workout.id, {
+            workoutName: workout.name,
+          });
+          return;
+        }
+        navigate("/trainer/ride");
+      }}
+    />
   );
 }
 
@@ -152,72 +164,27 @@ function AppRoutes() {
       <Route path="/" element={<Navigate to="/overview" replace />} />
       <Route path="/overview" element={<OverviewPage />} />
       <Route path="/workouts" element={<WorkoutsPage />} />
-      <Route
-        path="/calendar"
-        element={<CalendarPage onLoadTrainer={() => navigate("/trainer/ride")} />}
-      />
+      <Route path="/calendar" element={<CalendarRoute />} />
       <Route path="/trends" element={<AnalyticsPage />} />
       <Route path="/measurements" element={<MeasurementsPage />} />
       <Route path="/settings" element={<SettingsPage />} />
-      <Route path="/trainer" element={<TrainerWorkspace />}>
-        <Route index element={<Navigate to="ride" replace />} />
-        <Route path="ride" element={<RidePage authenticated />} />
-        <Route path="routes" element={<RoutesPage />} />
-        <Route path="bridge" element={null} />
-      </Route>
+      <Route path="/trainer/*" element={<TrainerWorkspace />} />
       <Route path="*" element={<Navigate to="/overview" replace />} />
     </Routes>
   );
 }
 
-function LanguageToggle() {
-  const { t, i18n } = useTranslation();
-  return (
-    <div className="language-toggle compact" aria-label={t("common.language")}>
-      {SUPPORTED_LANGUAGES.map((language) => (
-        <button
-          type="button"
-          className={
-            i18n.resolvedLanguage === language ||
-            i18n.language?.startsWith(language)
-              ? "language-button active"
-              : "language-button"
-          }
-          aria-pressed={i18n.resolvedLanguage === language}
-          onClick={() => void changeAppLanguage(language)}
-          key={language}
-        >
-          {language === "fr-CA" ? "FR" : "EN"}
-        </button>
-      ))}
-    </div>
-  );
-}
-
-function AppShell({ authState }: { authState: AuthState }) {
-  const { t } = useTranslation();
+function AppShell() {
   useAutoUpdate();
 
   return (
-    <div className="app-shell">
-      <header className="app-header">
-        <Link className="brand app-brand" to="/overview">
-          <span className="brand-mark" aria-hidden="true" />
-          <strong>{t("app.name")}</strong>
-        </Link>
-        <nav className="primary-nav" aria-label={t("nav.overview")}>
-          <NavLink to="/overview">{t("nav.overview")}</NavLink>
-          <NavLink to="/calendar">{t("nav.calendar")}</NavLink>
-          <NavLink to="/workouts">{t("nav.workouts")}</NavLink>
-          <NavLink to="/trends">{t("nav.trends")}</NavLink>
-          <NavLink to="/measurements">{t("nav.measurements")}</NavLink>
-          <NavLink to="/trainer/ride">{t("nav.trainer")}</NavLink>
-          <NavLink to="/settings">{t("nav.settings")}</NavLink>
-        </nav>
-        <LanguageToggle />
-      </header>
-      <AppRoutes />
-    </div>
+    <AthleteProvider>
+      <BridgeProvider authenticated>
+        <div className="pc-shell">
+          <AppRoutes />
+        </div>
+      </BridgeProvider>
+    </AthleteProvider>
   );
 }
 
@@ -247,7 +214,7 @@ export function AuthGate() {
     );
   }
 
-  return <AppShell authState={session.data} />;
+  return <AppShell />;
 }
 
 export function App() {

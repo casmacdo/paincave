@@ -30,6 +30,16 @@ export type UploadStatusUpdateView = {
   pendingUploads: number;
 };
 
+export interface RoutePositionView {
+  distance_m: number;
+  lat_deg: number;
+  lon_deg: number;
+  elevation_m: number;
+  grade_pct: number;
+  bearing_deg: number;
+  speed_kph: number;
+}
+
 export interface PersistedBridgeSession {
   loadedWorkoutName: string | null;
   loadedSteps: FlattenedStep[];
@@ -40,6 +50,7 @@ export interface PersistedBridgeSession {
 export interface BridgeSnapshot {
   connected: boolean;
   telemetry: BridgeTelemetry | null;
+  routePosition: RoutePositionView | null;
   summaryPreview: RideSummaryPreview | null;
   lastSaved: RideSavedView | null;
   lastUploadUpdate: UploadStatusUpdateView | null;
@@ -143,6 +154,7 @@ export function createBridgeInitialState(
     snapshot: {
       connected: false,
       telemetry: null,
+      routePosition: null,
       summaryPreview: null,
       lastSaved: null,
       lastUploadUpdate: null,
@@ -190,6 +202,7 @@ export function applyBridgeEvent(
   let snapshot = copySnapshot(state);
   let sawNonIdleState = state.sawNonIdleState;
   let localLoadAtMs = state.localLoadAtMs;
+  let pendingCommands = state.pendingCommands;
   let persistDirty = false;
 
   if (event.type === "session_state") {
@@ -197,7 +210,7 @@ export function applyBridgeEvent(
       event.workout_name === null &&
       event.steps.length === 0 &&
       event.route === null;
-    if (!remoteIdle || state.pendingCommands.length === 0) {
+    if (!remoteIdle || pendingCommands.length === 0) {
       snapshot = {
         ...snapshot,
         loadedWorkoutName: event.workout_name,
@@ -206,22 +219,39 @@ export function applyBridgeEvent(
         liveHistory: event.history.slice(
           Math.max(0, event.history.length - MAX_HISTORY_POINTS),
         ),
+        routePosition: remoteIdle ? null : snapshot.routePosition,
       };
       persistDirty = true;
     }
+    if (!remoteIdle) {
+      pendingCommands = [];
+    }
+  } else if (event.type === "route_position") {
+    snapshot.routePosition = {
+      distance_m: event.distance_m,
+      lat_deg: event.lat_deg,
+      lon_deg: event.lon_deg,
+      elevation_m: event.elevation_m,
+      grade_pct: event.grade_pct,
+      bearing_deg: event.bearing_deg,
+      speed_kph: event.speed_kph,
+    };
   } else if (event.type === "telemetry") {
     if (event.state !== "idle") {
       sawNonIdleState = true;
       localLoadAtMs = 0;
+      pendingCommands = [];
     }
 
     if (event.state === "idle") {
+      const staleLoad =
+        localLoadAtMs > 0 && nowMs - localLoadAtMs > 2500;
+      if (staleLoad) {
+        pendingCommands = [];
+      }
       const shouldClear =
-        state.pendingCommands.length === 0 &&
-        (sawNonIdleState ||
-          (state.localLoadAtMs > 0 &&
-            nowMs - state.localLoadAtMs > 2500) ||
-          state.localLoadAtMs === 0);
+        pendingCommands.length === 0 &&
+        (sawNonIdleState || staleLoad || localLoadAtMs === 0);
       snapshot.telemetry = event;
       if (shouldClear) {
         sawNonIdleState = false;
@@ -229,6 +259,7 @@ export function applyBridgeEvent(
         snapshot.loadedSteps = [];
         snapshot.loadedRoute = null;
         snapshot.liveHistory = [];
+        snapshot.routePosition = null;
         persistDirty = true;
       }
     } else if (event.state === "running" || event.state === "auto_paused") {
@@ -318,6 +349,7 @@ export function applyBridgeEvent(
     state: {
       ...state,
       snapshot,
+      pendingCommands,
       sawNonIdleState,
       localLoadAtMs,
     },
@@ -374,6 +406,7 @@ export function prepareBridgeCommand(
     snapshot.loadedSteps = [];
     snapshot.loadedRoute = null;
     snapshot.liveHistory = [];
+    snapshot.routePosition = null;
     snapshot.summaryPreview = null;
     persistDirty = true;
   } else if (command.type === "pause" && snapshot.telemetry) {

@@ -417,4 +417,111 @@ describe("Core REST parity", () => {
     );
     expect(rebuild.status).toBe(200);
   });
+
+  it("flattens workouts into FlattenedStep[] and caches route imagery manifests in R2", async () => {
+    const cookie = await login();
+    const created = await exports.default.fetch(
+      new Request("http://127.0.0.1:8787/api/workouts", {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          schema_version: 1,
+          name: "Repeat Flatten",
+          category: "threshold",
+          sport: "cycling",
+          steps: [
+            { type: "ramp", duration_s: 300, start_ftp: 0.5, end_ftp: 0.75, label: "Warmup" },
+            {
+              type: "repeat",
+              count: 2,
+              steps: [
+                { type: "steady", duration_s: 120, target_ftp: 1.0, label: "Work" },
+                { type: "steady", duration_s: 60, target_ftp: 0.55, label: "Rest" },
+              ],
+            },
+          ],
+        }),
+      }),
+    );
+    expect(created.status).toBe(201);
+    const createdBody = await created.json<{ workout: { id: string } }>();
+
+    const flattened = await exports.default.fetch(
+      new Request(`http://127.0.0.1:8787/api/workouts/${createdBody.workout.id}/flattened`, {
+        headers: { Cookie: cookie },
+      }),
+    );
+    expect(flattened.status).toBe(200);
+    const flatBody = await flattened.json<{
+      total_duration_s: number;
+      steps: Array<{
+        step_index: number;
+        start_offset_s: number;
+        duration_s: number;
+        watts_start: number | null;
+        watts_end: number | null;
+        is_work_interval: boolean;
+      }>;
+    }>();
+    expect(flatBody.total_duration_s).toBe(660);
+    expect(flatBody.steps).toHaveLength(5);
+    expect(flatBody.steps[0]?.start_offset_s).toBe(0);
+    expect(flatBody.steps[1]?.start_offset_s).toBe(300);
+    expect(flatBody.steps[1]?.is_work_interval).toBe(true);
+    expect(flatBody.steps[4]?.step_index).toBe(4);
+
+    const gpx = `<?xml version="1.0"?><gpx version="1.1"><trk><name>Imagery Route</name><trkseg>
+      <trkpt lat="45.5000" lon="-73.6000"><ele>100</ele></trkpt>
+      <trkpt lat="45.5020" lon="-73.5980"><ele>115</ele></trkpt>
+    </trkseg></trk></gpx>`;
+    const imported = await exports.default.fetch(
+      new Request("http://127.0.0.1:8787/api/routes/gpx", {
+        method: "POST",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "Imagery Route", gpx_xml: gpx }),
+      }),
+    );
+    expect(imported.status).toBe(201);
+    const routeBody = await imported.json<{ route: { id: string } }>();
+    const routeId = routeBody.route.id;
+
+    const missing = await exports.default.fetch(
+      new Request(`http://127.0.0.1:8787/api/routes/${routeId}/imagery`, {
+        headers: { Cookie: cookie },
+      }),
+    );
+    expect(missing.status).toBe(404);
+    await missing.text();
+
+    const saved = await exports.default.fetch(
+      new Request(`http://127.0.0.1:8787/api/routes/${routeId}/imagery`, {
+        method: "PUT",
+        headers: { Cookie: cookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "mapillary",
+          coverage_pct: 80,
+          frames: [
+            {
+              distance_m: 0,
+              image_id: "img-1",
+              thumb_url: "https://images.mapillary.com/thumb-1.jpg",
+              image_url: "https://images.mapillary.com/img-1.jpg",
+              compass_deg: 45,
+              is_pano: true,
+            },
+          ],
+        }),
+      }),
+    );
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toMatchObject({ ok: true, coverage_pct: 80, frame_count: 1 });
+
+    const loaded = await exports.default.fetch(
+      new Request(`http://127.0.0.1:8787/api/routes/${routeId}/imagery`, {
+        headers: { Cookie: cookie },
+      }),
+    );
+    expect(loaded.status).toBe(200);
+    expect(await loaded.json()).toMatchObject({ provider: "mapillary", coverage_pct: 80 });
+  });
 });

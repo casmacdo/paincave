@@ -1,6 +1,10 @@
 import type { Hono } from "hono";
 
 import { verifyMutationCsrf } from "../lib/csrf";
+import {
+  registerRouteImageryRoutes,
+  routeImageryR2Key,
+} from "./routeImagery";
 import type { WorkerEnv } from "../lib/types";
 import {
   AppError,
@@ -492,6 +496,8 @@ export function registerRouteRoutes(
     });
   });
 
+  registerRouteImageryRoutes(app, env);
+
   app.get("/api/routes/:id", async (context) => {
     const userId = await requireUiUserId(env, context.req.raw);
     const id = decodeURIComponent(context.req.param("id"));
@@ -519,6 +525,7 @@ export function registerRouteRoutes(
     const key = readString(row, ["r2_route_key", "r2RouteKey"]);
     await stub.deleteRoute(id);
     if (key) await env.RIDES_BUCKET.delete(key);
+    await env.RIDES_BUCKET.delete(routeImageryR2Key(userId, id)).catch(() => undefined);
     return jsonResponse(200, { ok: true });
   });
 

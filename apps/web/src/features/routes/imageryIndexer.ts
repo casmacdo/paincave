@@ -538,7 +538,10 @@ export async function cacheRouteImageryManifest(
     const fetchImplementation = options.fetchImplementation ?? globalThis.fetch;
     const response = await fetchImplementation(endpoint, {
       method: "PUT",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+      },
       body: JSON.stringify({ r2_key: r2Key, manifest }),
     });
     return response.ok;

@@ -160,6 +160,11 @@ export function LiveWorkoutChart({
   useEffect(() => {
     const container = chartRef.current;
     if (!container) return;
+    try {
+      if (!document.createElement("canvas").getContext("2d")) return;
+    } catch {
+      return;
+    }
 
     const width = Math.max(280, container.clientWidth || 600);
     const options: uPlot.Options = {

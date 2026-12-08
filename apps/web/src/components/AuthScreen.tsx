@@ -29,7 +29,17 @@ function getGoogleReturnTo(): string {
     return sanitizeReturnTo(requested);
   }
   const hash = window.location.hash.trim();
-  if (hash.startsWith("#/") || hash.startsWith("#trainer") || hash.startsWith("#overview")) {
+  const legacyPrefixes = [
+    "#/",
+    "#trainer",
+    "#overview",
+    "#calendar",
+    "#workouts",
+    "#trends",
+    "#measurements",
+    "#settings",
+  ];
+  if (legacyPrefixes.some((prefix) => hash.startsWith(prefix))) {
     const legacyPath = hash.startsWith("#/") ? hash.slice(1) : `/${hash.slice(1)}`;
     return sanitizeReturnTo(legacyPath);
   }
@@ -164,7 +174,7 @@ export function AuthScreen({
             disabled={busy}
             onClick={() => void handleGoogle()}
           >
-            {busy ? t("auth.please_wait") : t("auth.google")}
+            {busy ? t("auth.redirecting_google") : t("auth.google")}
           </button>
         )}
       </section>

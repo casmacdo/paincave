@@ -382,27 +382,120 @@ export function registerWorkoutRoutes(
     const thresholds = await stub.listThresholds();
     const ftp = typeof thresholds[0]?.ftp_watts === "number"
       ? thresholds[0].ftp_watts
-      : 200;
-    const steps: unknown[] = [];
+      : 250;
+    const steps: Array<{
+      step_index: number;
+      label: string;
+      start_offset_s: number;
+      duration_s: number;
+      mode: "erg" | "slope" | "resistance";
+      watts_start: number | null;
+      watts_end: number | null;
+      grade_pct: number | null;
+      resistance_pct: number | null;
+      cadence_rpm: number | null;
+      text_cue: string | null;
+      is_work_interval: boolean;
+    }> = [];
+    let offset = 0;
     const flat = (step: unknown): void => {
       if (!isRecord(step)) return;
       if (step.type === "repeat") {
-        const count = typeof step.count === "number" ? step.count : 1;
+        const count = typeof step.count === "number" ? Math.max(1, Math.floor(step.count)) : 1;
         const nested = Array.isArray(step.steps) ? step.steps : [];
         for (let repeat = 0; repeat < count; repeat += 1) nested.forEach(flat);
         return;
       }
-      const duration = typeof step.duration_s === "number" ? step.duration_s : 0;
-      const watts = typeof step.target_watts === "number"
-        ? step.target_watts
-        : typeof step.target_ftp === "number"
-          ? step.target_ftp * ftp
-          : ftp;
-      steps.push({
-        duration_s: duration,
-        target_watts: watts,
-        mode: "erg",
-      });
+      const duration = typeof step.duration_s === "number" && step.duration_s > 0
+        ? Math.round(step.duration_s)
+        : 0;
+      if (duration <= 0) return;
+      const stepIndex = steps.length;
+      const label = typeof step.label === "string" && step.label.trim().length > 0
+        ? step.label.trim()
+        : `Step ${stepIndex + 1}`;
+      const cadenceRpm = typeof step.cadence_rpm === "number"
+        ? Math.round(step.cadence_rpm)
+        : null;
+      const textCue = typeof step.text_cue === "string" && step.text_cue.trim().length > 0
+        ? step.text_cue.trim()
+        : null;
+
+      if (step.type === "ramp") {
+        const startWatts = typeof step.start_watts === "number"
+          ? Math.round(step.start_watts)
+          : Math.round((typeof step.start_ftp === "number" ? step.start_ftp : 0.5) * ftp);
+        const endWatts = typeof step.end_watts === "number"
+          ? Math.round(step.end_watts)
+          : Math.round((typeof step.end_ftp === "number" ? step.end_ftp : 0.75) * ftp);
+        steps.push({
+          step_index: stepIndex,
+          label,
+          start_offset_s: offset,
+          duration_s: duration,
+          mode: "erg",
+          watts_start: startWatts,
+          watts_end: endWatts,
+          grade_pct: null,
+          resistance_pct: null,
+          cadence_rpm: cadenceRpm,
+          text_cue: textCue,
+          is_work_interval: Math.max(startWatts, endWatts) >= Math.round(0.8 * ftp),
+        });
+      } else if (step.type === "slope") {
+        const gradePct = typeof step.grade_pct === "number" ? step.grade_pct : 0;
+        steps.push({
+          step_index: stepIndex,
+          label,
+          start_offset_s: offset,
+          duration_s: duration,
+          mode: "slope",
+          watts_start: null,
+          watts_end: null,
+          grade_pct: gradePct,
+          resistance_pct: null,
+          cadence_rpm: cadenceRpm,
+          text_cue: textCue,
+          is_work_interval: gradePct >= 4,
+        });
+      } else if (step.type === "free_ride") {
+        const resistancePct = typeof step.resistance_pct === "number"
+          ? Math.round(step.resistance_pct)
+          : 20;
+        steps.push({
+          step_index: stepIndex,
+          label,
+          start_offset_s: offset,
+          duration_s: duration,
+          mode: "resistance",
+          watts_start: null,
+          watts_end: null,
+          grade_pct: null,
+          resistance_pct: resistancePct,
+          cadence_rpm: cadenceRpm,
+          text_cue: textCue,
+          is_work_interval: false,
+        });
+      } else {
+        const targetWatts = typeof step.target_watts === "number"
+          ? Math.round(step.target_watts)
+          : Math.round((typeof step.target_ftp === "number" ? step.target_ftp : 0.65) * ftp);
+        steps.push({
+          step_index: stepIndex,
+          label,
+          start_offset_s: offset,
+          duration_s: duration,
+          mode: "erg",
+          watts_start: targetWatts,
+          watts_end: targetWatts,
+          grade_pct: null,
+          resistance_pct: null,
+          cadence_rpm: cadenceRpm,
+          text_cue: textCue,
+          is_work_interval: targetWatts >= Math.round(0.8 * ftp),
+        });
+      }
+      offset += duration;
     };
     if (Array.isArray(specValue.steps)) specValue.steps.forEach(flat);
     return jsonResponse(200, {
@@ -410,6 +503,7 @@ export function registerWorkoutRoutes(
       name: readString(specValue, ["name"]),
       sport: readString(specValue, ["sport"], "cycling"),
       ftp_watts: ftp,
+      total_duration_s: offset,
       steps,
     });
   });
