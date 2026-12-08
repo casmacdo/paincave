@@ -118,3 +118,6 @@ This file is an append-only handoff log maintained by `scripts/update-task.mjs` 
 
 ## 2026-12-08 15:53 UTC — R1-02 (`in_progress` -> `done`)
 - Implemented the post-auth bridge WebSocket state machine with 10-second sessionStorage throttling and reconnect cleanup, uPlot Live Ride HUD with stable SIM controls and unified y-axis, cached audio/WakeLock/keyboard shortcuts, and bounded Retry Upload finish modal; R1-02 task verification and full verify.sh pass
+
+## 2026-12-08 16:13 UTC — R1-03 (`in_progress` -> `done`)
+- Implemented localized workout library, focus-safe interval editor, ZWO/ERG/MRC import, FIT/ZWO/ERG/MRC export, and optimistic duplicate/archive flows with Vitest coverage; task and repository verification pass

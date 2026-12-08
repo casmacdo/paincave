@@ -60,6 +60,192 @@
       "subtitle": "Configurez votre profil et vos intégrations."
     }
   },
+  "workouts": {
+    "library": "Bibliothèque de séances",
+    "new_template": "Modèle rapide",
+    "import": "Importer",
+    "import_hint": "ZWO, ERG ou MRC",
+    "search_placeholder": "Rechercher une séance...",
+    "filter": {
+      "search": "Recherche",
+      "sport": "Sport",
+      "category": "Catégorie",
+      "sort": "Tri",
+      "all_sports": "Tous les sports",
+      "all_categories": "Toutes les catégories",
+      "recent": "Plus récentes",
+      "name": "Nom",
+      "duration": "Durée"
+    },
+    "sports": {
+      "all": "Tous",
+      "cycling": "Cyclisme",
+      "running": "Course",
+      "strength": "Musculation"
+    },
+    "categories": {
+      "recovery": "Récupération",
+      "endurance": "Endurance",
+      "tempo": "Tempo",
+      "sweet_spot": "Seuil doux",
+      "threshold": "Seuil",
+      "vo2max": "VO2 max",
+      "anaerobic": "Anaérobie",
+      "sprint": "Sprint",
+      "test": "Test",
+      "custom": "Personnalisée",
+      "easy": "Facile",
+      "long_run": "Sortie longue",
+      "intervals": "Intervalles",
+      "hills": "Côtes",
+      "strides": "Foulées",
+      "race": "Course",
+      "full_body": "Corps entier",
+      "lower_body": "Bas du corps",
+      "upper_body": "Haut du corps",
+      "core_stability": "Gainage",
+      "power_plyo": "Puissance-plyométrie",
+      "mobility_prehab": "Mobilité-préhabilitation"
+    },
+    "actions": {
+      "quick_templates": "Modèles rapides",
+      "create": "Créer",
+      "duplicate": "Dupliquer",
+      "archive": "Archiver",
+      "edit": "Modifier",
+      "save": "Enregistrer les modifications",
+      "cancel": "Annuler",
+      "export_fit": "Télécharger FIT",
+      "export_zwo": "Télécharger ZWO",
+      "export_erg": "Télécharger ERG",
+      "export_mrc": "Télécharger MRC"
+    },
+    "builder": {
+      "title": "Modèles rapides",
+      "subtitle": "Choisissez un modèle puis ajustez ses paramètres.",
+      "name": "Nom",
+      "minutes": "Durée (minutes)",
+      "target": "Cible FTP (%)",
+      "intervals": "Intervalles",
+      "create": "Créer la séance"
+    },
+    "templates": {
+      "sweet_spot": {
+        "name": "Seuil doux 3 × 10",
+        "description": "Blocs progressifs autour du seuil doux.",
+        "default_name": "Seuil doux 3 × 10"
+      },
+      "vo2max": {
+        "name": "VO2 max 5 × 3",
+        "description": "Intervalles courts à haute intensité.",
+        "default_name": "VO2 max 5 × 3"
+      },
+      "endurance": {
+        "name": "Endurance continue",
+        "description": "Effort aérobie stable et confortable.",
+        "default_name": "Sortie d'endurance"
+      },
+      "easy_run": {
+        "name": "Course facile",
+        "description": "Course continue à allure facile.",
+        "default_name": "Course facile"
+      },
+      "running_intervals": {
+        "name": "Intervalles course",
+        "description": "Intervalles avec récupération active.",
+        "default_name": "Intervalles course"
+      },
+      "full_body": {
+        "name": "Musculation corps entier",
+        "description": "Séance complète avec main, tirage et gainage.",
+        "default_name": "Corps entier"
+      },
+      "steps": {
+        "warmup": "Échauffement",
+        "work": "Effort",
+        "recovery": "Récupération",
+        "cooldown": "Retour au calme",
+        "main_set": "Bloc principal"
+      },
+      "exercises": {
+        "squat": "Squat",
+        "hinge": "Charnière de hanche",
+        "push": "Poussée",
+        "pull": "Traction",
+        "core": "Gainage"
+      }
+    },
+    "editor": {
+      "title": "Éditeur d'intervalles",
+      "description": "Description",
+      "duration": "Durée (secondes)",
+      "target_mode": "Mode de cible",
+      "steady_ftp": "FTP stable (%)",
+      "steady_watts": "Watts stables",
+      "ramp_ftp": "Rampe FTP (%)",
+      "ramp_watts": "Rampe en watts",
+      "start_ftp": "FTP initial (%)",
+      "end_ftp": "FTP final (%)",
+      "start_watts": "Watts initiaux",
+      "end_watts": "Watts finaux",
+      "grade": "Pente (%)",
+      "resistance": "Résistance (%)",
+      "cadence": "Cadence (tr/min)",
+      "label": "Étiquette",
+      "apply": "Appliquer",
+      "close": "Fermer",
+      "free_ride": "Rouler librement"
+    },
+    "validation": {
+      "name_required": "Le nom de la séance est requis.",
+      "name_too_long": "Le nom ne peut dépasser 120 caractères.",
+      "description_too_long": "La description ne peut dépasser 1000 caractères.",
+      "no_steps": "La séance doit contenir au moins un intervalle.",
+      "step_limit": "La séance ne peut dépasser 100 étapes.",
+      "invalid_duration": "La durée doit être comprise entre 5 et 14 400 secondes.",
+      "invalid_target": "Le mode de cible est invalide.",
+      "invalid_cadence": "La cadence doit être comprise entre 40 et 140 tr/min.",
+      "ftp_range": "La cible FTP doit être comprise entre 1 % et 300 %.",
+      "ramp_range": "Les deux cibles FTP doivent être comprises entre 1 % et 300 %.",
+      "watts_range": "La cible doit être comprise entre 1 et 2500 watts.",
+      "ramp_watts_range": "Les deux cibles en watts doivent être comprises entre 1 et 2500 watts.",
+      "grade_range": "La pente doit être comprise entre -10 % et 20 %.",
+      "resistance_range": "La résistance doit être comprise entre 0 % et 100 %. ",
+      "import_format": "Le format du fichier importé est invalide."
+    },
+    "import_errors": {
+      "file_too_large": "Le fichier dépasse la limite de 512 ko.",
+      "invalid_zwo": "Le fichier ZWO est invalide ou incomplet.",
+      "no_steps": "Aucun intervalle valide n'a été trouvé dans le fichier.",
+      "no_course_data": "Aucune donnée de parcours valide n'a été trouvée.",
+      "unsupported_format": "Choisissez un fichier ZWO, ERG ou MRC.",
+      "export_failed": "Impossible de télécharger cette séance.",
+      "download_unavailable": "Le téléchargement n'est pas disponible dans ce navigateur.",
+      "default_name": "Séance importée"
+    },
+    "status": {
+      "loaded": "Séances chargées.",
+      "created": "Séance créée.",
+      "updated": "Séance enregistrée.",
+      "duplicated": "Séance dupliquée.",
+      "archived": "Séance archivée.",
+      "imported": "Séance importée.",
+      "load_failed": "Impossible de charger la bibliothèque.",
+      "save_failed": "Impossible d'enregistrer la séance.",
+      "duplicate_failed": "Impossible de dupliquer la séance.",
+      "archive_failed": "Impossible d'archiver la séance.",
+      "import_failed": "Impossible d'importer la séance.",
+      "export_failed": "Impossible de télécharger la séance.",
+      "no_workouts": "Aucune séance ne correspond à ces filtres.",
+      "copy_name": "{{name}} — copie"
+    },
+    "card": {
+      "duration": "Durée",
+      "minutes": "min",
+      "sport": "Sport",
+      "category": "Catégorie"
+    }
+  },
   "trainer": {
     "title": "Entraîneur",
     "subtitle": "Espace de travail d'entraînement.",

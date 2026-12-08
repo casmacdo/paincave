@@ -913,11 +913,13 @@
       "milestone": "R1",
       "roadmap_doc": "docs/roadmap/02-frontend-react-vite.md",
       "title": "Implement Workouts library, localized Quick Templates, and focus-safe Interval Editor",
-      "status": "pending",
+      "status": "done",
       "depends_on": [
         "R1-01"
       ],
       "verify_cmd": "npm --workspace apps/web run typecheck && npm --workspace apps/web run test",
+      "notes": "Implemented localized workout library, focus-safe interval editor, ZWO/ERG/MRC import, FIT/ZWO/ERG/MRC export, and optimistic duplicate/archive flows with Vitest coverage; task and repository verification pass",
+      "updated_at": "2026-12-08T16:13:49.150Z",
       "acceptance_criteria": [
         "Controlled interval editor inputs never unmount or lose focus on keystrokes",
         "All Quick Templates and validation errors are localized in fr-CA and en",

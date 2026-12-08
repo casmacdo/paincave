@@ -60,6 +60,192 @@
       "subtitle": "Configure your profile and integrations."
     }
   },
+  "workouts": {
+    "library": "Workout library",
+    "new_template": "Quick template",
+    "import": "Import",
+    "import_hint": "ZWO, ERG or MRC",
+    "search_placeholder": "Search workouts...",
+    "filter": {
+      "search": "Search",
+      "sport": "Sport",
+      "category": "Category",
+      "sort": "Sort",
+      "all_sports": "All sports",
+      "all_categories": "All categories",
+      "recent": "Most recent",
+      "name": "Name",
+      "duration": "Duration"
+    },
+    "sports": {
+      "all": "All",
+      "cycling": "Cycling",
+      "running": "Running",
+      "strength": "Strength"
+    },
+    "categories": {
+      "recovery": "Recovery",
+      "endurance": "Endurance",
+      "tempo": "Tempo",
+      "sweet_spot": "Sweet spot",
+      "threshold": "Threshold",
+      "vo2max": "VO2 max",
+      "anaerobic": "Anaerobic",
+      "sprint": "Sprint",
+      "test": "Test",
+      "custom": "Custom",
+      "easy": "Easy",
+      "long_run": "Long run",
+      "intervals": "Intervals",
+      "hills": "Hills",
+      "strides": "Strides",
+      "race": "Race",
+      "full_body": "Full body",
+      "lower_body": "Lower body",
+      "upper_body": "Upper body",
+      "core_stability": "Core stability",
+      "power_plyo": "Power and plyometrics",
+      "mobility_prehab": "Mobility and prehab"
+    },
+    "actions": {
+      "quick_templates": "Quick Templates",
+      "create": "Create",
+      "duplicate": "Duplicate",
+      "archive": "Archive",
+      "edit": "Edit",
+      "save": "Save changes",
+      "cancel": "Cancel",
+      "export_fit": "Download FIT",
+      "export_zwo": "Download ZWO",
+      "export_erg": "Download ERG",
+      "export_mrc": "Download MRC"
+    },
+    "builder": {
+      "title": "Quick Templates",
+      "subtitle": "Choose a template and adjust its parameters.",
+      "name": "Name",
+      "minutes": "Duration (minutes)",
+      "target": "FTP target (%)",
+      "intervals": "Intervals",
+      "create": "Create workout"
+    },
+    "templates": {
+      "sweet_spot": {
+        "name": "Sweet Spot 3 × 10",
+        "description": "Progressive blocks around sweet-spot intensity.",
+        "default_name": "Sweet Spot 3 × 10"
+      },
+      "vo2max": {
+        "name": "VO2 Max 5 × 3",
+        "description": "Short, high-intensity interval blocks.",
+        "default_name": "VO2 Max 5 × 3"
+      },
+      "endurance": {
+        "name": "Endurance Ride",
+        "description": "A steady, comfortable aerobic effort.",
+        "default_name": "Endurance Ride"
+      },
+      "easy_run": {
+        "name": "Easy Run",
+        "description": "A continuous run at easy effort.",
+        "default_name": "Easy Run"
+      },
+      "running_intervals": {
+        "name": "Running Intervals",
+        "description": "Running intervals with active recovery.",
+        "default_name": "Running Intervals"
+      },
+      "full_body": {
+        "name": "Full-Body Strength",
+        "description": "A complete session with squat, hinge, push, pull and core.",
+        "default_name": "Full-Body Strength"
+      },
+      "steps": {
+        "warmup": "Warmup",
+        "work": "Work",
+        "recovery": "Recovery",
+        "cooldown": "Cooldown",
+        "main_set": "Main Set"
+      },
+      "exercises": {
+        "squat": "Squat",
+        "hinge": "Hinge",
+        "push": "Push",
+        "pull": "Pull",
+        "core": "Core"
+      }
+    },
+    "editor": {
+      "title": "Interval Editor",
+      "description": "Description",
+      "duration": "Duration (seconds)",
+      "target_mode": "Target mode",
+      "steady_ftp": "Steady FTP (%)",
+      "steady_watts": "Steady watts",
+      "ramp_ftp": "FTP ramp (%)",
+      "ramp_watts": "Watts ramp",
+      "start_ftp": "Start FTP (%)",
+      "end_ftp": "End FTP (%)",
+      "start_watts": "Start watts",
+      "end_watts": "End watts",
+      "grade": "Grade (%)",
+      "resistance": "Resistance (%)",
+      "cadence": "Cadence (rpm)",
+      "label": "Label",
+      "apply": "Apply",
+      "close": "Close",
+      "free_ride": "Free Ride"
+    },
+    "validation": {
+      "name_required": "A workout name is required.",
+      "name_too_long": "The name must be 120 characters or fewer.",
+      "description_too_long": "The description must be 1000 characters or fewer.",
+      "no_steps": "The workout must contain at least one interval.",
+      "step_limit": "The workout cannot contain more than 100 steps.",
+      "invalid_duration": "Duration must be between 5 and 14400 seconds.",
+      "invalid_target": "The target mode is invalid.",
+      "invalid_cadence": "Cadence must be between 40 and 140 rpm.",
+      "ftp_range": "The FTP target must be between 1% and 300%.",
+      "ramp_range": "Both FTP targets must be between 1% and 300%.",
+      "watts_range": "The target must be between 1 and 2500 watts.",
+      "ramp_watts_range": "Both watt targets must be between 1 and 2500 watts.",
+      "grade_range": "Grade must be between -10% and 20%.",
+      "resistance_range": "Resistance must be between 0% and 100%.",
+      "import_format": "The imported file format is invalid."
+    },
+    "import_errors": {
+      "file_too_large": "The file exceeds the 512 KB limit.",
+      "invalid_zwo": "The ZWO file is invalid or incomplete.",
+      "no_steps": "No valid workout intervals were found in the file.",
+      "no_course_data": "No valid course data was found.",
+      "unsupported_format": "Choose a ZWO, ERG or MRC file.",
+      "export_failed": "The workout could not be downloaded.",
+      "download_unavailable": "Downloads are not available in this browser.",
+      "default_name": "Imported Workout"
+    },
+    "status": {
+      "loaded": "Workouts loaded.",
+      "created": "Workout created.",
+      "updated": "Workout saved.",
+      "duplicated": "Workout duplicated.",
+      "archived": "Workout archived.",
+      "imported": "Workout imported.",
+      "load_failed": "The workout library could not be loaded.",
+      "save_failed": "The workout could not be saved.",
+      "duplicate_failed": "The workout could not be duplicated.",
+      "archive_failed": "The workout could not be archived.",
+      "import_failed": "The workout could not be imported.",
+      "export_failed": "The workout could not be downloaded.",
+      "no_workouts": "No workouts match these filters.",
+      "copy_name": "{{name}} copy"
+    },
+    "card": {
+      "duration": "Duration",
+      "minutes": "min",
+      "sport": "Sport",
+      "category": "Category"
+    }
+  },
   "trainer": {
     "title": "Trainer",
     "subtitle": "Training workspace.",
