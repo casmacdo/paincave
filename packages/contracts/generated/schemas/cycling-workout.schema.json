@@ -29,9 +29,9 @@
               ]
             },
             "target_ftp": {
+              "exclusiveMinimum": 0.0,
               "format": "double",
               "maximum": 5.0,
-              "minimum": 0.0,
               "type": [
                 "number",
                 "null"
@@ -84,9 +84,9 @@
               "type": "integer"
             },
             "end_ftp": {
+              "exclusiveMinimum": 0.0,
               "format": "double",
               "maximum": 5.0,
-              "minimum": 0.0,
               "type": [
                 "number",
                 "null"
@@ -110,9 +110,9 @@
               ]
             },
             "start_ftp": {
+              "exclusiveMinimum": 0.0,
               "format": "double",
               "maximum": 5.0,
-              "minimum": 0.0,
               "type": [
                 "number",
                 "null"
@@ -346,6 +346,7 @@
       "type": "integer"
     },
     "sport": {
+      "pattern": "^cycling$",
       "type": [
         "string",
         "null"

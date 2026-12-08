@@ -10,7 +10,7 @@ description = "Pure-Rust, WASM-compatible domain core for PainCave (physiology, 
 workspace = true
 
 [features]
-default = ["codegen"]
+default = []
 codegen = ["dep:schemars", "dep:ts-rs"]
 
 [dependencies]

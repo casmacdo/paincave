@@ -5,12 +5,14 @@ use anyhow::{Context, Result};
 use serde_json::{Map, Value};
 
 use paincave_core::{
-    AnalyzedRoute, BridgeCommand, BridgeEvent, BuiltInRoutePreset, CriticalPowerEstimate,
-    DailyPmcPoint, GuardrailResult, HrZoneSeconds, MmpPoint, MultiSportGuardrailContext,
+    AnalyzedRoute, AnyWorkoutSpec, AthleteThresholds, BridgeCommand, BridgeEvent,
+    BuiltInRoutePreset, CriticalPowerEstimate, DailyPmcPoint, DailyTssInput, FlattenedRunStep,
+    GuardrailResult, HrZoneSeconds, MmpPoint, MultiSportGuardrailContext,
     MultiSportGuardrailResult, PowerZoneSeconds, PredictedMultiSportLoad, QualityFlags,
     RideMetricsResult, RideUploadSummary, RoutePayload, RunGuardrailContext, RunGuardrailResult,
-    RunWorkoutSpec, RunningMetricsResult, StrengthGuardrailContext, StrengthGuardrailResult,
-    StrengthWorkoutSpec, WorkoutLoadPrediction, WorkoutSpec,
+    RunWorkoutSpec, RunningMetricsResult, RunningThresholds, StrengthGuardrailContext,
+    StrengthGuardrailResult, StrengthWorkoutSpec, TelemetrySample, WorkoutLoadPrediction,
+    WorkoutSpec,
     schemars::JsonSchema,
     ts_rs::{Config, TS},
 };
@@ -31,11 +33,15 @@ pub fn run() -> Result<i32> {
         .with_out_dir(&types_dir)
         .with_large_int("number");
     export_type::<AnalyzedRoute>(&ts_config)?;
+    export_type::<AnyWorkoutSpec>(&ts_config)?;
+    export_type::<AthleteThresholds>(&ts_config)?;
     export_type::<BridgeCommand>(&ts_config)?;
     export_type::<BridgeEvent>(&ts_config)?;
     export_type::<BuiltInRoutePreset>(&ts_config)?;
     export_type::<CriticalPowerEstimate>(&ts_config)?;
     export_type::<DailyPmcPoint>(&ts_config)?;
+    export_type::<DailyTssInput>(&ts_config)?;
+    export_type::<FlattenedRunStep>(&ts_config)?;
     export_type::<GuardrailResult>(&ts_config)?;
     export_type::<HrZoneSeconds>(&ts_config)?;
     export_type::<MmpPoint>(&ts_config)?;
@@ -51,9 +57,11 @@ pub fn run() -> Result<i32> {
     export_type::<RunGuardrailResult>(&ts_config)?;
     export_type::<RunWorkoutSpec>(&ts_config)?;
     export_type::<RunningMetricsResult>(&ts_config)?;
+    export_type::<RunningThresholds>(&ts_config)?;
     export_type::<StrengthGuardrailContext>(&ts_config)?;
     export_type::<StrengthGuardrailResult>(&ts_config)?;
     export_type::<StrengthWorkoutSpec>(&ts_config)?;
+    export_type::<TelemetrySample>(&ts_config)?;
     export_type::<WorkoutLoadPrediction>(&ts_config)?;
     export_type::<WorkoutSpec>(&ts_config)?;
 

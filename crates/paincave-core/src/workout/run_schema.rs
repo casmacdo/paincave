@@ -171,10 +171,12 @@ pub struct RunAtomicStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace_zone: Option<RunPaceZone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(inner(range(min = 120.0, max = 900.0))))]
     pub pace_range_s_per_km: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hr_zone: Option<RunHrZone>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(inner(range(min = 60, max = 230))))]
     pub hr_range_bpm: Option<[u16; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", schemars(range(min = 1.0, max = 10.0)))]

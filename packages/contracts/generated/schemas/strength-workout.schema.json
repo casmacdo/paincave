@@ -43,7 +43,6 @@
       "properties": {
         "load_notes": {
           "maxLength": 120,
-          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -60,7 +59,6 @@
         },
         "notes": {
           "maxLength": 240,
-          "minLength": 1,
           "type": [
             "string",
             "null"
@@ -92,7 +90,6 @@
         },
         "tempo": {
           "maxLength": 24,
-          "minLength": 1,
           "type": [
             "string",
             "null"

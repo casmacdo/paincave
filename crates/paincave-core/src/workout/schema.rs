@@ -71,7 +71,10 @@ pub struct SteadyStep {
     #[cfg_attr(feature = "codegen", schemars(range(min = 5, max = 14400)))]
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", schemars(range(min = 0.0, max = 5.0)))]
+    #[cfg_attr(
+        feature = "codegen",
+        schemars(range(max = 5.0), extend("exclusiveMinimum" = 0.0))
+    )]
     pub target_ftp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 2500)))]
@@ -94,10 +97,16 @@ pub struct RampStep {
     #[cfg_attr(feature = "codegen", schemars(range(min = 10, max = 7200)))]
     pub duration_s: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", schemars(range(min = 0.0, max = 5.0)))]
+    #[cfg_attr(
+        feature = "codegen",
+        schemars(range(max = 5.0), extend("exclusiveMinimum" = 0.0))
+    )]
     pub start_ftp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", schemars(range(min = 0.0, max = 5.0)))]
+    #[cfg_attr(
+        feature = "codegen",
+        schemars(range(max = 5.0), extend("exclusiveMinimum" = 0.0))
+    )]
     pub end_ftp: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 2500)))]
@@ -469,6 +478,7 @@ pub struct WorkoutSpec {
     #[cfg_attr(feature = "codegen", schemars(range(min = 1, max = 1)))]
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "codegen", schemars(regex(pattern = "^cycling$")))]
     pub sport: Option<String>,
     #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 120)))]
     pub name: String,

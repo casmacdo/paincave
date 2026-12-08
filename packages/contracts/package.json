@@ -2,6 +2,12 @@
   "name": "@paincave/contracts",
   "private": true,
   "type": "module",
+  "types": "./generated/index.ts",
+  "exports": {
+    ".": "./generated/index.ts",
+    "./types": "./generated/types/index.ts",
+    "./schemas/*": "./generated/schemas/*"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit"
   },

@@ -30,8 +30,8 @@
         "hr_range_bpm": {
           "items": {
             "format": "uint16",
-            "maximum": 65535,
-            "minimum": 0,
+            "maximum": 230,
+            "minimum": 60,
             "type": "integer"
           },
           "maxItems": 2,
@@ -68,6 +68,8 @@
         "pace_range_s_per_km": {
           "items": {
             "format": "double",
+            "maximum": 900.0,
+            "minimum": 120.0,
             "type": "number"
           },
           "maxItems": 2,

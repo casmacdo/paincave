@@ -162,16 +162,16 @@ pub struct StrengthExercise {
     #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 40)))]
     pub target_rpe_or_rir: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 120)))]
+    #[cfg_attr(feature = "codegen", schemars(length(max = 120)))]
     pub load_notes: Option<String>,
     #[serde(default = "default_rest_s")]
     #[cfg_attr(feature = "codegen", schemars(range(max = 600)))]
     pub rest_s: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 24)))]
+    #[cfg_attr(feature = "codegen", schemars(length(max = 24)))]
     pub tempo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "codegen", schemars(length(min = 1, max = 240)))]
+    #[cfg_attr(feature = "codegen", schemars(length(max = 240)))]
     pub notes: Option<String>,
 }
 
