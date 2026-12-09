@@ -101,7 +101,7 @@ export function WorkoutFilterBar({
               emit(event.target.value, sportValue, categoryValue, sortValue);
             }}
             placeholder={t("workouts.search_placeholder")}
-            className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
+            className="min-h-10 w-full min-w-0 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
           />
         </label>
 
@@ -115,7 +115,7 @@ export function WorkoutFilterBar({
               onSportChange?.(event.target.value);
               emit(searchValue, event.target.value, categoryValue, sortValue);
             }}
-            className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
+            className="min-h-10 w-full min-w-0 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
           >
             <option value="all">{t("workouts.filter.all_sports")}</option>
             <option value="cycling">{t("workouts.sports.cycling")}</option>
@@ -134,7 +134,7 @@ export function WorkoutFilterBar({
               onCategoryChange?.(event.target.value);
               emit(searchValue, sportValue, event.target.value, sortValue);
             }}
-            className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
+            className="min-h-10 w-full min-w-0 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
           >
             <option value="all">{t("workouts.filter.all_categories")}</option>
             <option value="recovery">{t("workouts.categories.recovery")}</option>
@@ -163,7 +163,7 @@ export function WorkoutFilterBar({
               onChange={(event) =>
                 onDurationChange(event.target.value as DurationFilter)
               }
-              className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
+              className="min-h-10 w-full min-w-0 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
             >
               <option value="all">{t("workouts.filter.all_durations")}</option>
               <option value="short">{t("workouts.filter.duration_short")}</option>
@@ -183,7 +183,7 @@ export function WorkoutFilterBar({
               onChange={(event) =>
                 onIntensityChange(event.target.value as IntensityFilter)
               }
-              className="min-h-10 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
+              className="min-h-10 w-full min-w-0 rounded-xl border border-[var(--pc-border)] bg-[var(--pc-card)] px-3 text-sm"
             >
               <option value="all">{t("workouts.filter.all_intensities")}</option>
               <option value="easy">{t("workouts.filter.intensity_easy")}</option>

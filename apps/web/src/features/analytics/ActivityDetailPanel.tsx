@@ -143,7 +143,7 @@ export function ActivityDetailPanel({
   const stravaStatus = record.strava_upload_status ?? null;
 
   return (
-    <div className="grid gap-4">
+    <div className="grid min-w-0 gap-4 overflow-x-hidden">
       {/* KPI Summary Grid */}
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
         <div className="rounded-xl bg-[var(--pc-inset)] p-3">
@@ -220,7 +220,7 @@ export function ActivityDetailPanel({
 
       {/* Embedded Timeseries + GPS Map */}
       {rideUuid ? (
-        <section className="grid gap-3 border-t border-[var(--pc-border)] pt-3">
+        <section className="grid min-w-0 gap-3 border-t border-[var(--pc-border)] pt-3">
           <h3 className="text-sm font-semibold text-[var(--pc-text)]">
             {t("analytics.timeseries")}
           </h3>

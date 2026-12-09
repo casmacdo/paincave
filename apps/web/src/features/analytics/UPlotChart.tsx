@@ -34,7 +34,7 @@ export function UPlotChart({
 
     const resolvedHeight = height ?? options.height;
     const measureWidth = () =>
-      Math.max(240, Math.min(container.clientWidth || 720, 1280));
+      Math.max(220, Math.min((container.clientWidth || 720) - 18, 1280));
 
     try {
       plotRef.current = new uPlot(

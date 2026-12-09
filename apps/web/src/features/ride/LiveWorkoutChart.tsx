@@ -118,13 +118,14 @@ export function LiveWorkoutChart({
     return () => window.removeEventListener("keydown", onKey);
   }, [pinnedTime]);
 
-  const width = 800;
+  const resolvedHeight = compact ? 76 : height;
+  const width = compact ? 800 : 1120;
   const padLeft = compact ? 4 : 12;
   const padRight = compact ? 4 : 12;
   const padTop = compact ? 6 : 16;
   const padBottom = compact ? 4 : 24;
   const plotW = width - padLeft - padRight;
-  const plotH = Math.max(40, height - padTop - padBottom);
+  const plotH = Math.max(40, resolvedHeight - padTop - padBottom);
   const baseY = padTop + plotH;
 
   const xOf = (sec: number) => padLeft + (Math.max(0, Math.min(totalDuration, sec)) / totalDuration) * plotW;
@@ -229,9 +230,10 @@ export function LiveWorkoutChart({
     >
       <svg
         ref={svgRef}
-        viewBox={`0 0 ${width} ${height}`}
+        viewBox={`0 0 ${width} ${resolvedHeight}`}
+        preserveAspectRatio={compact ? "none" : "xMidYMid meet"}
         className="block w-full select-none"
-        style={{ height }}
+        style={{ height: resolvedHeight }}
         role="img"
         aria-label={t("ride.workout_chart")}
         onPointerMove={

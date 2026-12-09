@@ -102,9 +102,11 @@ a {
 .trainer-workspace {
   max-width: 1380px;
   width: 100%;
+  min-width: 0;
   margin: 0 auto;
   padding: 20px;
   flex: 1;
+  overflow-x: hidden;
 }
 
 /* Surfaces */
@@ -113,6 +115,7 @@ a {
   border: 1px solid var(--pc-border);
   border-radius: 16px;
   padding: 16px 18px;
+  min-width: 0;
   box-shadow: 0 1px 3px rgba(29, 29, 31, 0.04);
 }
 
@@ -236,37 +239,66 @@ a {
 }
 
 .pc-btn-primary,
+.btn-primary,
 .primary-button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 6px;
-  min-height: 40px;
-  padding: 8px 16px;
+  min-height: 38px;
+  padding: 7px 14px;
   border-radius: 10px;
   border: 1px solid var(--pc-accent);
   background-color: var(--pc-accent);
   color: #ffffff;
   font-size: 14px;
   font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 .pc-btn-primary:hover:not(:disabled),
+.btn-primary:hover:not(:disabled),
 .primary-button:hover:not(:disabled) {
   background-color: var(--pc-accent-hover);
   border-color: var(--pc-accent-hover);
 }
 
+.btn-primary:disabled,
 .primary-button:disabled {
-  cursor: wait;
-  opacity: 0.6;
+  cursor: not-allowed;
+  opacity: 0.55;
 }
 
-.pc-btn-secondary {
-  background-color: var(--pc-inset);
-  border-color: var(--pc-border);
+.pc-btn-secondary,
+.btn-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--pc-border);
+  background-color: var(--pc-card);
   color: var(--pc-text);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.pc-btn-secondary:hover:not(:disabled),
+.btn-secondary:hover:not(:disabled) {
+  background-color: var(--pc-inset);
+  border-color: var(--pc-border-strong);
+}
+
+.btn-secondary:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .pc-btn-ghost {
@@ -280,16 +312,28 @@ a {
   color: var(--pc-text);
 }
 
-.pc-btn-danger {
-  background-color: rgba(166, 61, 61, 0.08);
-  border-color: rgba(166, 61, 61, 0.3);
-  color: var(--pc-rust);
+.pc-btn-danger,
+.btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 6px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--pc-rust);
+  background-color: var(--pc-rust);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.2;
+  cursor: pointer;
+  transition: opacity 120ms ease;
 }
 
-.pc-btn-danger:hover:not(:disabled) {
-  background-color: var(--pc-rust);
-  border-color: var(--pc-rust);
-  color: #ffffff;
+.pc-btn-danger:hover:not(:disabled),
+.btn-danger:hover:not(:disabled) {
+  opacity: 0.9;
 }
 
 /* Segmented Controls */
@@ -305,12 +349,13 @@ a {
 }
 
 .pc-segment-btn,
-.segment-button {
+.segment-button,
+.pc-segmented > button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 34px;
-  padding: 6px 12px;
+  min-height: 32px;
+  padding: 5px 11px;
   border: 0;
   border-radius: 8px;
   background: transparent;
@@ -318,11 +363,13 @@ a {
   font-size: 13px;
   font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
 .pc-segment-btn.active,
-.segment-button.active {
+.segment-button.active,
+.pc-segmented > button.active {
   background-color: var(--pc-card);
   color: var(--pc-text);
   font-weight: 600;

@@ -372,7 +372,9 @@ test("login, i18n, and static asset security", async ({ page }) => {
   await expect(page.getByTestId("overview-page")).toBeVisible();
   await expect(page.locator("html")).toHaveAttribute("lang", "fr-CA");
 
-  await page.getByRole("button", { name: "EN" }).click();
+  await page.getByTestId("overview-settings-link").click();
+  await expect(page.getByTestId("settings-page")).toBeVisible();
+  await page.getByTestId("settings-locale-en").click();
   await expect(page.locator("html")).toHaveAttribute("lang", "en");
 
   const response = await page.request.get("/");
@@ -411,6 +413,7 @@ test("interval editor preserves focus and route trim drags smoothly", async ({ p
   await expect(page.getByTestId("route-card-route-1")).toBeVisible();
   await expect(page.getByTestId("route-preview")).toBeVisible();
 
+  await page.getByTestId("route-edit-button").click();
   const start = page.getByTestId("route-trim-start");
   await expect(start).toBeVisible();
   await start.scrollIntoViewIfNeeded();
@@ -428,7 +431,7 @@ test("interval editor preserves focus and route trim drags smoothly", async ({ p
   );
   await expect(start).not.toHaveValue("0");
   await page.mouse.up();
-  await expect(start).toHaveValue("0");
+  await expect(start).not.toHaveValue("0");
 
   const end = page.getByTestId("route-trim-end");
   await expect(end).toBeVisible();
@@ -447,13 +450,15 @@ test("interval editor preserves focus and route trim drags smoothly", async ({ p
   );
   await expect(end).not.toHaveValue("100");
   await page.mouse.up();
+  await page.getByTestId("route-edit-save").click();
+  await expect(page.getByTestId("route-edit-panel")).toHaveCount(0);
 });
 
 test("calendar cycling gate and browser back", async ({ page }) => {
   authenticated = true;
   await page.goto("/overview");
   await expect(page.getByTestId("overview-page")).toBeVisible();
-  await page.getByRole("link", { name: "Calendrier" }).click();
+  await page.getByTestId("overview-action-calendar").click();
   await expect(page.getByTestId("calendar-page")).toBeVisible();
   await expect(
     page.getByTestId("load-trainer-workout-cycling"),

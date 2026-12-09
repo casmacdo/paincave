@@ -301,7 +301,10 @@ test("virtual ride advances frames and falls back with a responsive HUD", async 
   });
   await expect(page.getByTestId("virtual-fallback-notice")).toBeVisible();
 
-  await page.getByRole("button", { name: "EN", exact: true }).click();
+  await page.goto("/settings");
+  await expect(page.getByTestId("settings-page")).toBeVisible();
+  await page.getByTestId("settings-locale-en").click();
+  await page.goto("/trainer/ride");
   await expect(
     page.getByRole("button", { name: "Street View" }),
   ).toBeVisible();

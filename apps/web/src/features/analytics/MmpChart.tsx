@@ -91,7 +91,12 @@ export function MmpChart({
         stroke: "#8e8e93",
         grid: { stroke: "#e5e5ea", width: 1 },
         splits: () => LOG_TICKS.filter((tick) => tick >= minDur && tick <= maxDur),
-        values: (_plot, ticks) => ticks.map((tick) => formatMmpDuration(tick)),
+        values: (_plot, ticks) =>
+          ticks.map((tick) =>
+            typeof tick === "number" && Number.isFinite(tick)
+              ? formatMmpDuration(tick)
+              : "",
+          ),
       },
       {
         stroke: "#8e8e93",
