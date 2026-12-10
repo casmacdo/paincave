@@ -1,0 +1,8 @@
+[Unit]
+Description=Download and install PainCave trainer bridge updates
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/paincave-bridge-update
+TimeoutStartSec=10min
+NoNewPrivileges=true

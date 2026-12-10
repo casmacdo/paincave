@@ -1,0 +1,11 @@
+[Unit]
+Description=Check GitHub for PainCave trainer bridge updates
+
+[Timer]
+OnBootSec=2min
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5min
+
+[Install]
+WantedBy=timers.target

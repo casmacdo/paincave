@@ -204,14 +204,45 @@ PAINCAVE_API_URL=https://<your-worker-subdomain>.workers.dev
 PAINCAVE_BRIDGE_TOKEN=<same value as BRIDGE_DEVICE_TOKEN>
 PAINCAVE_BRIDGE_PORT=8765
 PAINCAVE_ALLOWED_ORIGIN=https://<your-worker-subdomain>.workers.dev
-PAINCAVE_DATA_DIR=$HOME/.local/share/paincave
+PAINCAVE_DATA_DIR=/absolute/path/to/.local/share/paincave
 ```
 
-> Never put real tokens inside the Git repository. Store `bridge.env` only on the basement machine with `chmod 600`.
+> Replace the data path with an absolute path under the Pi user's home directory. Systemd reads this file without expanding `$HOME`. Store `bridge.env` only on the basement machine with `chmod 600`.
 
 ### 6.3 Deploy Binary & Systemd User Service
 
-From the Linux build workstation, use an SSH destination that accepts key-based login:
+For a Raspberry Pi running Raspberry Pi OS Bookworm or newer (64-bit ARM or 32-bit ARMv7), use the GitHub release updater. On the Pi, enable BlueZ and lingering so the bridge and the update timer run without a login session:
+
+```bash
+sudo apt install bluez ca-certificates curl python3
+sudo systemctl enable --now bluetooth.service
+sudo loginctl enable-linger "$USER"
+```
+
+From the Linux build workstation, copy the updater and its systemd units to the Pi over SSH:
+
+```bash
+export BASEMENT_HOST=user@basement-pc
+ssh "$BASEMENT_HOST" 'mkdir -p ~/.local/bin ~/.config/systemd/user'
+scp scripts/update-basement.sh "$BASEMENT_HOST:.local/bin/paincave-bridge-update"
+scp crates/trainer-bridge/systemd/paincave-bridge-update.{service,timer} \
+  "$BASEMENT_HOST:.config/systemd/user/"
+ssh "$BASEMENT_HOST" 'chmod 755 ~/.local/bin/paincave-bridge-update &&
+  systemctl --user daemon-reload &&
+  systemctl --user start paincave-bridge-update.service &&
+  systemctl --user enable --now paincave-bridge-update.timer'
+```
+
+The **Publish trainer bridge** workflow builds both Pi packages when bridge code or its dependencies change on `main`. Run it manually from `main` to publish the first release if needed. Keep the Pi connected to the Internet. Its timer checks GitHub hourly, verifies the package checksum, and installs the binary and unit through the same health-checked activation script as the SSH deploy. If the bridge reports a non-idle workout state, the timer tries again at the next check.
+
+On the Pi, check the timer and its most recent run:
+
+```bash
+systemctl --user list-timers paincave-bridge-update.timer
+journalctl --user -u paincave-bridge-update.service -n 30
+```
+
+For workstation-driven development or a manual deployment, use an SSH destination that accepts key-based login:
 
 ```bash
 BASEMENT_HOST=user@basement-pc ./scripts/deploy-basement.sh

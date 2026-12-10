@@ -1,0 +1,74 @@
+name: Publish trainer bridge
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/bridge-release.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/paincave-core/**'
+      - 'crates/trainer-bridge/**'
+      - 'scripts/activate-basement.sh'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: trainer-bridge-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu,armv7-unknown-linux-gnueabihf
+      - name: Install ARM cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-arm-linux-gnueabihf libc6-dev-arm64-cross libc6-dev-armhf-cross
+      - name: Test bridge
+        run: cargo test --locked -p paincave-bridge
+      - name: Build Raspberry Pi packages
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER: arm-linux-gnueabihf-gcc
+        run: |
+          mkdir packages
+          for target in aarch64-unknown-linux-gnu armv7-unknown-linux-gnueabihf; do
+            cargo build --locked --release --bin trainer-bridge --target "$target"
+            archive="trainer-bridge-$target.tar.gz"
+            tar -czf "packages/$archive" -C "target/$target/release" trainer-bridge \
+              -C "$PWD/crates/trainer-bridge/systemd" paincave-bridge.service \
+              -C "$PWD/scripts" activate-basement.sh
+            (cd packages && sha256sum "$archive" > "$archive.sha256")
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-packages
+          path: packages/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: bridge-packages
+          path: packages
+      - name: Publish bridge release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="bridge-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" packages/* --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --latest=false --title "Trainer bridge $GITHUB_RUN_NUMBER" \
+            --notes "Raspberry Pi binaries built from $GITHUB_SHA."
